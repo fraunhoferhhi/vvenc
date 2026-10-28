@@ -805,7 +805,11 @@ typedef struct vvenc_config
   uint8_t             m_sbbSkipThrVal;                                                   // RDOQ2 and dependent quantization: a sub-block (below the first coded one, not DC) whose |coeff| * qScale all lie below this
                                                                                          // many half quantization steps is decided all zero without its per-coefficient search, as a fixed point value with 6
                                                                                          // fractional bits [0...4.0) (default 1.0: in RDOQ2 the levels that round to 0; 0: off)
-  int8_t              m_reservedInt8_1;
+#define VVENC_SET_CUTREE_PIC_STRENGTH(s) ((uint8_t)((s)*32+0.5))
+  uint8_t             m_cuTreePicStrength;                                               // CU-tree (BIM 1), random access, constant QP: picture QPs from the CU tree's dependency estimate
+                                                                                         // in place of the temporal layers' QP offsets, scaled by this 5-bit fixed point value (default 0: off),
+                                                                                         // e.g. VVENC_SET_CUTREE_PIC_STRENGTH(2.0); the encoder then codes at QP + round( 3 + 2 * strength ),
+                                                                                         // to offset the lower QPs of the referenced pictures (calibrated at strength 2, GOP 32)
   int32_t             m_reservedInt32;
   int8_t              m_fastAMVR;                                                        // 1: no AMVR search where the best mode is skip, where the motion search with quarter-sample MVDs costs more than
                                                                                          // 1.1 times the best mode or its largest MVD is below half a sample, and no 4-sample MVDs where that MVD
