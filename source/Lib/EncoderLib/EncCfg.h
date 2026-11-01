@@ -135,6 +135,9 @@ int getUnreferencedPicQP( const vvenc_config& c, int qp );
 // defaults and rate-regime decisions stay at the configured QP.
 int getCodingQP( const vvenc_config& c, int configuredQP );
 
+// The GOPs the CU tree looks ahead: CuTreeLookAheadGOPs, or 1 for -1 (automatic).
+int getCuTreeLookAheadGops( const vvenc_config& c );
+
 }
 
 
