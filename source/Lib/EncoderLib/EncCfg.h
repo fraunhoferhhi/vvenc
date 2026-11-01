@@ -125,6 +125,9 @@ private:
 // build on the coding QP; QP-dependent defaults and rate-regime decisions stay at the configured QP.
 int getCodingQp( const vvenc_config& c );
 
+// The GOPs the CU tree looks ahead: CuTreeLookAheadGOPs, or 1 for -1 (automatic).
+int getCuTreeLookAheadGops( const vvenc_config& c );
+
 }
 
 
