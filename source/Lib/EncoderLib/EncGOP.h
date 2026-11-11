@@ -224,9 +224,11 @@ private:
   int                                  m_fgaPrevAnalysedPoc = std::numeric_limits<int>::min();   ///< POC of the last analysed picture
   // The film grain parameter sets by the POC from which they apply in output order: an analysis applies from the
   // picture after the previously analysed one, or from a scene cut between them, but never before the picture after
-  // the last written one. The latest few are kept.
-  size_t                    m_fgcParamSets  = 8;   ///< the most kept: two GOPs of analyses and two more, at least 8
+  // the last written one. A set is kept while a picture not written yet may need it (xAddFilmGrainParameters).
   std::map<int, FilmGrainParam> m_fgcByStartPoc;
+  // The lowest POC whose access unit is not written yet, and the written POCs above it; in the pass that analyses.
+  int                       m_fgcFirstUnwrittenPoc = 0;
+  std::set<int>             m_fgcWrittenAfterUnwritten;
   bool                      m_fgcCompSignalled[ MAX_NUM_COMP ] = { false, false, false };   ///< components present in a parameter set so far
   // The POCs of the latest access units written in the current coded layer video sequence (more than two GOPs), and
   // whether a RASL picture carried a film grain SEI since the last other picture; to decide where the SEI is needed.
@@ -331,6 +333,8 @@ private:
   const FilmGrainParam& xFilmGrainParametersAt( int poc ) const;
   SeiFgc xFilmGrainSei                ( const FilmGrainParam& param, ChromaFormat chromaFormat );
   bool xFilmGrainSeiNeeded           ( const Slice& slice, const SeiFgc& sei, ChromaFormat chromaFormat );
+  bool xAnalysesFilmGrain            ( ) const;
+  void xMarkFilmGrainPocWritten      ( int poc );
   bool xFitsLostGrain                ( ) const;
   void xStoreLostGrainSpectra        ( Picture& pic ) const;
   void xScaleToLostGrain             ( Picture& pic, const Slice& slice, SeiFgc& sei );

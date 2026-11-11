@@ -203,9 +203,7 @@ void EncGOP::init( const VVEncCfg& encCfg, const GOPCfg* gopCfg, RateCtrl& rateC
     m_fgAnalyzer.init( m_pcEncCfg->m_PadSourceWidth, m_pcEncCfg->m_PadSourceHeight, m_pcEncCfg->m_internChromaFormat,
                          m_pcEncCfg->m_internalBitDepth, m_pcEncCfg->m_fg.m_fgcSEICompModelPresent, encCfg.m_fga == 2, encCfg.m_fga == 3 );
     // the analyses of a GOP: its key picture and the pictures FgaMaxTempDepth adds
-    const int fgaPicsPerGop = gopCfg->getNumFgaPicsPerGop();
-    m_fgAnalyzer.setAnalysesPerGop( fgaPicsPerGop );
-    m_fgcParamSets = std::max<size_t>( 8, 2 * fgaPicsPerGop + 2 );
+    m_fgAnalyzer.setAnalysesPerGop( gopCfg->getNumFgaPicsPerGop() );
     m_fgcByStartPoc[ std::numeric_limits<int>::min() ] = FilmGrainParam( m_fgAnalyzer, m_pcEncCfg->m_fgaStrength );   // no grain, until the first analysis measures it
   }
 
@@ -1733,11 +1731,14 @@ void EncGOP::xIssueFgaTask( Picture& pic, int codingNum )
 
   // The result applies from the picture after the previously analysed one; when PreProcess found a scene cut in
   // between, from the cut, so that the pictures before it keep the parameters of their scene. The first analysis
-  // applies to all pictures before it as well. Pictures already written keep theirs (xAddFilmGrainParameters).
+  // applies to all pictures before it as well. Pictures already written keep theirs (xAddFilmGrainParameters). The
+  // analysis of the picture after a shot start restarts the shot's statistics without the start's one-sided
+  // analysis (MCTF::filter), from this picture on.
   const bool first  = m_fgaPrevAnalysedPoc == std::numeric_limits<int>::min();
   const int  cutPoc = pic.m_picShared->fgaSceneCut() ? pic.poc : pic.m_picShared->fgaLastSceneCutPoc();
-  task->sceneCut    = !first && cutPoc > m_fgaPrevAnalysedPoc;
-  task->startPoc    = first ? std::numeric_limits<int>::min() : task->sceneCut ? cutPoc : m_fgaPrevAnalysedPoc + 1;
+  const bool newCut = cutPoc > m_fgaPrevAnalysedPoc;
+  task->sceneCut    = !first && ( newCut || pic.m_picShared->fgaShotRestart() );
+  task->startPoc    = first ? std::numeric_limits<int>::min() : newCut ? cutPoc : m_fgaPrevAnalysedPoc + 1;
   m_fgaPrevAnalysedPoc = pic.poc;
   const Barrier* previous = m_fgaLast ? &m_fgaLast->counter.done : nullptr;
   m_fgaLast = task;
@@ -1865,7 +1866,7 @@ void EncGOP::xInitPicsInCodingOrder( const PicList& picList )
         xSetupPicAps( pic );
     }
 
-    if( m_pcEncCfg->m_fga && !m_isPreAnalysis && m_pcRateCtrl->rcIsFinalPass )
+    if( xAnalysesFilmGrain() )
     {
       xAnalyzeFilmGrain( *pic, picList );
     }
@@ -2908,19 +2909,21 @@ void EncGOP::xAddFilmGrainParameters( const FgaTask& task )
   }
   m_fgcByStartPoc.erase( m_fgcByStartPoc.lower_bound( startPoc ), m_fgcByStartPoc.end() );
   m_fgcByStartPoc[ startPoc ] = param;
-  while( m_fgcByStartPoc.size() > m_fgcParamSets )
+  // A picture not written yet reads its own set and, for xFilmGrainSeiNeeded, the set of the POC before it. Every such
+  // picture is at or above the lowest unwritten POC, so the oldest set is no longer needed once the next one starts
+  // below that POC. One access unit can carry the analyses of many scene cuts, so the number kept is not bounded by
+  // the GOP's analyses.
+  while( m_fgcByStartPoc.size() > 1 && std::next( m_fgcByStartPoc.begin() )->first < m_fgcFirstUnwrittenPoc )
   {
-    // the oldest set is dropped; the next one then applies to all earlier pictures, all of them written long ago
     m_fgcByStartPoc.erase( m_fgcByStartPoc.begin() );
-    FilmGrainParam oldest = m_fgcByStartPoc.begin()->second;
-    m_fgcByStartPoc.erase( m_fgcByStartPoc.begin() );
-    m_fgcByStartPoc[ std::numeric_limits<int>::min() ] = oldest;
   }
 }
 
 const FilmGrainParam& EncGOP::xFilmGrainParametersAt( int poc ) const
 {
-  return std::prev( m_fgcByStartPoc.upper_bound( poc ) )->second;   // the first set starts at the lowest int
+  const auto next = m_fgcByStartPoc.upper_bound( poc );
+  CHECK( next == m_fgcByStartPoc.begin(), "the film grain parameter set of a picture not written yet was dropped" );
+  return std::prev( next )->second;
 }
 
 // The film grain SEI of a parameter set; the components the configuration marks absent stay absent.
@@ -2966,6 +2969,25 @@ bool EncGOP::xFilmGrainSeiNeeded( const Slice& slice, const SeiFgc& sei, ChromaF
   }
   m_fgcRaslSeiPending = rasl && ( m_fgcRaslSeiPending || needed );
   return needed;
+}
+
+// The film grain analysis runs in the final pass of the encoder that writes the stream, not in its pre-analysis.
+bool EncGOP::xAnalysesFilmGrain() const
+{
+  return m_pcEncCfg->m_fga && !m_isPreAnalysis && m_pcRateCtrl->rcIsFinalPass;
+}
+
+// Keeps the lowest POC whose access unit is not written yet, for xAddFilmGrainParameters. Access units are written in
+// coding order, which in random access writes some pictures before lower POCs; those wait in a set until every POC
+// below them is written. POCs never restart and the first written picture is POC 0.
+void EncGOP::xMarkFilmGrainPocWritten( int poc )
+{
+  m_fgcWrittenAfterUnwritten.insert( poc );
+  while( !m_fgcWrittenAfterUnwritten.empty() && *m_fgcWrittenAfterUnwritten.begin() == m_fgcFirstUnwrittenPoc )
+  {
+    m_fgcWrittenAfterUnwritten.erase( m_fgcWrittenAfterUnwritten.begin() );
+    m_fgcFirstUnwrittenPoc++;
+  }
 }
 
 // The grain the coding of a picture lost, for its film grain SEI: per component, the summed 16x16 DCT spectra of the
@@ -3413,6 +3435,10 @@ void EncGOP::xWriteLeadingSEIs( Picture& pic, AccessUnitList& accessUnit )
     if( xFilmGrainSeiNeeded( *slice, sei, pic.chromaFormat ) || scaled )
     {
       leadingSeiMessages.push_back( new SeiFgc( sei ) );
+    }
+    if( xAnalysesFilmGrain() )
+    {
+      xMarkFilmGrainPocWritten( slice->poc );
     }
   }
 

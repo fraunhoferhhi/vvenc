@@ -1135,7 +1135,9 @@ int checkSDKStringApiNoValue()
   return 0;
 }
 
-static int runEncoder( vvenc_config& c, uint64_t framesToEncode, bool emulateMissingFrames = false ) 
+// fillFrame, when given, fills each input picture by its frame number; otherwise every picture is flat.
+static int runEncoder( vvenc_config& c, uint64_t framesToEncode, bool emulateMissingFrames = false,
+                       void ( *fillFrame )( vvencYUVBuffer& yuv, uint64_t frame ) = nullptr )
 {
   int64_t ctsDiff   = (c.m_TicksPerSecond > 0) ? (int64_t)c.m_TicksPerSecond * (int64_t)c.m_FrameScale / (int64_t)c.m_FrameRate : 1;  // expected cts diff between frames
   int64_t ctsOffset = (c.m_TicksPerSecond > 0) ? (int64_t)c.m_TicksPerSecond : (int64_t)c.m_FrameRate  / (int64_t)c.m_FrameScale;     // start with offset 1sec, to generate  cts/dts > 0
@@ -1174,7 +1176,11 @@ static int runEncoder( vvenc_config& c, uint64_t framesToEncode, bool emulateMis
     if ( ! eof )
     {
       inputPtr             = yuvPicture;
-      yuvPicture->cts      = (c.m_TicksPerSecond > 0) ? (ctsOffset + (framesRcvd * c.m_TicksPerSecond * c.m_FrameScale / c.m_FrameRate)) : (ctsOffset + framesRcvd);
+      if( fillFrame )
+      {
+        fillFrame( *yuvPicture, framesRcvd );
+      }
+      yuvPicture->cts     = (c.m_TicksPerSecond > 0) ? (ctsOffset + (framesRcvd * c.m_TicksPerSecond * c.m_FrameScale / c.m_FrameRate)) : (ctsOffset + framesRcvd);
       yuvPicture->ctsValid = true;
 #if VVENC_USE_UNSTABLE_API
       yuvPicture->userData = new uint64_t(framesRcvd);
@@ -1447,12 +1453,54 @@ int checkCuTreeAccessUnits()
   return 0;
 }
 
+// A new shot every 4 pictures, alternating between a luma ramp and a high-contrast checkerboard (8-bit samples), so
+// that every switch is a scene cut.
+static void fillCutEvery4Frames( vvencYUVBuffer& yuv, uint64_t frame )
+{
+  const bool checkerboard = ( frame / 4 ) % 2 == 1;
+  for( int n = 0; n < VVENC_MAX_NUM_COMP; n++ )
+  {
+    const vvencYUVPlane& plane = yuv.planes[ n ];
+    for( int y = 0; y < plane.height; y++ )
+    {
+      for( int x = 0; x < plane.width; x++ )
+      {
+        const int luma = checkerboard ? ( ( ( ( x >> 3 ) + ( y >> 3 ) ) & 1 ) ? 200 : 40 ) : 16 + x * 219 / plane.width;
+        plane.ptr[ y * plane.stride + x ] = static_cast<int16_t>( n == 0 ? luma : 128 );
+      }
+    }
+  }
+}
+
+// The film grain analysis looks at every shot start, and one access unit carries the analyses of all of a GOP's cuts:
+// every parameter set must be kept until the pictures it applies to are written (EncGOP::xFilmGrainParametersAt checks).
+int checkFgaSceneCuts()
+{
+  struct Case { int fga; int numThreads; };
+  for( const Case& t : { Case{ 1, 0 }, Case{ 2, 8 } } )
+  {
+    vvenc_config c;
+    vvenc_config_default( &c );
+    fillEncoderParameters( c, false );
+    c.m_GOPSize    = 32;
+    c.m_fga        = t.fga;
+    c.m_numThreads = t.numThreads;
+    vvenc_init_config_parameter( &c );
+    if( 0 != runEncoder( c, 48, false, &fillCutEvery4Frames ) )
+    {
+      return -1;
+    }
+  }
+  return 0;
+}
+
 int testTimestamps()
 {
   testfunc( "checkTimestampsDefault", &checkTimestampsDefault, false );
   testfunc( "checkTimestampsDefaultInvalid", &checkTimestampsInvalid, true );
   testfunc( "checkDtsDefault", &checkDtsDefault, false );
   testfunc( "checkCuTreeAccessUnits", &checkCuTreeAccessUnits, false );
+  testfunc( "checkFgaSceneCuts", &checkFgaSceneCuts, false );
 
   return 0;
 }
