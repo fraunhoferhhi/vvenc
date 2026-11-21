@@ -333,8 +333,63 @@ void HLSWriter::codePPS( const PPS* pcPPS, const SPS* pcSPS )
     }
     if( pcPPS->rectSlice & !pcPPS->singleSlicePerSubPic )
     {
-      CHECK( pcPPS->numSlicesInPic > 1, "currently only one slice supported" );
       WRITE_UVLC( pcPPS->numSlicesInPic - 1,            "pps_num_slices_in_pic_minus1" );
+      if( pcPPS->numSlicesInPic - 1 > 1 )
+      {
+        WRITE_FLAG( pcPPS->tileIdxDeltaPresent,         "pps_tile_idx_delta_present_flag" );
+      }
+
+      for( int i = 0; i < (int)pcPPS->numSlicesInPic - 1; i++ )
+      {
+        const RectSlice& rs = pcPPS->rectSlices[i];
+
+        if( rs.tileIdx % pcPPS->numTileCols != pcPPS->numTileCols - 1 )
+        {
+          WRITE_UVLC( rs.sliceWidthInTiles - 1,         "pps_slice_width_in_tiles_minus1[i]" );
+        }
+        if( rs.tileIdx / pcPPS->numTileCols != pcPPS->numTileRows - 1
+            && ( pcPPS->tileIdxDeltaPresent || rs.tileIdx % pcPPS->numTileCols == 0 ) )
+        {
+          WRITE_UVLC( rs.sliceHeightInTiles - 1,        "pps_slice_height_in_tiles_minus1[i]" );
+        }
+
+        // multiple slices within a single tile
+        if( rs.sliceWidthInTiles == 1 && rs.sliceHeightInTiles == 1
+            && pcPPS->tileRowHeight[ rs.tileIdx / pcPPS->numTileCols ] > 1 )
+        {
+          uint32_t numExpSliceInTile = ( rs.numSlicesInTile == 1 ) ? 0 : rs.numSlicesInTile;
+          if( numExpSliceInTile > 1
+              && pcPPS->rectSlices[ i + numExpSliceInTile - 2 ].sliceHeightInCtu
+                   >= pcPPS->rectSlices[ i + numExpSliceInTile - 1 ].sliceHeightInCtu )
+          {
+            numExpSliceInTile--;
+            while( numExpSliceInTile > 1
+                   && pcPPS->rectSlices[ i + numExpSliceInTile - 2 ].sliceHeightInCtu
+                        == pcPPS->rectSlices[ i + numExpSliceInTile - 1 ].sliceHeightInCtu )
+            {
+              numExpSliceInTile--;
+            }
+          }
+
+          uint32_t expSliceHeightSum = 0;
+          WRITE_UVLC( numExpSliceInTile,                "pps_num_exp_slices_in_tile[i]" );
+          for( int j = 0; j < (int)numExpSliceInTile; j++ )
+          {
+            WRITE_UVLC( pcPPS->rectSlices[i + j].sliceHeightInCtu - 1, "pps_exp_slice_height_in_ctus_minus1[i]" );
+            expSliceHeightSum += pcPPS->rectSlices[i + j].sliceHeightInCtu;
+          }
+          CHECK( expSliceHeightSum > pcPPS->tileRowHeight[ rs.tileIdx / pcPPS->numTileCols ],
+                 "Sum of explicit slice heights exceeds tile height" );
+
+          i += (int)rs.numSlicesInTile - 1;
+        }
+
+        if( i < (int)pcPPS->numSlicesInPic - 1 && pcPPS->tileIdxDeltaPresent )
+        {
+          int32_t tileIdxDelta = (int32_t)pcPPS->rectSlices[i + 1].tileIdx - (int32_t)pcPPS->rectSlices[i].tileIdx;
+          WRITE_SVLC( tileIdxDelta,                     "pps_tile_idx_delta[i]" );
+        }
+      }
     }
 
     if( pcPPS->rectSlice == 0 || pcPPS->singleSlicePerSubPic || pcPPS->numSlicesInPic > 1 )

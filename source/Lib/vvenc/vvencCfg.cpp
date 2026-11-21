@@ -739,6 +739,8 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
 
   // check for valid base parameter
   vvenc_confirmParameter( c,  (c->m_SourceWidth <= 0 || c->m_SourceHeight <= 0), "Input resolution not set");
+  vvenc_confirmParameter( c, c->m_numSlicesInPic < 1 || c->m_numSlicesInPic > vvenc::MAX_SLICES, "Number of slices must be between 1 and MAX_SLICES" );
+  vvenc_confirmParameter( c, c->m_CTUSize != 32 && c->m_CTUSize != 64 && c->m_CTUSize != 128, "CTUSize must be 32, 64, or 128" );
 
   vvenc_confirmParameter( c, c->m_inputBitDepth[0] < 8 || c->m_inputBitDepth[0] > 16,                    "InputBitDepth must be at least 8" );
   vvenc_confirmParameter( c, c->m_inputBitDepth[0] != 8 && c->m_inputBitDepth[0] != 10,                  "Input bitdepth must be 8 or 10 bit" );
@@ -961,6 +963,20 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
     const int numCores = std::thread::hardware_concurrency();
     c->m_numThreads = getNumThreadsDefault( c );
     c->m_numThreads = std::min( c->m_numThreads, numCores );
+  }
+
+  if( c->m_numSlicesInPic > 1 )
+  {
+    c->m_picPartitionFlag = true;
+    if( c->m_numThreads != 1 || c->m_maxParallelFrames > 0 || c->m_numParallelGOPs > 0 || c->m_ifp > 0 || c->m_ifpLines > 0 )
+    {
+      msg.log( VVENC_WARNING, "Multiple slices currently require one worker thread and no frame/GOP parallelism or IFP; overriding parallel settings.\n" );
+    }
+    c->m_numThreads        = 1;
+    c->m_maxParallelFrames = 0;
+    c->m_numParallelGOPs   = 0;
+    c->m_ifp              = 0;
+    c->m_ifpLines         = 0;
   }
 
   initMultithreading( c );
@@ -2368,19 +2384,20 @@ static void initMultithreading( vvenc_config *c )
     if( c->m_ifp < 0 ) c->m_ifp =  ( !isHD || mtProfile >= 2 ) ? 1 : 0;
   }
   
-  if( isHD && isTileDefault )
+  if( isHD && isTileDefault && c->m_numSlicesInPic == 1 )
   {
     c->m_numTileRows = c->m_ifp == 1 ? 1 : 2;
     c->m_numTileCols = 2;
   }
+
 }
 
 static void checkCfgPicPartitioningParameter( vvenc_config *c )
 {
   vvenc::PPS pps;
 
-  pps.picWidthInLumaSamples  = c->m_SourceWidth;
-  pps.picHeightInLumaSamples = c->m_SourceHeight;
+  pps.picWidthInLumaSamples  = c->m_numSlicesInPic > 1 ? c->m_PadSourceWidth  : c->m_SourceWidth;
+  pps.picHeightInLumaSamples = c->m_numSlicesInPic > 1 ? c->m_PadSourceHeight : c->m_SourceHeight;
   pps.log2CtuSize            = vvenc::ceilLog2( c->m_CTUSize );
   pps.picWidthInCtu          = ( pps.picWidthInLumaSamples + c->m_CTUSize - 1 ) / c->m_CTUSize;
   pps.picHeightInCtu         = ( pps.picHeightInLumaSamples + c->m_CTUSize - 1 ) / c->m_CTUSize;
@@ -2505,6 +2522,12 @@ static void checkCfgPicPartitioningParameter( vvenc_config *c )
   pps.numExpTileRows  = numTileRowHeights;
   c->m_numExpTileRows = numTileRowHeights;
   pps.initTiles();
+
+  vvenc_confirmParameter( c, c->m_numSlicesInPic > pps.picHeightInCtu, "Number of slices exceeds the number of CTU rows" );
+  vvenc_confirmParameter( c, c->m_numSlicesInPic > vvenc::LevelTierFeatures::getMaxSlicesPerLevel( c->m_level ),
+                          "Number of slices exceeds maximum number allowed according to specified level" );
+  vvenc_confirmParameter( c, c->m_numSlicesInPic > 1 && ( pps.numTileCols != 1 || pps.numTileRows != 1 ),
+                          "Slices cannot be combined with multiple tiles in this version" );
 
   uint32_t maxTileCols, maxTileRows;
   vvenc::LevelTierFeatures::getMaxTileColsRowsPerLevel( c->m_level, maxTileCols, maxTileRows );

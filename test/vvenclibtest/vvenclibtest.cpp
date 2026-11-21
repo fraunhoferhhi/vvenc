@@ -233,8 +233,67 @@ int testParamList( const std::string& w, T& testParam, vvenc_config& vvencParams
   return numFails == g_numFails ? 0 : 1;
 }
 
+static void testMultiSliceConfiguration()
+{
+  for( unsigned count : { 0u, 1u, 2u, 3u, 4u, 601u } )
+  {
+    vvenc_config cfg;
+    vvenc_config_default( &cfg );
+    fillEncoderParameters( cfg, false );
+    cfg.m_numSlicesInPic = count;
+    cfg.m_numThreads = 8;
+    cfg.m_mtProfile = 0;
+    cfg.m_ifp = 1;
+    cfg.m_ifpLines = 2;
+    cfg.m_maxParallelFrames = 4;
+    cfg.m_numParallelGOPs = 2;
+    const bool valid = count >= 1 && count <= 3;
+    TESTT( vvenc_init_config_parameter( &cfg ) == valid, "Multi-slice count validation" );
+    if( valid && count > 1 )
+    {
+      TEST( cfg.m_numThreads != 1 || cfg.m_maxParallelFrames != 0 || cfg.m_numParallelGOPs != 0 || cfg.m_ifp != 0 || cfg.m_ifpLines != 0 );
+      TEST( cfg.m_numTileCols != 1 || cfg.m_numTileRows != 1 );
+      TESTT( vvenc_init_config_parameter( &cfg ), "Multi-slice repeated initialization" );
+      TEST( cfg.m_numSlicesInPic != count );
+    }
+  }
+
+  vvenc_config cfg;
+  vvenc_config_default( &cfg );
+  fillEncoderParameters( cfg, false );
+  cfg.m_numSlicesInPic = 2;
+  cfg.m_tileColumnWidth[0] = 1;
+  TESTT( !vvenc_init_config_parameter( &cfg ), "Multi-slice implicit tiles must be rejected" );
+
+  vvenc_config_default( &cfg );
+  fillEncoderParameters( cfg, false );
+  cfg.m_numSlicesInPic = 2;
+  cfg.m_CTUSize = 0;
+  TESTT( !vvenc_init_config_parameter( &cfg ), "Invalid CTU size must not reach slice-map division" );
+
+  vvenc_config_default( &cfg );
+  fillEncoderParameters( cfg, false );
+  cfg.m_SourceHeight = 128;
+  cfg.m_conformanceWindowMode = 2;
+  cfg.m_aiPad[1] = 16;
+  cfg.m_numSlicesInPic = 3;
+  TESTT( vvenc_init_config_parameter( &cfg ), "Slice count must use padded CTU rows" );
+  TEST( vvenc_init_config_parameter( &cfg ) );
+
+  vvenc_config_default( &cfg );
+  fillEncoderParameters( cfg, false );
+  cfg.m_SourceWidth = 32;
+  cfg.m_SourceHeight = 1088;
+  cfg.m_FrameRate = 1;
+  cfg.m_CTUSize = 32;
+  cfg.m_level = VVENC_LEVEL2;
+  cfg.m_numSlicesInPic = 18;
+  TESTT( !vvenc_init_config_parameter( &cfg ), "Multi-slice level limit must be enforced" );
+}
+
 int testLibParameterRanges()
 {
+  testMultiSliceConfiguration();
   vvenc_config vvencParams;
   vvenc_config_default( &vvencParams );
 

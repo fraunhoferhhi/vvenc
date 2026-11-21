@@ -854,6 +854,8 @@ struct PPS
   bool                   tileIdxDeltaPresent;          //!< tile index delta present flag
 
   std::vector<SliceMap>  sliceMap;                     //!< list of CTU maps for each slice in the picture
+  std::vector<RectSlice> rectSlices;                   //!< rectangular slice geometry for each slice in the picture
+  std::vector<uint32_t>  ctuToSliceIdx;                //!< mapping between CTU raster address and slice index
   std::vector<SubPic>    subPics;                      //!< list of subpictures in the picture
 
   bool             loopFilterAcrossTilesEnabled;        //!< loop filtering applied across tiles flag
@@ -936,7 +938,21 @@ public:
 
     return tileRowResIdx + tileRowResIdxRest;
   }
-  bool                   canFilterCtuBdry( int ctuX, int ctuY, int offX, int offY ) const { return loopFilterAcrossTilesEnabled || getTileIdx( ctuX, ctuY ) == getTileIdx( ctuX + offX, ctuY + offY ); }
+  bool                   canFilterCtuBdry( int ctuX, int ctuY, int offX, int offY ) const
+  {
+    const int neighborX = ctuX + offX;
+    const int neighborY = ctuY + offY;
+    if( neighborX < 0 || neighborY < 0 || neighborX >= picWidthInCtu || neighborY >= picHeightInCtu )
+    {
+      return false;
+    }
+    if( !loopFilterAcrossTilesEnabled && getTileIdx( ctuX, ctuY ) != getTileIdx( neighborX, neighborY ) )
+    {
+      return false;
+    }
+    return loopFilterAcrossSlicesEnabled || numSlicesInPic == 1
+           || ctuToSliceIdx[ctuY * picWidthInCtu + ctuX] == ctuToSliceIdx[neighborY * picWidthInCtu + neighborX];
+  }
   
   const SubPic&          getSubPicFromPos(const Position& pos)  const;
   const SubPic&          getSubPicFromCU (const CodingUnit& cu) const;

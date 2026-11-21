@@ -170,7 +170,7 @@ public:
 
   // compress and encode slice
   void    compressSlice       ( Picture* pic );      ///< analysis stage of slices
-  void    encodeSliceData     ( Picture* pic );
+  void    encodeSliceData     ( Picture* pic, int sliceIdx );
   void    saoDisabledRate     ( CodingStructure& cs, SAOBlkParam* reconParams );
   void    finishCompressSlice ( Picture* pic, Slice& slice );
 

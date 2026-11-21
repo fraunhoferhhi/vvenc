@@ -492,8 +492,17 @@ EncCu::~EncCu()
 void EncCu::encodeCtu( Picture* pic, int (&prevQP)[MAX_NUM_CH], uint32_t ctuXPosInCtus, uint32_t ctuYPosInCtus )
 {
   CodingStructure&     cs          = *pic->cs;
-  Slice*               slice       = cs.slice;
+  Slice* const         pictureSlice = cs.slice;
   const PreCalcValues& pcv         = *cs.pcv;
+  const int ctuRsAddr = ctuYPosInCtus * pcv.widthInCtus + ctuXPosInCtus;
+  Slice* const slice = pic->ctuSlice[ctuRsAddr];
+  const bool firstCtuInSlice = ctuRsAddr == slice->sliceMap.ctuAddrInSlice[0];
+  if( cs.pps->numSlicesInPic > 1 )
+  {
+    // The shared picture CS can only be rebound while CTU encoding is serial.
+    CHECK( m_pcEncCfg->m_numThreads > 1, "Multiple slices require serial CTU encoding" );
+    cs.slice = slice;
+  }
 
 #if ENABLE_MEASURE_SEARCH_SPACE
   if( ctuXPosInCtus == 0 && ctuYPosInCtus == 0 )
@@ -504,8 +513,6 @@ void EncCu::encodeCtu( Picture* pic, int (&prevQP)[MAX_NUM_CH], uint32_t ctuXPos
   }
 
 #endif
-  const int ctuRsAddr                 = ctuYPosInCtus * pcv.widthInCtus + ctuXPosInCtus;
-
   const Position pos (ctuXPosInCtus * pcv.maxCUSize, ctuYPosInCtus * pcv.maxCUSize);
   const UnitArea ctuArea( cs.area.chromaFormat, Area( pos.x, pos.y, pcv.maxCUSize, pcv.maxCUSize ) );
   DTRACE_UPDATE( g_trace_ctx, std::make_pair( "ctu", ctuRsAddr ) );
@@ -524,17 +531,18 @@ void EncCu::encodeCtu( Picture* pic, int (&prevQP)[MAX_NUM_CH], uint32_t ctuXPos
   {
     m_CABACEstimator->initCtxModels( *slice );
 
-    if( m_pcEncCfg->m_entropyCodingSyncEnabled && ( ctuYPosInCtus > tileYPosInCtus ) )
+    if( m_pcEncCfg->m_entropyCodingSyncEnabled && ctuYPosInCtus > tileYPosInCtus
+        && pic->ctuSlice[ctuRsAddr - pcv.widthInCtus] == slice )
     {
       m_CABACEstimator->getCtx() = m_syncPicCtx[slice->pps->getTileLineId( ctuXPosInCtus, ctuYPosInCtus - 1 )];
     }
 
     prevQP[CH_L] = prevQP[CH_C] = slice->sliceQp; // hlm: call CU::predictQP() here!
   }
-  else if( ctuXPosInCtus == tileXPosInCtus && ctuYPosInCtus == tileYPosInCtus )
+  else if( firstCtuInSlice || ( ctuXPosInCtus == tileXPosInCtus && ctuYPosInCtus == tileYPosInCtus ) )
   {
     m_CABACEstimator->initCtxModels( *slice );
-    prevQP[CH_L] = prevQP[CH_C] = slice->sliceQp; // hlm: call CU::predictQP() here!
+    prevQP[CH_L] = prevQP[CH_C] = slice->sliceQp;
   }
 
   xCompressCtu( cs, ctuArea, ctuRsAddr, prevQP );
@@ -549,6 +557,10 @@ void EncCu::encodeCtu( Picture* pic, int (&prevQP)[MAX_NUM_CH], uint32_t ctuXPos
   }
 
   DTRACE_AREA_CRC( g_trace_ctx, D_CRC, cs, ctuArea );
+  if( cs.pps->numSlicesInPic > 1 )
+  {
+    cs.slice = pictureSlice;
+  }
 }
 
 // ====================================================================================================================

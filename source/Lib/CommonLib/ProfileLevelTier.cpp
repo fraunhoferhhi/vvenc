@@ -161,6 +161,18 @@ void LevelTierFeatures::getMaxTileColsRowsPerLevel( vvencLevel level, uint32_t &
   maxRows = MAX_TILES / MAX_TILE_COLS;
 }
 
+uint32_t LevelTierFeatures::getMaxSlicesPerLevel( vvencLevel level )
+{
+  for( const auto& info : mainLevelTierInfo )
+  {
+    if( level == info.level )
+    {
+      return info.maxSlicesPerAu;
+    }
+  }
+  return MAX_SLICES;
+}
+
 void ProfileLevelTierFeatures::extractPTLInformation(const SPS &sps)
 {
   const ProfileTierLevel &spsPtl = sps.profileTierLevel;

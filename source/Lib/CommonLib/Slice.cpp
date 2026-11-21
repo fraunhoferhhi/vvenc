@@ -1800,25 +1800,74 @@ void PPS::initTiles()
  */
 void PPS::initRectSliceMap( const SPS* sps )
 {
-  //currently only one slice is allowed
   if( sps )
   {
     CHECK( sps->numSubPics > 1, "SubPic encoding not yet supported" );
   }
-  
-  CHECK( numSlicesInPic > MAX_SLICES, "Number of slices in picture exceeds valid range" );
-  sliceMap.resize( numSlicesInPic );
 
-  sliceMap[0].initSliceMap();
-  
-  uint32_t tileX = 0, tileY = 0;  
-  for( uint32_t j = 0; j < numTileRows; j++ )
+  CHECK( numSlicesInPic > MAX_SLICES, "Number of slices in picture exceeds valid range" );
+  CHECK( numSlicesInPic < 1,           "Number of slices in picture must be at least one" );
+
+  sliceMap.clear();
+  sliceMap.resize( numSlicesInPic );
+  rectSlices.clear();
+  rectSlices.resize( numSlicesInPic );
+  ctuToSliceIdx.assign( picWidthInCtu * picHeightInCtu, 0 );
+
+  if( numSlicesInPic == 1 )
   {
-    for( uint32_t k = 0; k < numTileCols; k++ )
+    sliceMap[0].initSliceMap();
+
+    uint32_t tileX = 0, tileY = 0;
+    for( uint32_t j = 0; j < numTileRows; j++ )
     {
-      sliceMap[0].addCtusToSlice( tileColBd[tileX + k], tileColBd[tileX + k +1],
-                                  tileRowBd[tileY + j], tileRowBd[tileY + j +1], picWidthInCtu );
+      for( uint32_t k = 0; k < numTileCols; k++ )
+      {
+        sliceMap[0].addCtusToSlice( tileColBd[tileX + k], tileColBd[tileX + k +1],
+                                    tileRowBd[tileY + j], tileRowBd[tileY + j +1], picWidthInCtu );
+      }
     }
+
+    rectSlices[0].tileIdx            = 0;
+    rectSlices[0].sliceWidthInTiles  = numTileCols;
+    rectSlices[0].sliceHeightInTiles = numTileRows;
+    rectSlices[0].numSlicesInTile    = 1;
+    rectSlices[0].sliceHeightInCtu   = picHeightInCtu;
+
+    checkSliceMap();
+    return;
+  }
+
+  CHECK( numTileCols != 1 || numTileRows != 1, "Multiple slices currently require a single tile" );
+  CHECK( numSlicesInPic > picHeightInCtu,      "Number of slices exceeds the number of CTU rows" );
+
+  const uint32_t baseRows = picHeightInCtu / numSlicesInPic;
+  const uint32_t extraRows = picHeightInCtu % numSlicesInPic;
+  uint32_t y = 0;
+  for( uint32_t i = 0; i < numSlicesInPic; i++ )
+  {
+    const uint32_t height = baseRows + ( i < extraRows ? 1u : 0u );
+
+    sliceMap[i].initSliceMap();
+    sliceMap[i].sliceID = i;
+    sliceMap[i].addCtusToSlice( 0, picWidthInCtu, y, y + height, picWidthInCtu );
+
+    RectSlice& rs      = rectSlices[i];
+    rs.tileIdx            = 0;
+    rs.sliceWidthInTiles  = 1;
+    rs.sliceHeightInTiles = 1;
+    rs.numSlicesInTile    = ( i == 0 ) ? numSlicesInPic : 0;
+    rs.sliceHeightInCtu   = height;
+
+    for( uint32_t yy = y; yy < y + height; yy++ )
+    {
+      for( uint32_t xx = 0; xx < picWidthInCtu; xx++ )
+      {
+        ctuToSliceIdx[yy * picWidthInCtu + xx] = i;
+      }
+    }
+
+    y += height;
   }
 
   checkSliceMap();

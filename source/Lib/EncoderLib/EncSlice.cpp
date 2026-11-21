@@ -313,12 +313,17 @@ void EncSlice::initPic( Picture* pic )
 {
   Slice* slice = pic->cs->slice;
 
-  if( slice->pps->numTileCols * slice->pps->numTileRows > 1 )
+  if( slice->pps->numSlicesInPic > 1 )
+  {
+    slice->sliceMap = slice->pps->sliceMap[slice->independentSliceIdx];
+  }
+  else if( slice->pps->numTileCols * slice->pps->numTileRows > 1 )
   {
     slice->sliceMap = slice->pps->sliceMap[0];
   }
   else
   {
+    slice->sliceMap.initSliceMap();
     slice->sliceMap.addCtusToSlice( 0, pic->cs->pcv->widthInCtus, 0, pic->cs->pcv->heightInCtus, pic->cs->pcv->widthInCtus);
   }
 
@@ -1494,12 +1499,12 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
   return false;
 }
 
-void EncSlice::encodeSliceData( Picture* pic )
+void EncSlice::encodeSliceData( Picture* pic, int sliceIdx )
 {
   CodingStructure& cs              = *pic->cs;
   Slice* const slice               = cs.slice;
+  const uint32_t numCtuInSlice     = slice->sliceMap.numCtuInSlice;
   const uint32_t startCtuTsAddr    = slice->sliceMap.ctuAddrInSlice[0];
-  const uint32_t boundingCtuTsAddr = cs.pcv->sizeInCtus;
   const bool wavefrontsEnabled     = slice->sps->entropyCodingSyncEnabled;
 
   // this ensures that independently encoded bitstream chunks can be combined to bit-equal
@@ -1518,15 +1523,17 @@ void EncSlice::encodeSliceData( Picture* pic )
   const uint32_t widthInCtus      = pcv.widthInCtus;
   uint32_t uiSubStrm              = 0;
   const int numSubstreamsColumns  = slice->pps->numTileCols;
-  const int numSubstreamRows      = slice->sps->entropyCodingSyncEnabled ? pic->cs->pcv->heightInCtus : slice->pps->numTileRows;
-  const int numSubstreams         = std::max<int>( numSubstreamRows * numSubstreamsColumns, 0/*(int)pic->brickMap->bricks.size()*/ );
+  const int sliceHeightInCtus     = (int)( numCtuInSlice / widthInCtus );
+  const int numSubstreamsRows     = slice->sps->entropyCodingSyncEnabled ? sliceHeightInCtus : slice->pps->numTileRows;
+  const int numSubstreams         = std::max<int>( numSubstreamsRows * numSubstreamsColumns, 0/*(int)pic->brickMap->bricks.size()*/ );
   std::vector<OutputBitstream> substreamsOut( numSubstreams );
 
   slice->clearSubstreamSizes();
 
-  for( uint32_t ctuTsAddr = startCtuTsAddr; ctuTsAddr < boundingCtuTsAddr; ctuTsAddr++ )
+  for( uint32_t ctuIdx = 0; ctuIdx < numCtuInSlice; ctuIdx++ )
   {
-    const uint32_t ctuRsAddr            = slice->sliceMap.ctuAddrInSlice[ctuTsAddr];
+    const uint32_t ctuTsAddr            = startCtuTsAddr + ctuIdx;
+    const uint32_t ctuRsAddr            = slice->sliceMap.ctuAddrInSlice[ctuIdx];
     const uint32_t ctuXPosInCtus        = ctuRsAddr % widthInCtus;
     const uint32_t ctuYPosInCtus        = ctuRsAddr / widthInCtus;
     const uint32_t tileXPosInCtus       = slice->pps->tileColBd[cs.pps->ctuToTileCol[ctuXPosInCtus]];
@@ -1572,9 +1579,10 @@ void EncSlice::encodeSliceData( Picture* pic )
     }
 
     // terminate the sub-stream, if required (end of slice-segment, end of tile, end of wavefront-CTU-row):
-    bool isMoreCTUsinSlice = ctuTsAddr != (boundingCtuTsAddr - 1);
-    bool isLastCTUinTile   = isMoreCTUsinSlice && slice->pps->getTileIdx( ctuRsAddr ) != slice->pps->getTileIdx( slice->sliceMap.ctuAddrInSlice[ctuTsAddr+1] );
-    bool isLastCTUinWPP    = wavefrontsEnabled && isMoreCTUsinSlice && !isLastCTUinTile && ( (slice->sliceMap.ctuAddrInSlice[ctuTsAddr+1] % widthInCtus) == cs.pps->tileColBd[cs.pps->ctuToTileCol[slice->sliceMap.ctuAddrInSlice[ctuTsAddr+1] % widthInCtus]] ); //TODO: adjust tile bound condition
+    bool isMoreCTUsinSlice = ctuIdx + 1 < numCtuInSlice;
+    const uint32_t nextCtuRsAddr = isMoreCTUsinSlice ? slice->sliceMap.ctuAddrInSlice[ctuIdx+1] : 0;
+    bool isLastCTUinTile   = isMoreCTUsinSlice && slice->pps->getTileIdx( ctuRsAddr ) != slice->pps->getTileIdx( nextCtuRsAddr );
+    bool isLastCTUinWPP    = wavefrontsEnabled && isMoreCTUsinSlice && !isLastCTUinTile && ( ( nextCtuRsAddr % widthInCtus ) == cs.pps->tileColBd[cs.pps->ctuToTileCol[ nextCtuRsAddr % widthInCtus ]] ); //TODO: adjust tile bound condition
 
     if (isLastCTUinWPP || !isMoreCTUsinSlice || isLastCTUinTile )         // this the the last CTU of either tile/brick/WPP/slice
     {
@@ -1602,7 +1610,7 @@ void EncSlice::encodeSliceData( Picture* pic )
   }
 
   // concatenate substreams
-  OutputBitstream& outStream = pic->sliceDataStreams[ 0/*slice->sliceIdx*/ ];
+  OutputBitstream& outStream = pic->sliceDataStreams[ sliceIdx ];
   for ( int i = 0; i < slice->getNumberOfSubstreamSizes() + 1; i++ )
   {
     outStream.addSubstream( &(substreamsOut[ i ]) );

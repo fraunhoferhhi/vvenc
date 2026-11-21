@@ -1124,6 +1124,7 @@ void EncGOP::xInitPPS(PPS &pps, const SPS &sps) const
   pps.subPics.clear();
   pps.subPics.resize(1);
   pps.subPics[0].init( pps.picWidthInCtu, pps.picHeightInCtu, pps.picWidthInLumaSamples, pps.picHeightInLumaSamples);
+  pps.subPics[0].numSlicesInSubPic  = m_pcEncCfg->m_numSlicesInPic;
   pps.useDQP                        = bUseDQP;
 
   if ( m_pcEncCfg->m_cuChromaQpOffsetSubdiv >= 0 )
@@ -1200,7 +1201,7 @@ void EncGOP::xInitPPS(PPS &pps, const SPS &sps) const
   CHECK( pps.numRefIdxL0DefaultActive > 15, "num default ref index active exceeds maximum value");
   CHECK( pps.numRefIdxL1DefaultActive > 15, "num default ref index active exceeds maximum value");
 
-  pps.noPicPartition = !m_pcEncCfg->m_picPartitionFlag;
+  pps.noPicPartition = !( m_pcEncCfg->m_picPartitionFlag || m_pcEncCfg->m_numSlicesInPic > 1 );
   pps.ctuSize        = sps.CTUSize;
   pps.log2CtuSize    = Log2( sps.CTUSize );
 
@@ -1223,6 +1224,7 @@ void EncGOP::xInitPPSforTiles(PPS &pps,const SPS &sps) const
     pps.sliceMap.clear();
     pps.sliceMap.resize(1);
     pps.sliceMap[0].addCtusToSlice(0, pps.picWidthInCtu, 0, pps.picHeightInCtu, pps.picWidthInCtu);
+    pps.ctuToSliceIdx.assign( pps.picWidthInCtu * pps.picHeightInCtu, 0 );
   }
   else
   {
@@ -2506,10 +2508,28 @@ int EncGOP::xWritePictureSlices( Picture& pic, AccessUnitList& accessUnit, HLSWr
   Slice* slice        = pic.slices[ 0 ];
   const int numSlices = (int)( pic.slices.size() );
   unsigned  numBytes  = 0;
+  unsigned  pictureHeaderBytes = 0;
+
+  // A separate PH avoids repeating picture-level state in every slice.
+  if ( numSlices > 1 )
+  {
+    for ( int i = 0; i < numSlices; i++ )
+    {
+      pic.slices[ i ]->pictureHeaderInSliceHeader = false;
+    }
+    pic.cs->slice = pic.slices[ 0 ];
+    OutputNALUnit nalu( VVENC_NAL_UNIT_PH, slice->TLayer );
+    hlsWriter.setBitstream( &nalu.m_Bitstream );
+    hlsWriter.codePictureHeader( pic.cs->picHeader, true );
+    pic.actualHeadBits += hlsWriter.getNumberOfWrittenBits();
+    accessUnit.push_back( new NALUnitEBSP( nalu ) );
+    pictureHeaderBytes = unsigned( accessUnit.back()->m_nalUnitData.str().size() );
+  }
 
   for ( int sliceIdx = 0; sliceIdx < numSlices; sliceIdx++ )
   {
     slice = pic.slices[ sliceIdx ];
+    pic.cs->slice = slice;
 
     if ( sliceIdx > 0 && slice->sliceType != VVENC_I_SLICE )
     {
@@ -2533,7 +2553,7 @@ int EncGOP::xWritePictureSlices( Picture& pic, AccessUnitList& accessUnit, HLSWr
 
   xCabacZeroWordPadding( pic, slice, pic.sliceDataNumBins, numBytes, accessUnit.back()->m_nalUnitData );
 
-  return numBytes * 8;
+  return ( numBytes + pictureHeaderBytes ) * 8;
 }
 
 // True when the two film grain characteristics SEI messages would be written with the same syntax element values.

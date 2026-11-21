@@ -213,7 +213,7 @@ public:
   const DCI*                    dci;
   ParameterSetMap<APS>          picApsMap;
   std::deque<Slice*>            slices;
-  std::vector<const Slice*>     ctuSlice;
+  std::vector<Slice*>           ctuSlice;
   SEIMessages                   SEIs;
   BlkStat                       picBlkStat;
   std::vector<OutputBitstream>  sliceDataStreams;

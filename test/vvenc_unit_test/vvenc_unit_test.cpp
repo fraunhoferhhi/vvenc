@@ -69,6 +69,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/MCTF.h"
 #include "CommonLib/RdCost.h"
 #include "CommonLib/SampleAdaptiveOffset.h"
+#include "CommonLib/Slice.h"
 #include "CommonLib/TrQuant.h"
 #include "CommonLib/TrQuant_EMT.h"
 #include "CommonLib/TypeDef.h"
@@ -7221,6 +7222,106 @@ static bool test_RefreshMarking()
   return passed;
 }
 
+static bool test_MultiSliceMap()
+{
+  bool passed = true;
+  for( const unsigned width : { 1u, 3u, 7u } )
+  {
+    for( const unsigned height : { 1u, 2u, 3u, 4u, 5u, 9u, 17u } )
+    {
+      for( unsigned count = 1; count <= height; ++count )
+      {
+        PPS pps;
+        pps.log2CtuSize = 6;
+        pps.picWidthInCtu = width;
+        pps.picHeightInCtu = height;
+        pps.picWidthInLumaSamples = width * 64;
+        pps.picHeightInLumaSamples = height * 64;
+        pps.numExpTileCols = pps.numExpTileRows = 1;
+        pps.tileColWidth = { width };
+        pps.tileRowHeight = { height };
+        pps.numSlicesInPic = count;
+        pps.initTiles();
+        pps.initRectSliceMap( nullptr );
+        pps.initRectSliceMap( nullptr );
+
+        std::ostringstream context;
+        context << "MultiSliceMap " << width << "x" << height << " slices=" << count;
+        std::vector<unsigned> owners( width * height );
+        unsigned startRow = 0;
+        for( unsigned idx = 0; idx < count; ++idx )
+        {
+          const unsigned rows = height / count + ( idx < height % count ? 1 : 0 );
+          const SliceMap& map = pps.sliceMap[idx];
+          passed = compare_value( context.str() + " height", rows, pps.rectSlices[idx].sliceHeightInCtu ) && passed;
+          passed = compare_value( context.str() + " CTU count", rows * width,
+                                  static_cast<unsigned>( map.ctuAddrInSlice.size() ) ) && passed;
+          for( unsigned local = 0; local < rows * width; ++local )
+          {
+            const unsigned addr = startRow * width + local;
+            owners[addr] = idx;
+            passed = compare_value<unsigned>( context.str() + " address", addr, map.ctuAddrInSlice[local] ) && passed;
+            passed = compare_value( context.str() + " owner", idx, pps.ctuToSliceIdx[addr] ) && passed;
+          }
+          startRow += rows;
+        }
+        for( const bool acrossSlices : { false, true } )
+        {
+          pps.loopFilterAcrossSlicesEnabled = acrossSlices;
+          for( const bool acrossTiles : { false, true } )
+          {
+            pps.loopFilterAcrossTilesEnabled = acrossTiles;
+            for( int y = 0; y < height; ++y )
+            {
+              for( int x = 0; x < width; ++x )
+              {
+                for( int offY = -1; offY <= 1; ++offY )
+                {
+                  for( int offX = -1; offX <= 1; ++offX )
+                  {
+                    const int nx = x + offX;
+                    const int ny = y + offY;
+                    const bool inside = nx >= 0 && ny >= 0 && nx < width && ny < height;
+                    const bool expected = inside && ( acrossSlices || owners[y * width + x] == owners[ny * width + nx] );
+                    passed = compare_value( context.str() + " filter boundary", expected,
+                                            pps.canFilterCtuBdry( x, y, offX, offY ) ) && passed;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  PPS pps;
+  pps.log2CtuSize = 6;
+  pps.picWidthInCtu = 4;
+  pps.picHeightInCtu = 2;
+  pps.picWidthInLumaSamples = 256;
+  pps.picHeightInLumaSamples = 128;
+  pps.numExpTileCols = 2;
+  pps.numExpTileRows = 1;
+  pps.tileColWidth = { 2, 2 };
+  pps.tileRowHeight = { 2 };
+  pps.numSlicesInPic = 1;
+  pps.initTiles();
+  pps.initRectSliceMap( nullptr );
+  for( const bool acrossSlices : { false, true } )
+  {
+    pps.loopFilterAcrossSlicesEnabled = acrossSlices;
+    for( const bool acrossTiles : { false, true } )
+    {
+      pps.loopFilterAcrossTilesEnabled = acrossTiles;
+      passed = compare_value( "MultiSliceMap single-slice tile boundary", acrossTiles,
+                              pps.canFilterCtuBdry( 1, 0, 1, 0 ) ) && passed;
+      passed = compare_value( "MultiSliceMap single-slice inside tile", true,
+                              pps.canFilterCtuBdry( 0, 0, 1, 0 ) ) && passed;
+    }
+  }
+  return passed;
+}
+
 bool test_ThreadPool();   // test_ThreadPool.cpp
 
 struct UnitTestEntry
@@ -7280,6 +7381,7 @@ static const UnitTestEntry test_suites[] = {
     { "CuTreeRefs", test_CuTreeRefs },
     { "ThreadPool", test_ThreadPool },
     { "RefreshMarking", test_RefreshMarking },
+    { "MultiSliceMap", test_MultiSliceMap },
 };
 
 struct UnitTestArgs

@@ -281,15 +281,11 @@ void EncSampleAdaptiveOffset::getCtuStatistics( CodingStructure& cs, std::vector
 
   deriveLoopFilterBoundaryAvailibility( cs, ctuArea.Y(), isLeftAvail, isAboveAvail, isAboveLeftAvail );
 
-  // NOTE: The number of skipped lines during gathering CTU statistics depends on the slice boundary availabilities.
-  // For simplicity, here only picture boundaries are considered.
-
   isRightAvail      = ( ctuArea.Y().x + pcv.maxCUSize < pcv.lumaWidth  );
   isBelowAvail      = ( ctuArea.Y().y + pcv.maxCUSize < pcv.lumaHeight );
   isAboveRightAvail = ( ( ctuArea.Y().y > 0 ) && ( isRightAvail ) );
 
-  CHECK( !cs.pps->loopFilterAcrossSlicesEnabled, "Not implemented" );
-  if( cs.pps->getNumTiles() > 1 && !cs.pps->loopFilterAcrossTilesEnabled )
+  if( !cs.pps->loopFilterAcrossSlicesEnabled || !cs.pps->loopFilterAcrossTilesEnabled )
   {
     const int ctuX    = ctuArea.lx() >> cs.pcv->maxCUSizeLog2;
     const int ctuY    = ctuArea.ly() >> cs.pcv->maxCUSizeLog2;
