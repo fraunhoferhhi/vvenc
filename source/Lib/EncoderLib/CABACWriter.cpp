@@ -153,23 +153,24 @@ void CABACWriter::end_of_slice()
 //    bool  coding_tree_unit( cs, area, qp, ctuRsAddr, skipSao, skipAlf )
 //================================================================================
 
-void CABACWriter::coding_tree_unit( CodingStructure& cs, const UnitArea& area, int (&qps)[2], unsigned ctuRsAddr, bool skipSao /* = false */, bool skipAlf /* = false */ )
+void CABACWriter::coding_tree_unit( CodingStructure& cs, const UnitArea& area, int (&qps)[2], unsigned ctuRsAddr, bool skipSao /* = false */, bool skipAlf /* = false */, Slice* sliceOverride /* = nullptr */ )
 {
+  const Slice& slice = *( sliceOverride ? sliceOverride : cs.slice );
   CUCtx cuCtx( qps[CH_L] );
   Partitioner *partitioner = &m_partitioner[0];
 
-  partitioner->initCtu( area, CH_L, *cs.slice );
+  partitioner->initCtu( area, CH_L, slice );
 
   if( !skipSao )
   {
-    sao( *cs.slice, ctuRsAddr );
+    sao( slice, ctuRsAddr );
   }
 
   if (!skipAlf)
   {
     for (int compIdx = 0; compIdx < MAX_NUM_COMP; compIdx++)
     {
-      if(cs.slice->alfEnabled[compIdx])
+      if(slice.alfEnabled[compIdx])
       {
         codeAlfCtuEnabledFlag(cs, ctuRsAddr, compIdx);
         if (isLuma(ComponentID(compIdx)))
@@ -178,7 +179,7 @@ void CABACWriter::coding_tree_unit( CodingStructure& cs, const UnitArea& area, i
         }
         if (isChroma(ComponentID(compIdx)))
         {
-          codeAlfCtuAlternative(cs, ctuRsAddr, compIdx, &cs.slice->alfAps[cs.slice->chromaApsId]->alfParam );
+          codeAlfCtuAlternative(cs, ctuRsAddr, compIdx, &slice.alfAps[slice.chromaApsId]->alfParam );
         }
       }
     }
@@ -188,16 +189,16 @@ void CABACWriter::coding_tree_unit( CodingStructure& cs, const UnitArea& area, i
   {
     for ( int compIdx = 1; compIdx < getNumberValidComponents( cs.pcv->chrFormat ); compIdx++ )
     {
-      if (cs.slice->ccAlfFilterParam.ccAlfFilterEnabled[compIdx - 1])
+      if (slice.ccAlfFilterParam.ccAlfFilterEnabled[compIdx - 1])
       {
-        const int filterCount   = cs.slice->ccAlfFilterParam.ccAlfFilterCount[compIdx - 1];
+        const int filterCount   = slice.ccAlfFilterParam.ccAlfFilterCount[compIdx - 1];
 
         const int      ry = ctuRsAddr / cs.pcv->widthInCtus;
         const int      rx = ctuRsAddr % cs.pcv->widthInCtus;
         const Position lumaPos(rx * cs.pcv->maxCUSize, ry * cs.pcv->maxCUSize);
 
-        codeCcAlfFilterControlIdc(cs.slice->ccAlfFilterControl[compIdx - 1][ctuRsAddr], cs, ComponentID(compIdx),
-                                  ctuRsAddr, cs.slice->ccAlfFilterControl[compIdx - 1], lumaPos, filterCount);
+        codeCcAlfFilterControlIdc(slice.ccAlfFilterControl[compIdx - 1][ctuRsAddr], cs, ComponentID(compIdx),
+                                  ctuRsAddr, slice.ccAlfFilterControl[compIdx - 1], lumaPos, filterCount);
       }
     }
   }
@@ -206,7 +207,7 @@ void CABACWriter::coding_tree_unit( CodingStructure& cs, const UnitArea& area, i
   {
     CUCtx chromaCuCtx(qps[CH_C]);
     Partitioner *chromaPartitioner = &m_partitioner[1];
-    chromaPartitioner->initCtu(area, CH_C, *cs.slice);
+    chromaPartitioner->initCtu(area, CH_C, slice);
     coding_tree(cs, *partitioner, cuCtx, chromaPartitioner, &chromaCuCtx);
     qps[CH_L] = cuCtx.qp;
     qps[CH_C] = chromaCuCtx.qp;
@@ -218,7 +219,7 @@ void CABACWriter::coding_tree_unit( CodingStructure& cs, const UnitArea& area, i
     if( CS::isDualITree( cs ) && cs.pcv->chrFormat != CHROMA_400 )
     {
       CUCtx cuCtxChroma( qps[CH_C] );
-      partitioner->initCtu( area, CH_C, *cs.slice );
+      partitioner->initCtu( area, CH_C, slice );
       coding_tree( cs, *partitioner, cuCtxChroma );
       qps[CH_C] = cuCtxChroma.qp;
     }
@@ -397,7 +398,7 @@ void CABACWriter::coding_tree(const CodingStructure& cs, Partitioner& partitione
     cuCtx.qgStart    = true;
     cuCtx.isDQPCoded          = false;
   }
-  if( cs.slice->chromaQpAdjEnabled && partitioner.currQgChromaEnable() )
+  if( cu.slice->chromaQpAdjEnabled && partitioner.currQgChromaEnable() )
   {
     cuCtx.isChromaQpAdjCoded  = false;
   }
@@ -409,13 +410,13 @@ void CABACWriter::coding_tree(const CodingStructure& cs, Partitioner& partitione
       pCuCtxChroma->qgStart    = true;
       pCuCtxChroma->isDQPCoded = false;
     }
-    if (cs.slice->chromaQpAdjEnabled && pPartitionerChroma->currQgChromaEnable())
+    if (cu.slice->chromaQpAdjEnabled && pPartitionerChroma->currQgChromaEnable())
     {
       pCuCtxChroma->isChromaQpAdjCoded = false;
     }
   }
 
-  determineNeighborCus( cs, partitioner.currArea(), partitioner.chType, partitioner.treeType );
+  determineNeighborCus( cs, partitioner.currArea(), partitioner.chType, partitioner.treeType, cu.slice );
 
   const PartSplit splitMode = CU::getSplitAtDepth( cu, partitioner.currDepth );
 
@@ -2975,7 +2976,7 @@ void CABACWriter::codeAlfCtuEnabledFlag( CodingStructure& cs, uint32_t ctuRsAddr
   int                 ry = ctuRsAddr / frame_width_in_ctus;
   int                 rx = ctuRsAddr - ry * frame_width_in_ctus;
   const Position      pos( rx * cs.pcv->maxCUSize, ry * cs.pcv->maxCUSize );
-  const uint32_t      curSliceIdx = cs.slice->independentSliceIdx;
+  const uint32_t      curSliceIdx = cs.picture->ctuSlice[ctuRsAddr]->independentSliceIdx;
   const uint32_t      curTileIdx  = cs.pps->getTileIdx( pos );
   bool                leftAvail   = cs.getCURestricted( pos.offset( -(int)pcv.maxCUSize, 0 ), pos, curSliceIdx, curTileIdx, CH_L, TREE_D ) ? true : false;
   bool                aboveAvail  = cs.getCURestricted( pos.offset( 0, -(int)pcv.maxCUSize ), pos, curSliceIdx, curTileIdx, CH_L, TREE_D ) ? true : false;
@@ -2997,7 +2998,7 @@ void CABACWriter::codeCcAlfFilterControlIdc(uint8_t idcVal, CodingStructure &cs,
 {
   CHECK(idcVal > filterCount, "Filter index is too large");
 
-  const uint32_t curSliceIdx    = cs.slice->independentSliceIdx;
+  const uint32_t curSliceIdx    = cs.picture->ctuSlice[curIdx]->independentSliceIdx;
   const uint32_t curTileIdx     = cs.pps->getTileIdx( lumaPos );
   Position       leftLumaPos    = lumaPos.offset(-(int)cs.pcv->maxCUSize, 0);
   Position       aboveLumaPos   = lumaPos.offset(0, -(int)cs.pcv->maxCUSize);
@@ -3083,6 +3084,7 @@ void CABACWriter::codeAlfCtuFilterIndex(CodingStructure& cs, uint32_t ctuRsAddr)
 
   const short* alfCtbFilterIndex = cs.slice->pic->m_alfCtbFilterIndex.data();
   const unsigned filterSetIdx = alfCtbFilterIndex[ctuRsAddr];
+  // Filter RDO updates the canonical slice's candidate APS count.
   unsigned numAps = cs.slice->numAps;
   unsigned numAvailableFiltSets = numAps + NUM_FIXED_FILTER_SETS;
   if (numAvailableFiltSets > NUM_FIXED_FILTER_SETS)

@@ -593,10 +593,11 @@ template<typename T>
 class IStreamToArr
 {
   public:
-    IStreamToArr( T* v, size_t maxSize )
+    IStreamToArr( T* v, size_t maxSize, bool readAllLines = false )
     : _valVec        ( v )
     , _maxSize       ( maxSize )
     , _curSize       ( nullptr )
+    , _readAllLines  ( readAllLines )
     {
     }
 
@@ -604,6 +605,7 @@ class IStreamToArr
     : _valVec        ( v )
     , _maxSize       ( maxSize )
     , _curSize       ( curSize )
+    , _readAllLines  ( false )
     {
     }
 
@@ -621,6 +623,7 @@ class IStreamToArr
     T*     _valVec;
     size_t _maxSize;
     int*   _curSize;
+    bool   _readAllLines;
 };
 
 template<typename T>
@@ -681,6 +684,21 @@ template<>
 inline std::istream& operator >> ( std::istream& in, IStreamToArr<char>& toArr )
 {
   for( size_t i = 0; i < toArr._maxSize; i++ ) memset(&toArr._valVec[i],0, sizeof(char));
+
+  if( toArr._readAllLines )
+  {
+    std::ostringstream text;
+    text << in.rdbuf();
+    const std::string value = text.str();
+    if( value.empty() || value == "\"\"" || value == "[]" || value == "empty" || value == "''" )
+    {
+      return in;
+    }
+    const size_t size = std::min( value.size(), toArr._maxSize - 1 );
+    value.copy( toArr._valVec, size );
+    if( value.size() >= toArr._maxSize ) in.setstate( std::ios::failbit );
+    return in;
+  }
 
   bool fail = false;
   size_t size = 0;

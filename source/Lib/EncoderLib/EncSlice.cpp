@@ -945,6 +945,7 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
   const PPS&       pps           = *slice.pps;
   const PreCalcValues& pcv       = *cs.pcv;
   const int ctuRsAddr            = ctuEncParam->ctuRsAddr;
+  const Slice& ctuSlice          = *pic->ctuSlice[ctuRsAddr];
   const int ctuPosX              = ctuEncParam->ctuPosX;
   const int ctuPosY              = ctuEncParam->ctuPosY;
   const int x                    = ctuPosX << pcv.maxCUSizeLog2;
@@ -979,14 +980,15 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
         if( syncLines )
         {
           const bool lineStart = ctuPosX == 0 || ( tileParallel && slice.pps->getTileIdx( ctuPosX, ctuPosY ) != slice.pps->getTileIdx( ctuPosX - 1, ctuPosY ) );
-          if( lineStart && !refPicCtuLineReady( slice, ctuPosY + (int)syncLines, pcv ) )
+          if( lineStart && !refPicCtuLineReady( ctuSlice, ctuPosY + (int)syncLines, pcv ) )
           {
             return false;
           }
         }
 
         // general wpp conditions, top and top-right ctu have to be encoded
-        if( encSlice->m_pcEncCfg->m_tileParallelCtuEnc && ctuPosY > 0 && slice.pps->getTileIdx( ctuPosX, ctuPosY ) != slice.pps->getTileIdx( ctuPosX, ctuPosY - 1 ) )
+        const bool qpaNeedsAbove = pps.numSlicesInPic > 1 && encSlice->m_pcEncCfg->m_internalUsePerceptQPATempFiltISlice == 2;
+        if( encSlice->m_pcEncCfg->m_tileParallelCtuEnc && !qpaNeedsAbove && ctuPosY > 0 && slice.pps->getTileIdx( ctuPosX, ctuPosY ) != slice.pps->getTileIdx( ctuPosX, ctuPosY - 1 ) )
           ; // allow parallel processing of CTU-encoding on independent tiles
         else if( ctuPosY > 0                                  && processStates[ ctuRsAddr - ctuStride     ] <= CTU_ENCODE )
           return false;
@@ -1194,9 +1196,10 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
       {
         // ensure all surrounding ctu's are filtered (ALF will use pixels of adjacent CTU's)
         // due to wpp condition above in SAO_FILTER, only right, bottom and bottom-right ctu have to be checked
-        if( checkCtuTaskNbRgt   ( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, SAO_FILTER ) ) return false;
-        if( checkCtuTaskNbBot   ( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, SAO_FILTER ) ) return false;
-        if( checkCtuTaskNbBotRgt( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, SAO_FILTER ) ) return false;
+        const bool waitAcrossBoundaries = pps.numSlicesInPic > 1;
+        if( checkCtuTaskNbRgt   ( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, SAO_FILTER, waitAcrossBoundaries ) ) return false;
+        if( checkCtuTaskNbBot   ( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, SAO_FILTER, waitAcrossBoundaries ) ) return false;
+        if( checkCtuTaskNbBotRgt( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, SAO_FILTER, 1, waitAcrossBoundaries ) ) return false;
 
         if( checkReadyState )
           return true;

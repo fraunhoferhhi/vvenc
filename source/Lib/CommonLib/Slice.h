@@ -958,7 +958,7 @@ public:
   const SubPic&          getSubPicFromCU (const CodingUnit& cu) const;
 
   void initTiles();
-  void initRectSliceMap( const SPS* sps );
+  void initRectSliceMap( const SPS* sps, const char* tileBounds = nullptr );
   void checkSliceMap();
 
 };

@@ -52,6 +52,8 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "UnitTools.h"
 #include "dtrace_next.h"
 
+#include <sstream>
+
 //! \ingroup CommonLib
 //! \{
 
@@ -1798,7 +1800,7 @@ void PPS::initTiles()
 /**
  - initialize memory for rectangular slice parameters
  */
-void PPS::initRectSliceMap( const SPS* sps )
+void PPS::initRectSliceMap( const SPS* sps, const char* tileBounds )
 {
   if( sps )
   {
@@ -1814,6 +1816,65 @@ void PPS::initRectSliceMap( const SPS* sps )
   rectSlices.resize( numSlicesInPic );
   ctuToSliceIdx.assign( picWidthInCtu * picHeightInCtu, 0 );
 
+  if( tileBounds && tileBounds[0] )
+  {
+    std::istringstream bounds( tileBounds );
+    std::vector<bool> covered( getNumTiles(), false );
+    tileIdxDeltaPresent = numSlicesInPic > 2;
+    for( uint32_t i = 0; i < numSlicesInPic; i++ )
+    {
+      int64_t first, last;
+      CHECK( !( bounds >> first >> last ), "RectSliceTileBounds requires one top-left/bottom-right tile pair per slice" );
+      CHECK( first < 0 || last < 0 || first >= getNumTiles() || last >= getNumTiles(), "RectSliceTileBounds tile index out of range" );
+      const uint32_t x = first % numTileCols;
+      const uint32_t y = first / numTileCols;
+      const uint32_t right = last % numTileCols;
+      const uint32_t bottom = last / numTileCols;
+      CHECK( right < x || bottom < y, "RectSliceTileBounds has reversed rectangle corners" );
+      CHECK( i == 0 && first != 0, "First rectangular slice must start at tile 0" );
+      CHECK( i + 1 == numSlicesInPic && last != getNumTiles() - 1, "Last rectangular slice must end at the bottom-right tile" );
+      RectSlice& rs = rectSlices[i];
+      rs.tileIdx = uint32_t( first );
+      rs.sliceWidthInTiles = right - x + 1;
+      rs.sliceHeightInTiles = bottom - y + 1;
+      rs.numSlicesInTile = 1;
+      rs.sliceHeightInCtu = tileRowBd[bottom + 1] - tileRowBd[y];
+      if( i > 0 && !tileIdxDeltaPresent )
+      {
+        const RectSlice& previous = rectSlices[i - 1];
+        uint32_t inferred = previous.tileIdx + previous.sliceWidthInTiles;
+        if( inferred % numTileCols == 0 )
+        {
+          inferred += ( previous.sliceHeightInTiles - 1 ) * numTileCols;
+        }
+        CHECK( rs.tileIdx != inferred, "RectSliceTileBounds order cannot be inferred for two slices" );
+      }
+      sliceMap[i].initSliceMap();
+      sliceMap[i].sliceID = i;
+      for( uint32_t row = y; row <= bottom; row++ )
+      {
+        for( uint32_t col = x; col <= right; col++ )
+        {
+          const uint32_t tile = row * numTileCols + col;
+          CHECK( covered[tile], "RectSliceTileBounds rectangles overlap" );
+          covered[tile] = true;
+          sliceMap[i].addCtusToSlice( tileColBd[col], tileColBd[col + 1],
+                                      tileRowBd[row], tileRowBd[row + 1], picWidthInCtu );
+        }
+      }
+      for( const int ctu : sliceMap[i].ctuAddrInSlice )
+      {
+        ctuToSliceIdx[ctu] = i;
+      }
+    }
+    bounds >> std::ws;
+    CHECK( !bounds.eof(), "RectSliceTileBounds has extra values or invalid characters" );
+    CHECK( std::find( covered.begin(), covered.end(), false ) != covered.end(), "RectSliceTileBounds does not cover every tile" );
+    checkSliceMap();
+    return;
+  }
+
+  tileIdxDeltaPresent = false;
   if( numSlicesInPic == 1 )
   {
     sliceMap[0].initSliceMap();

@@ -487,7 +487,8 @@ void EncGOP::xProcessPictures( AccessUnitList& auList, PicList& doneList )
         if( pic != outPic )
         {
           pic->actualHeadBits  = outPic->actualHeadBits;
-          pic->actualTotalBits = pic->sliceDataStreams[0].getNumberOfWrittenBits();
+          pic->actualTotalBits = 0;
+          for( const auto& stream : pic->sliceDataStreams ) pic->actualTotalBits += stream.getNumberOfWrittenBits();
         }
         m_pcRateCtrl->updateAfterPicEncRC( pic );
       }
@@ -1239,7 +1240,7 @@ void EncGOP::xInitPPSforTiles(PPS &pps,const SPS &sps) const
     pps.initTiles();
     pps.rectSlice            = true;
     pps.tileIdxDeltaPresent  = false;
-    pps.initRectSliceMap( &sps );
+    pps.initRectSliceMap( &sps, m_pcEncCfg->m_rectSliceTileBounds );
   }
 }
 
@@ -1621,7 +1622,8 @@ void EncGOP::xUpdateRcIfp()
       auto pic = *it;
       if( pic->isReconstructed )
       {
-        pic->actualTotalBits = pic->sliceDataStreams[0].getNumberOfWrittenBits();
+        pic->actualTotalBits = 0;
+        for( const auto& stream : pic->sliceDataStreams ) pic->actualTotalBits += stream.getNumberOfWrittenBits();
         pic->refCounter--;
         m_pcRateCtrl->updateAfterPicEncRC( pic );
         it = m_rcUpdateList.erase( it );
@@ -1781,7 +1783,8 @@ void EncGOP::xUpdateRateCap()
     auto pic = *it;
     if( pic->isReconstructed )
     {
-      const unsigned uibits = pic->sliceDataStreams[0].getNumberOfWrittenBits();
+      unsigned uibits = 0;
+      for( const auto& stream : pic->sliceDataStreams ) uibits += stream.getNumberOfWrittenBits();
 
       if( !pic->gopEntry->m_isStartOfIntra && pic->gopEntry->m_scType == SCT_NONE )
       {

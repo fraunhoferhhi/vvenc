@@ -721,7 +721,7 @@ void CodingStructure::destroyCoeffs()
   }
 }
 
-void CodingStructure::initSubStructure( CodingStructure& subStruct, const ChannelType _chType, const UnitArea& subArea, const bool isTuEnc, PelStorage* pOrgBuffer )
+void CodingStructure::initSubStructure( CodingStructure& subStruct, const ChannelType _chType, const UnitArea& subArea, const bool isTuEnc, PelStorage* pOrgBuffer, Slice* sliceOverride )
 {
   CHECK( this == &subStruct, "Trying to init self as sub-structure" );
 
@@ -751,7 +751,7 @@ void CodingStructure::initSubStructure( CodingStructure& subStruct, const Channe
 
   memcpy(subStruct.alfAps, alfAps, sizeof(alfAps));
 
-  subStruct.slice     = slice;
+  subStruct.slice     = sliceOverride ? sliceOverride : slice;
   subStruct.baseQP    = baseQP;
   subStruct.prevQP[_chType]
                       = prevQP[_chType];

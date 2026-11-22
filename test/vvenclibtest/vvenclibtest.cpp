@@ -52,6 +52,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <string>
 #include <fstream>
 #include <cstring>
+#include <cstddef>
 #include <vector>
 #include <tuple>
 #include <unordered_set>
@@ -233,6 +234,358 @@ int testParamList( const std::string& w, T& testParam, vvenc_config& vvencParams
   return numFails == g_numFails ? 0 : 1;
 }
 
+static void initRectSliceTestConfig( vvenc_config& cfg )
+{
+  vvenc_config_default( &cfg );
+  fillEncoderParameters( cfg, false );
+  cfg.m_SourceWidth = 320;
+  cfg.m_SourceHeight = 272;
+  cfg.m_CTUSize = 64;
+  cfg.m_level = VVENC_LEVEL4;
+}
+
+static void testRectSliceConfiguration()
+{
+  vvenc_config cfg;
+  vvenc_config_default( &cfg );
+  static_assert( sizeof( cfg.m_rectSliceTileBounds ) == 2 * VVENC_MAX_STRING_LEN,
+                 "Rectangle bounds must retain the unused23 byte capacity" );
+  static_assert( offsetof( vvenc_config, m_rectSliceTileBounds ) == offsetof( vvenc_config, m_cfgUnused22 ) + sizeof( bool ),
+                 "Rectangle bounds must retain the unused23 position" );
+  static_assert( offsetof( vvenc_config, m_listTracingChannels ) == offsetof( vvenc_config, m_rectSliceTileBounds )
+                                                                 + 2 * VVENC_MAX_STRING_LEN,
+                 "Rectangle bounds must not move the following configuration field" );
+  TESTT( cfg.m_rectSliceTileBounds[0] != '\0', "Native rectangle bounds default must be empty" );
+  vvenc_init_default( &cfg, 320, 272, 60, 0, 32, VVENC_FASTER );
+  TESTT( cfg.m_rectSliceTileBounds[0] != '\0', "SDK rectangle bounds default must be empty" );
+
+  struct RectCase
+  {
+    const char* name;
+    std::vector<unsigned> widths, heights;
+    unsigned count;
+    const char* bounds;
+  };
+  const RectCase cases[] = {
+    { "native vertical unions", { 1, 3, 1 }, { 2, 3 }, 3, "0 3 1 4 2 5" },
+    { "native horizontal unions", { 1, 3, 1 }, { 1, 2, 2 }, 3, "0 2 3 5 6 8" },
+    { "native two inferred vertical unions", { 1, 3, 1 }, { 2, 3 }, 2, "0 3 1 5" },
+    { "native two inferred horizontal unions", { 1, 3, 1 }, { 1, 2, 2 }, 2, "0 5 6 8" },
+    { "native multi-width multi-height unions", { 1, 2, 3, 1 }, { 2, 1, 3 }, 3, "0 5 2 7 8 11" },
+    { "native irregular negative delta", { 1, 3, 1 }, { 1, 2, 2 }, 4, "0 0 3 6 1 2 4 8" },
+    { "native whitespace-separated unions", { 1, 3, 1 }, { 2, 3 }, 3, " \t0\t3\n1 4\r\n2 5 \t" },
+    { "native full rectangle", { 1, 3, 1 }, { 2, 3 }, 1, "0 5" },
+    { "native one tile rectangle", { 5 }, { 5 }, 1, "0 0" },
+  };
+  for( const RectCase& c : cases )
+  {
+    initRectSliceTestConfig( cfg );
+    const unsigned cols = static_cast<unsigned>( c.widths.size() );
+    const unsigned rows = static_cast<unsigned>( c.heights.size() );
+    unsigned width = 0, height = 0;
+    for( unsigned col = 0; col < cols; ++col )
+    {
+      cfg.m_tileColumnWidth[col] = c.widths[col];
+      width += c.widths[col];
+    }
+    for( unsigned row = 0; row < rows; ++row )
+    {
+      cfg.m_tileRowHeight[row] = c.heights[row];
+      height += c.heights[row];
+    }
+    cfg.m_SourceWidth = width * 64;
+    cfg.m_SourceHeight = height * 64 - 16;
+    const std::string fullBounds = "0 " + std::to_string( cols * rows - 1 );
+    for( unsigned phase = 0; phase < 6; ++phase )
+    {
+      const bool original = phase == 0 || phase == 1 || phase == 5;
+      const bool full = phase == 3 || phase == 4;
+      const char* bounds = original ? c.bounds : phase == 3 ? fullBounds.c_str() : "";
+      const unsigned count = original ? c.count : full ? 1u : cols * rows;
+      cfg.m_numSlicesInPic = count;
+      std::memset( cfg.m_rectSliceTileBounds, 0, sizeof( cfg.m_rectSliceTileBounds ) );
+      std::memcpy( cfg.m_rectSliceTileBounds, bounds, std::strlen( bounds ) );
+      if( count > 1 )
+      {
+        cfg.m_numThreads = 8;
+        cfg.m_ensureWppBitEqual = 1;
+        cfg.m_mtProfile = 0;
+        cfg.m_ifp = 1;
+        cfg.m_ifpLines = 2;
+        cfg.m_maxParallelFrames = 4;
+        cfg.m_numParallelGOPs = 2;
+      }
+      try
+      {
+        const bool failed = vvenc_init_config_parameter( &cfg );
+        TESTT( failed, c.name << " phase=" << phase );
+        if( failed )
+        {
+          break;
+        }
+        TESTT( cfg.m_numSlicesInPic != count || cfg.m_numTileCols != static_cast<int>( cols )
+               || cfg.m_numTileRows != static_cast<int>( rows ), c.name << " explicit counts phase=" << phase );
+        TESTT( std::strcmp( cfg.m_rectSliceTileBounds, bounds ) != 0, c.name << " bounds retained phase=" << phase );
+        for( unsigned col = 0; col < cols; ++col )
+        {
+          TESTT( cfg.m_tileColumnWidth[col] != c.widths[col], c.name << " normalized column=" << col );
+        }
+        for( unsigned row = 0; row < rows; ++row )
+        {
+          TESTT( cfg.m_tileRowHeight[row] != c.heights[row], c.name << " normalized row=" << row );
+        }
+        if( count > 1 )
+        {
+          TESTT( cfg.m_numThreads != 8 || cfg.m_maxParallelFrames != 0 || cfg.m_numParallelGOPs != 0
+                 || cfg.m_ifp != 0 || cfg.m_ifpLines != 0, c.name << " worker count retained, frame parallelism disabled phase=" << phase );
+        }
+      }
+      catch( ... )
+      {
+        ERROR( c.name << " configuration must not throw phase=" << phase );
+        break;
+      }
+    }
+  }
+
+  struct InvalidCase { const char* name; unsigned count; const char* bounds; };
+  const InvalidCase invalidCases[] = {
+    { "zero explicit count", 0, "0 3 1 4 2 5" },
+    { "excess explicit count", 601, "0 3 1 4 2 5" },
+    { "count not inferred from bounds", 1, "0 3 1 4 2 5" },
+    { "count smaller than pairs", 2, "0 3 1 5 2 5" },
+    { "count larger than pairs", 4, "0 3 1 4 2 5" },
+    { "whitespace only", 3, " \t\r\n" },
+    { "missing pair", 3, "0 3 1 4" },
+    { "odd token count", 3, "0 3 1 4 2" },
+    { "malformed token", 3, "0 3 1 x 2 5" },
+    { "decimal token", 3, "0 3 1.0 4 2 5" },
+    { "comma separators", 3, "0,3 1,4 2,5" },
+    { "extra pair", 3, "0 3 1 4 2 5 0 0" },
+    { "trailing junk", 3, "0 3 1 4 2 5x" },
+    { "integer parse overflow", 3, "0 3 1 4 2 9223372036854775808" },
+    { "negative tile", 3, "0 3 -1 4 2 5" },
+    { "first tile out of range", 3, "0 3 6 4 2 5" },
+    { "last tile out of range", 3, "0 3 1 6 2 5" },
+    { "reversed columns", 3, "0 0 2 3 1 5" },
+    { "reversed rows", 3, "0 0 3 1 2 5" },
+    { "overlap", 3, "0 3 1 4 1 5" },
+    { "gap", 3, "0 0 1 4 2 5" },
+    { "first restriction with full coverage", 3, "1 4 0 3 2 5" },
+    { "final restriction with full coverage", 4, "0 0 1 1 3 5 2 2" },
+    { "two-slice inference", 2, "0 0 2 5" },
+    { "one partial rectangle", 1, "0 3" },
+  };
+  for( const InvalidCase& c : invalidCases )
+  {
+    initRectSliceTestConfig( cfg );
+    cfg.m_tileColumnWidth[0] = 1;
+    cfg.m_tileColumnWidth[1] = 3;
+    cfg.m_tileColumnWidth[2] = 1;
+    cfg.m_tileRowHeight[0] = 2;
+    cfg.m_tileRowHeight[1] = 3;
+    cfg.m_numSlicesInPic = c.count;
+    std::strcpy( cfg.m_rectSliceTileBounds, c.bounds );
+    try
+    {
+      TESTT( !vvenc_init_config_parameter( &cfg ), "Native rectangle must reject " << c.name );
+    }
+    catch( ... )
+    {
+      ERROR( "Native rectangle rejection must not throw: " << c.name );
+    }
+  }
+
+  for( const auto& c : { std::make_pair( "0 0", true ), std::make_pair( "garbage", false ),
+                         std::make_pair( "0 1", false ), std::make_pair( "0 0 0 0", false ) } )
+  {
+    initRectSliceTestConfig( cfg );
+    std::strcpy( cfg.m_rectSliceTileBounds, c.first );
+    TESTT( vvenc_init_config_parameter( &cfg ) == c.second, "One-slice bounds without explicit tiles: " << c.first );
+  }
+
+  initRectSliceTestConfig( cfg );
+  cfg.m_SourceWidth = 416;
+  cfg.m_SourceHeight = 240;
+  cfg.m_numThreads = 1;
+  TESTT( vvenc_set_param( &cfg, VVENC_OPT_TILES, "2x2" ), "Inferred tile signaling setup" );
+  for( unsigned phase = 0; phase < 6; phase++ )
+  {
+    TESTT( vvenc_init_config_parameter( &cfg ), "Inferred tile signaling initialization=" << phase );
+    TESTT( cfg.m_numExpTileCols != 1 || cfg.m_numExpTileRows != 1,
+           "Repeated initialization must preserve inferred tile signaling phase=" << phase );
+  }
+
+  // A raw SDK field need not originate from the string parser: bound every read before parsing it.
+  initRectSliceTestConfig( cfg );
+  cfg.m_numSlicesInPic = 3;
+  std::memset( cfg.m_rectSliceTileBounds, '1', sizeof( cfg.m_rectSliceTileBounds ) );
+  vvencEncoder* enc = nullptr;
+  try
+  {
+    TESTT( !vvenc_init_config_parameter( &cfg ), "Unterminated raw rectangle field must be rejected" );
+    enc = vvenc_encoder_create();
+    TESTT( enc == nullptr, "Create encoder for raw rectangle validation" );
+    if( enc )
+    {
+      TESTT( vvenc_check_config( enc, &cfg ) == 0, "Native check_config must reject unterminated rectangle field" );
+    }
+  }
+  catch( ... )
+  {
+    ERROR( "Unterminated raw rectangle field rejection must not throw" );
+  }
+  if( enc )
+  {
+    vvenc_encoder_close( enc );
+  }
+}
+
+static void testRectSliceStringApi()
+{
+  vvenc_config cfg;
+  initRectSliceTestConfig( cfg );
+  TESTT( cfg.m_rectSliceTileBounds[0] != '\0', "String API rectangle bounds default must be empty" );
+  struct RectCase
+  {
+    const char* name;
+    const char* tiles;
+    const char* columnWidths;
+    const char* rowHeights;
+    unsigned count;
+    const char* bounds;
+  };
+  const RectCase cases[] = {
+    { "vertical unions", "3x2", nullptr, nullptr, 3, "0 3 1 4 2 5" },
+    { "horizontal unions", "3x3", nullptr, nullptr, 3, "0 2 3 5 6 8" },
+    { "two inferred vertical unions", "3x2", nullptr, nullptr, 2, "0 3 1 5" },
+    { "two inferred horizontal unions", "3x3", nullptr, nullptr, 2, "0 5 6 8" },
+    { "nonuniform multi-width multi-height unions", nullptr, "1 2 3 1", "2 1 3", 3, "0 5 2 7 8 11" },
+    { "irregular negative delta", nullptr, "1 3", "1 2", 4, "0 0 3 6 1 2 4 8" },
+    { "tabs and leading/trailing whitespace", "3x2", nullptr, nullptr, 3, " \t0\t3 1 4 2 5 \t" },
+    { "multiline whitespace", "3x2", nullptr, nullptr, 3, "0 3\n1 4\n2 5" },
+    { "full rectangle", "3x2", nullptr, nullptr, 1, "0 5" },
+    { "one tile rectangle", "1x1", nullptr, nullptr, 1, "0 0" },
+  };
+  for( const RectCase& c : cases )
+  {
+    for( const char* option : { "RectSliceTileBounds", VVENC_OPT_RECTSLICEBOUNDS } )
+    {
+      initRectSliceTestConfig( cfg );
+      if( c.columnWidths && std::strcmp( c.columnWidths, "1 2 3 1" ) == 0 )
+      {
+        cfg.m_SourceWidth = 448;
+        cfg.m_SourceHeight = 368;
+      }
+      if( c.tiles )
+      {
+        TESTT( vvenc_set_param( &cfg, VVENC_OPT_TILES, c.tiles ), c.name << " Tiles API" );
+      }
+      if( c.columnWidths )
+      {
+        TESTT( vvenc_set_param( &cfg, "TileColumnWidthArray", c.columnWidths ), c.name << " column array API" );
+        TESTT( vvenc_set_param( &cfg, "TileRowHeightArray", c.rowHeights ), c.name << " row array API" );
+      }
+      const std::string count = std::to_string( c.count );
+      TESTT( vvenc_set_param( &cfg, "Slices", count.c_str() ), c.name << " explicit slice count API" );
+      TESTT( vvenc_set_param( &cfg, option, c.bounds ), c.name << " " << option );
+      TESTT( std::strcmp( cfg.m_rectSliceTileBounds, c.bounds ) != 0, c.name << " parser must preserve all pairs" );
+      TESTT( cfg.m_numSlicesInPic != c.count, c.name << " parser must not infer slice count" );
+      try
+      {
+        TESTT( vvenc_init_config_parameter( &cfg ), c.name << " string API configuration" );
+        TESTT( cfg.m_numSlicesInPic != c.count, c.name << " normalization must preserve explicit count" );
+      }
+      catch( ... )
+      {
+        ERROR( c.name << " string API configuration must not throw" );
+      }
+    }
+  }
+
+  struct InvalidCase { const char* name; unsigned count; const char* bounds; };
+  const InvalidCase invalidCases[] = {
+    { "required count left at default", 1, "0 3 1 4 2 5" },
+    { "zero count", 0, "0 3 1 4 2 5" },
+    { "excess count", 601, "0 3 1 4 2 5" },
+    { "count mismatch", 4, "0 3 1 4 2 5" },
+    { "odd tokens", 3, "0 3 1 4 2" },
+    { "malformed token", 3, "0 3 1 x 2 5" },
+    { "extra pair", 3, "0 3 1 4 2 5 0 0" },
+    { "out of range", 3, "0 3 1 4 2 6" },
+    { "negative index", 3, "0 3 -1 4 2 5" },
+    { "reversed corners", 3, "0 0 2 3 1 5" },
+    { "overlap", 3, "0 3 1 4 1 5" },
+    { "gap", 3, "0 0 1 4 2 5" },
+    { "first restriction", 3, "1 4 0 3 2 5" },
+    { "final restriction", 4, "0 0 1 1 3 5 2 2" },
+    { "two-slice inference", 2, "0 0 2 5" },
+  };
+  for( const InvalidCase& c : invalidCases )
+  {
+    initRectSliceTestConfig( cfg );
+    cfg.m_numSlicesInPic = c.count;
+    TESTT( vvenc_set_param( &cfg, VVENC_OPT_TILES, "3x2" ), c.name << " invalid layout tile setup" );
+    // This option stores text; semantic rejection belongs to config initialization, not truncation.
+    TESTT( vvenc_set_param( &cfg, VVENC_OPT_RECTSLICEBOUNDS, c.bounds ), c.name << " text storage API" );
+    TESTT( cfg.m_numSlicesInPic != c.count, c.name << " must retain explicit count even for invalid bounds" );
+    try
+    {
+      TESTT( !vvenc_init_config_parameter( &cfg ), "String API rectangle must reject " << c.name );
+    }
+    catch( ... )
+    {
+      ERROR( c.name << " string API rectangle rejection must not throw" );
+    }
+  }
+
+  for( const char* option : { "RectSliceTileBounds", VVENC_OPT_RECTSLICEBOUNDS } )
+  {
+    initRectSliceTestConfig( cfg );
+    const size_t capacity = sizeof( cfg.m_rectSliceTileBounds );
+    const std::string validBounds = "0 3 1 4 2 5";
+    const std::string largest = validBounds + std::string( capacity - 1 - validBounds.size(), ' ' );
+    cfg.m_numSlicesInPic = 3;
+    TESTT( vvenc_set_param( &cfg, VVENC_OPT_TILES, "3x2" ), "Maximum-length rectangle tile setup" );
+    TESTT( vvenc_set_param( &cfg, option, largest.c_str() ), "Capacity minus one rectangle text must fit" );
+    TESTT( cfg.m_rectSliceTileBounds[capacity - 1] != '\0' || std::strcmp( cfg.m_rectSliceTileBounds, largest.c_str() ) != 0,
+           "Maximum-length rectangle text must remain terminated and untruncated" );
+    TESTT( vvenc_init_config_parameter( &cfg ), "Maximum-length valid rectangle text must initialize" );
+    for( const size_t length : { capacity, capacity + 1, capacity * 2 } )
+    {
+      initRectSliceTestConfig( cfg );
+      cfg.m_cfgUnused22 = true;
+      cfg.m_listTracingChannels = true;
+      std::strcpy( cfg.m_traceRule, "rectangle-overflow-sentinel" );
+      const std::string oversized = validBounds + std::string( length - validBounds.size(), ' ' );
+      TESTT( vvenc_set_param( &cfg, option, oversized.c_str() ) != VVENC_PARAM_BAD_VALUE,
+             "Rectangle string overflow must reject length=" << length );
+      TESTT( std::memchr( cfg.m_rectSliceTileBounds, '\0', capacity ) == nullptr,
+             "Rejected rectangle string must still be safely terminated" );
+      TESTT( !cfg.m_cfgUnused22 || !cfg.m_listTracingChannels
+             || std::strcmp( cfg.m_traceRule, "rectangle-overflow-sentinel" ) != 0,
+             "Rectangle string overflow must not overwrite adjacent fields" );
+      TESTT( vvenc_set_param( &cfg, option, validBounds.c_str() ), "Rectangle parser recovery after overflow" );
+      TESTT( std::strcmp( cfg.m_rectSliceTileBounds, validBounds.c_str() ) != 0, "Recovery must replace rejected text" );
+    }
+    for( const char* empty : { "", "[]", "empty" } )
+    {
+      TESTT( vvenc_set_param( &cfg, option, validBounds.c_str() ), "Set rectangle bounds before clearing" );
+      TESTT( vvenc_set_param( &cfg, option, empty ), "Clear rectangle bounds to automatic layout" );
+      TESTT( cfg.m_rectSliceTileBounds[0] != '\0', "Clearing rectangle bounds must restore empty default" );
+    }
+  }
+
+  // Revalidation must not skip the new rectangle field after tile arrays have been normalized.
+  initRectSliceTestConfig( cfg );
+  cfg.m_numSlicesInPic = 3;
+  TESTT( vvenc_set_param( &cfg, VVENC_OPT_TILES, "3x2" ), "Repeated rectangle tile setup" );
+  TESTT( vvenc_set_param( &cfg, VVENC_OPT_RECTSLICEBOUNDS, "0 3 1 4 2 5" ), "Repeated valid rectangle setup" );
+  TESTT( vvenc_init_config_parameter( &cfg ), "Initialize rectangle before invalid replacement" );
+  TESTT( vvenc_set_param( &cfg, VVENC_OPT_RECTSLICEBOUNDS, "0 3 1 4 1 5" ), "Replace normalized rectangle with overlap" );
+  TESTT( !vvenc_init_config_parameter( &cfg ), "Repeated initialization must reject overlapping replacement rectangles" );
+}
+
 static void testMultiSliceConfiguration()
 {
   for( unsigned count : { 0u, 1u, 2u, 3u, 4u, 601u } )
@@ -251,7 +604,7 @@ static void testMultiSliceConfiguration()
     TESTT( vvenc_init_config_parameter( &cfg ) == valid, "Multi-slice count validation" );
     if( valid && count > 1 )
     {
-      TEST( cfg.m_numThreads != 1 || cfg.m_maxParallelFrames != 0 || cfg.m_numParallelGOPs != 0 || cfg.m_ifp != 0 || cfg.m_ifpLines != 0 );
+      TEST( cfg.m_numThreads != 8 || cfg.m_maxParallelFrames != 0 || cfg.m_numParallelGOPs != 0 || cfg.m_ifp != 0 || cfg.m_ifpLines != 0 );
       TEST( cfg.m_numTileCols != 1 || cfg.m_numTileRows != 1 );
       TESTT( vvenc_init_config_parameter( &cfg ), "Multi-slice repeated initialization" );
       TEST( cfg.m_numSlicesInPic != count );
@@ -320,8 +673,8 @@ static void testMultiSliceConfiguration()
         }
         TESTT( tiledCfg.m_numSlicesInPic != count || tiledCfg.m_numTileCols != static_cast<int>( cols )
                || tiledCfg.m_numTileRows != static_cast<int>( rows ), c.name << " normalized tile/slice counts" );
-        TESTT( tiledCfg.m_numThreads != 1 || tiledCfg.m_maxParallelFrames != 0 || tiledCfg.m_numParallelGOPs != 0
-               || tiledCfg.m_ifp != 0 || tiledCfg.m_ifpLines != 0, c.name << " serial overrides init=" << init );
+        TESTT( tiledCfg.m_numThreads != 8 || tiledCfg.m_maxParallelFrames != 0 || tiledCfg.m_numParallelGOPs != 0
+               || tiledCfg.m_ifp != 0 || tiledCfg.m_ifpLines != 0, c.name << " worker count retained, frame parallelism disabled init=" << init );
         for( unsigned col = 0; col < cols; ++col )
         {
           TESTT( tiledCfg.m_tileColumnWidth[col] != c.widths[col], c.name << " normalized column=" << col << " init=" << init );
@@ -365,6 +718,8 @@ static void testMultiSliceConfiguration()
   cfg.m_level = VVENC_LEVEL2;
   cfg.m_numSlicesInPic = 18;
   TESTT( !vvenc_init_config_parameter( &cfg ), "Multi-slice level limit must be enforced" );
+
+  testRectSliceConfiguration();
 }
 
 int testLibParameterRanges()
@@ -1425,6 +1780,7 @@ int testStringApiInterface()
   testfunc( "checkSDKStringApiFractionalQP", &checkSDKStringApiFractionalQP, false );
   testfunc( "checkSDKStringApiInvalid", &checkSDKStringApiInvalid, true );
   testfunc( "checkSDKStringApiNoValue", &checkSDKStringApiNoValue, false );
+  testRectSliceStringApi();
 
   return 0;
 }

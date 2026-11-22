@@ -492,17 +492,10 @@ EncCu::~EncCu()
 void EncCu::encodeCtu( Picture* pic, int (&prevQP)[MAX_NUM_CH], uint32_t ctuXPosInCtus, uint32_t ctuYPosInCtus )
 {
   CodingStructure&     cs          = *pic->cs;
-  Slice* const         pictureSlice = cs.slice;
   const PreCalcValues& pcv         = *cs.pcv;
   const int ctuRsAddr = ctuYPosInCtus * pcv.widthInCtus + ctuXPosInCtus;
   Slice* const slice = pic->ctuSlice[ctuRsAddr];
   const bool firstCtuInSlice = ctuRsAddr == slice->sliceMap.ctuAddrInSlice[0];
-  if( cs.pps->numSlicesInPic > 1 )
-  {
-    // The shared picture CS can only be rebound while CTU encoding is serial.
-    CHECK( m_pcEncCfg->m_numThreads > 1, "Multiple slices require serial CTU encoding" );
-    cs.slice = slice;
-  }
 
 #if ENABLE_MEASURE_SEARCH_SPACE
   if( ctuXPosInCtus == 0 && ctuYPosInCtus == 0 )
@@ -520,7 +513,7 @@ void EncCu::encodeCtu( Picture* pic, int (&prevQP)[MAX_NUM_CH], uint32_t ctuXPos
   const int tileXPosInCtus = cs.pps->tileColBd[cs.pps->ctuToTileCol[ctuXPosInCtus]];
   const int tileYPosInCtus = cs.pps->tileRowBd[cs.pps->ctuToTileRow[ctuYPosInCtus]];
 
-  if( ( cs.slice->sliceType != VVENC_I_SLICE || cs.sps->IBC ) && ctuXPosInCtus == tileXPosInCtus )
+  if( ( slice->sliceType != VVENC_I_SLICE || cs.sps->IBC ) && ctuXPosInCtus == tileXPosInCtus )
   {
     const int tileRowId = cs.pps->getTileLineId( ctuXPosInCtus, ctuYPosInCtus );
     cs.motionLutBuf[tileRowId].lut.resize( 0 );
@@ -545,10 +538,10 @@ void EncCu::encodeCtu( Picture* pic, int (&prevQP)[MAX_NUM_CH], uint32_t ctuXPos
     prevQP[CH_L] = prevQP[CH_C] = slice->sliceQp;
   }
 
-  xCompressCtu( cs, ctuArea, ctuRsAddr, prevQP );
+  xCompressCtu( cs, ctuArea, ctuRsAddr, prevQP, *slice );
 
   m_CABACEstimator->resetBits();
-  m_CABACEstimator->coding_tree_unit( cs, ctuArea, prevQP, ctuRsAddr, true, true );
+  m_CABACEstimator->coding_tree_unit( cs, ctuArea, prevQP, ctuRsAddr, true, true, slice );
 
   // Store probabilities of second CTU in line into buffer - used only if wavefront-parallel-processing is enabled.
   if( ctuXPosInCtus == tileXPosInCtus && m_pcEncCfg->m_entropyCodingSyncEnabled )
@@ -557,25 +550,21 @@ void EncCu::encodeCtu( Picture* pic, int (&prevQP)[MAX_NUM_CH], uint32_t ctuXPos
   }
 
   DTRACE_AREA_CRC( g_trace_ctx, D_CRC, cs, ctuArea );
-  if( cs.pps->numSlicesInPic > 1 )
-  {
-    cs.slice = pictureSlice;
-  }
 }
 
 // ====================================================================================================================
 // Protected member functions
 // ====================================================================================================================
 
-void EncCu::xCompressCtu( CodingStructure& cs, const UnitArea& area, const unsigned ctuRsAddr, const int prevQP[] )
+void EncCu::xCompressCtu( CodingStructure& cs, const UnitArea& area, const unsigned ctuRsAddr, const int prevQP[], Slice& slice )
 {
   m_tileIdx = cs.pps->getTileIdx( area.lumaPos() );
 
-  m_modeCtrl.initCTUEncoding( *cs.slice, m_tileIdx );
+  m_modeCtrl.initCTUEncoding( slice, m_tileIdx );
 
   // init the partitioning manager
   Partitioner *partitioner = &m_partitioner;
-  partitioner->initCtu( area, CH_L, *cs.slice );
+  partitioner->initCtu( area, CH_L, slice );
   
   const Position& lumaPos = area.lumaPos();
   const bool leftSameTile  = lumaPos.x == 0 || m_tileIdx == cs.pps->getTileIdx( lumaPos.offset(-1, 0) );
@@ -593,8 +582,8 @@ void EncCu::xCompressCtu( CodingStructure& cs, const UnitArea& area, const unsig
   PelStorage* orgBuffer = &m_pOrgBuffer[0];
   CodingStructure *tempCS =  m_pTempCS [0];
   CodingStructure *bestCS =  m_pBestCS [0];
-  cs.initSubStructure( *tempCS, partitioner->chType, partitioner->currArea(), false, orgBuffer );
-  cs.initSubStructure( *bestCS, partitioner->chType, partitioner->currArea(), false, orgBuffer );
+  cs.initSubStructure( *tempCS, partitioner->chType, partitioner->currArea(), false, orgBuffer, &slice );
+  cs.initSubStructure( *bestCS, partitioner->chType, partitioner->currArea(), false, orgBuffer, &slice );
   PROFILER_SCOPE_AND_STAGE_EXT( 1, _TPROF, P_COMPRESS_CU, tempCS, CH_L );
 
   // copy the relevant area
@@ -602,7 +591,7 @@ void EncCu::xCompressCtu( CodingStructure& cs, const UnitArea& area, const unsig
   CPelUnitBuf org = cs.picture->getFilteredOrigBuffer().valid() ? cs.picture->getFiltOrigBuf( clippedArea ) : cs.picture->getOrigBuf( clippedArea );
   tempCS->getOrgBuf( clippedArea ).copyFrom( org );
   tempCS->currQP[CH_L] = bestCS->currQP[CH_L] =
-  tempCS->baseQP       = bestCS->baseQP       = cs.slice->sliceQp;
+  tempCS->baseQP       = bestCS->baseQP       = slice.sliceQp;
   tempCS->prevQP[CH_L] = bestCS->prevQP[CH_L] = prevQP[CH_L];
 
   xCompressCU( tempCS, bestCS, *partitioner );
@@ -624,12 +613,12 @@ void EncCu::xCompressCtu( CodingStructure& cs, const UnitArea& area, const unsig
   {
     m_CABACEstimator->getCtx() = m_CurrCtx->start;
 
-    partitioner->initCtu( area, CH_C, *cs.slice );
+    partitioner->initCtu( area, CH_C, slice );
 
-    cs.initSubStructure( *tempCS, partitioner->chType, partitioner->currArea(), false, orgBuffer );
-    cs.initSubStructure( *bestCS, partitioner->chType, partitioner->currArea(), false, orgBuffer );
+    cs.initSubStructure( *tempCS, partitioner->chType, partitioner->currArea(), false, orgBuffer, &slice );
+    cs.initSubStructure( *bestCS, partitioner->chType, partitioner->currArea(), false, orgBuffer, &slice );
     tempCS->currQP[CH_C] = bestCS->currQP[CH_C] =
-    tempCS->baseQP       = bestCS->baseQP       = cs.slice->sliceQp;
+    tempCS->baseQP       = bestCS->baseQP       = slice.sliceQp;
     tempCS->prevQP[CH_C] = bestCS->prevQP[CH_C] = prevQP[CH_C];
 
     xCompressCU( tempCS, bestCS, *partitioner );

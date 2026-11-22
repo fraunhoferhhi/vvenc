@@ -7222,6 +7222,272 @@ static bool test_RefreshMarking()
   return passed;
 }
 
+static bool test_CompleteTileRectSliceMap()
+{
+  struct RectCase
+  {
+    const char* name;
+    std::vector<unsigned> widths, heights;
+    const char* bounds;
+    std::vector<unsigned> corners;
+  };
+  const RectCase cases[] = {
+    { "vertical unions", { 2, 1, 3 }, { 1, 3 }, "0 3 1 4 2 5", { 0, 3, 1, 4, 2, 5 } },
+    { "horizontal unions", { 1, 3, 2 }, { 2, 1, 3 }, "0 2 3 5 6 8", { 0, 2, 3, 5, 6, 8 } },
+    { "two inferred vertical unions", { 2, 1, 3 }, { 1, 3 }, "0 3 1 5", { 0, 3, 1, 5 } },
+    { "two inferred horizontal unions", { 1, 3, 2 }, { 2, 1, 3 }, "0 5 6 8", { 0, 5, 6, 8 } },
+    { "multi-width multi-height unions", { 1, 2, 3, 1 }, { 2, 1, 3 }, "0 5 2 7 8 11", { 0, 5, 2, 7, 8, 11 } },
+    { "irregular negative delta", { 1, 3, 2 }, { 2, 1, 3 }, "0 0 3 6 1 2 4 8", { 0, 0, 3, 6, 1, 2, 4, 8 } },
+    { "whitespace-separated unions", { 2, 1, 3 }, { 1, 3 }, " \t0\t3\n1 4\r\n2 5 \t", { 0, 3, 1, 4, 2, 5 } },
+    { "one full rectangle", { 2, 1, 3 }, { 1, 3 }, "0 5", { 0, 5 } },
+    { "one tile rectangle", { 3 }, { 4 }, "0 0", { 0, 0 } },
+  };
+  bool passed = true;
+  for( const RectCase& c : cases )
+  {
+    const unsigned cols = static_cast<unsigned>( c.widths.size() );
+    const unsigned rows = static_cast<unsigned>( c.heights.size() );
+    const unsigned numTiles = cols * rows;
+    const unsigned width = std::accumulate( c.widths.begin(), c.widths.end(), 0u );
+    const unsigned height = std::accumulate( c.heights.begin(), c.heights.end(), 0u );
+    PPS pps;
+    pps.log2CtuSize = 6;
+    pps.picWidthInCtu = width;
+    pps.picHeightInCtu = height;
+    pps.picWidthInLumaSamples = width * 64 - 16;
+    pps.picHeightInLumaSamples = height * 64 - 16;
+    pps.numExpTileCols = cols;
+    pps.numExpTileRows = rows;
+    pps.tileColWidth.assign( c.widths.begin(), c.widths.end() );
+    pps.tileRowHeight.assign( c.heights.begin(), c.heights.end() );
+    pps.initTiles();
+
+    // Build the oracle from the input geometry, not the PPS boundaries or ownership maps.
+    std::vector<unsigned> xBd( cols + 1, 0 ), yBd( rows + 1, 0 );
+    std::partial_sum( c.widths.begin(), c.widths.end(), xBd.begin() + 1 );
+    std::partial_sum( c.heights.begin(), c.heights.end(), yBd.begin() + 1 );
+    std::vector<unsigned> tileOwners( width * height );
+    std::vector<std::vector<int>> tileAddresses( numTiles );
+    for( unsigned ty = 0; ty < rows; ++ty )
+    {
+      for( unsigned tx = 0; tx < cols; ++tx )
+      {
+        const unsigned tile = ty * cols + tx;
+        for( unsigned y = yBd[ty]; y < yBd[ty + 1]; ++y )
+        {
+          for( unsigned x = xBd[tx]; x < xBd[tx + 1]; ++x )
+          {
+            const unsigned addr = y * width + x;
+            tileOwners[addr] = tile;
+            tileAddresses[tile].push_back( static_cast<int>( addr ) );
+            passed = compare_value( std::string( c.name ) + " tile ownership", tile, pps.getTileIdx( addr ) ) && passed;
+          }
+        }
+      }
+    }
+
+    const std::string fullBounds = "0 " + std::to_string( numTiles - 1 );
+    // Reuse one PPS through explicit/default/N=1 layouts to expose stale maps and delta flags.
+    for( unsigned phase = 0; phase < 8; ++phase )
+    {
+      const bool original = phase == 0 || phase == 1 || phase == 5 || phase == 7;
+      const bool full = phase == 3 || phase == 4;
+      const char* bounds = original ? c.bounds : phase == 3 ? fullBounds.c_str() : phase == 6 ? "" : nullptr;
+      std::vector<unsigned> corners;
+      if( original )
+      {
+        corners = c.corners;
+      }
+      else if( full )
+      {
+        corners = { 0, numTiles - 1 };
+      }
+      else
+      {
+        for( unsigned tile = 0; tile < numTiles; ++tile )
+        {
+          corners.push_back( tile );
+          corners.push_back( tile );
+        }
+      }
+      const unsigned count = static_cast<unsigned>( corners.size() / 2 );
+      pps.numSlicesInPic = count;
+      std::ostringstream context;
+      context << "MultiSliceMap rectangles " << c.name << " phase=" << phase;
+      try
+      {
+        pps.initRectSliceMap( nullptr, bounds );
+      }
+      catch( const Exception& e )
+      {
+        std::cerr << "failed: " << context.str() << ": " << e.what() << "\n";
+        passed = false;
+        continue;
+      }
+      passed = compare_value( context.str() + " explicit slice count", count, pps.numSlicesInPic ) && passed;
+      passed = compare_value( context.str() + " tile delta signalling", bounds && bounds[0] && count > 2,
+                              pps.tileIdxDeltaPresent ) && passed;
+      passed = compare_value( context.str() + " map count", count, static_cast<unsigned>( pps.sliceMap.size() ) ) && passed;
+      passed = compare_value( context.str() + " rectangle count", count, static_cast<unsigned>( pps.rectSlices.size() ) ) && passed;
+      passed = compare_value( context.str() + " ownership size", width * height,
+                              static_cast<unsigned>( pps.ctuToSliceIdx.size() ) ) && passed;
+      if( pps.sliceMap.size() != count || pps.rectSlices.size() != count || pps.ctuToSliceIdx.size() != width * height )
+      {
+        return false;
+      }
+      std::vector<unsigned> owners( width * height, count ), visits( width * height, 0 );
+      for( unsigned idx = 0; idx < count; ++idx )
+      {
+        const unsigned first = corners[2 * idx], last = corners[2 * idx + 1];
+        const unsigned left = first % cols, top = first / cols, right = last % cols, bottom = last / cols;
+        const std::string sliceContext = context.str() + " slice=" + std::to_string( idx );
+        const RectSlice& rect = pps.rectSlices[idx];
+        const SliceMap& map = pps.sliceMap[idx];
+        passed = compare_value( sliceContext + " first tile", first, rect.tileIdx ) && passed;
+        passed = compare_value( sliceContext + " width in tiles", right - left + 1, rect.sliceWidthInTiles ) && passed;
+        passed = compare_value( sliceContext + " height in tiles", bottom - top + 1, rect.sliceHeightInTiles ) && passed;
+        passed = compare_value( sliceContext + " slices in tile", 1u, rect.numSlicesInTile ) && passed;
+        passed = compare_value( sliceContext + " height in CTUs", yBd[bottom + 1] - yBd[top], rect.sliceHeightInCtu ) && passed;
+        passed = compare_value( sliceContext + " slice ID", idx, map.sliceID ) && passed;
+        if( idx > 0 )
+        {
+          const int expectedDelta = static_cast<int>( first ) - static_cast<int>( corners[2 * ( idx - 1 )] );
+          const int actualDelta = static_cast<int>( rect.tileIdx ) - static_cast<int>( pps.rectSlices[idx - 1].tileIdx );
+          passed = compare_value( sliceContext + " signed tile delta", expectedDelta, actualDelta ) && passed;
+        }
+        std::vector<int> expected;
+        for( unsigned ty = top; ty <= bottom; ++ty )
+        {
+          for( unsigned tx = left; tx <= right; ++tx )
+          {
+            const std::vector<int>& addresses = tileAddresses[ty * cols + tx];
+            expected.insert( expected.end(), addresses.begin(), addresses.end() );
+            for( const int addr : addresses )
+            {
+              owners[addr] = idx;
+            }
+          }
+        }
+        const unsigned size = static_cast<unsigned>( expected.size() );
+        passed = compare_value( sliceContext + " CTU count", size, map.numCtuInSlice ) && passed;
+        passed = compare_value( sliceContext + " address count", size, static_cast<unsigned>( map.ctuAddrInSlice.size() ) ) && passed;
+        if( map.ctuAddrInSlice.size() == size )
+        {
+          passed = compare_values_1d( sliceContext + " tile row/column then tile-local raster traversal",
+                                      expected.data(), map.ctuAddrInSlice.data(), size ) && passed;
+        }
+        for( const int addr : map.ctuAddrInSlice )
+        {
+          const bool inside = addr >= 0 && static_cast<unsigned>( addr ) < width * height;
+          passed = compare_value( sliceContext + " CTU in picture", true, inside ) && passed;
+          if( inside )
+          {
+            ++visits[addr];
+            passed = compare_value( sliceContext + " mapped owner", idx, pps.ctuToSliceIdx[addr] ) && passed;
+          }
+        }
+      }
+      for( unsigned addr = 0; addr < width * height; ++addr )
+      {
+        passed = compare_value( context.str() + " full coverage exactly once", 1u, visits[addr] ) && passed;
+        passed = compare_value( context.str() + " independent raster ownership", owners[addr], pps.ctuToSliceIdx[addr] ) && passed;
+      }
+      for( const bool acrossSlices : { false, true } )
+      {
+        pps.loopFilterAcrossSlicesEnabled = acrossSlices;
+        for( const bool acrossTiles : { false, true } )
+        {
+          pps.loopFilterAcrossTilesEnabled = acrossTiles;
+          for( int y = 0; y < static_cast<int>( height ); ++y )
+          {
+            for( int x = 0; x < static_cast<int>( width ); ++x )
+            {
+              for( int dy = -1; dy <= 1; ++dy )
+              {
+                for( int dx = -1; dx <= 1; ++dx )
+                {
+                  const int nx = x + dx, ny = y + dy;
+                  const bool inside = nx >= 0 && ny >= 0 && nx < static_cast<int>( width ) && ny < static_cast<int>( height );
+                  const bool sameTile = inside && tileOwners[y * width + x] == tileOwners[ny * width + nx];
+                  const bool sameSlice = inside && owners[y * width + x] == owners[ny * width + nx];
+                  const bool expected = inside && ( acrossTiles || sameTile ) && ( acrossSlices || sameSlice );
+                  std::ostringstream filterContext;
+                  filterContext << context.str() << " filter (" << x << "," << y << ") offset=(" << dx << "," << dy
+                                << ") acrossTiles=" << acrossTiles << " acrossSlices=" << acrossSlices;
+                  passed = compare_value( filterContext.str(), expected, pps.canFilterCtuBdry( x, y, dx, dy ) ) && passed;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  struct InvalidCase
+  {
+    const char* name;
+    unsigned count;
+    const char* bounds;
+    const char* diagnostic;
+  };
+  const InvalidCase invalidCases[] = {
+    { "zero count", 0, "0 5", "at least one" },
+    { "excess count", MAX_SLICES + 1u, "0 5", "exceeds valid range" },
+    { "count smaller than pairs", 2, "0 3 1 5 2 5", "extra values" },
+    { "count larger than pairs", 4, "0 3 1 4 2 5", "one top-left/bottom-right" },
+    { "default tile count mismatch", 3, nullptr, "one slice per tile" },
+    { "empty default tile count mismatch", 3, "", "one slice per tile" },
+    { "whitespace only", 3, " \t\r\n", "one top-left/bottom-right" },
+    { "missing pair", 3, "0 3 1 4", "one top-left/bottom-right" },
+    { "odd token count", 3, "0 3 1 4 2", "one top-left/bottom-right" },
+    { "malformed token", 3, "0 3 1 x 2 5", "one top-left/bottom-right" },
+    { "decimal token", 3, "0 3 1.0 4 2 5", "one top-left/bottom-right" },
+    { "comma separators", 3, "0,3 1,4 2,5", "one top-left/bottom-right" },
+    { "extra pair", 3, "0 3 1 4 2 5 0 0", "extra values" },
+    { "trailing junk", 3, "0 3 1 4 2 5x", "extra values" },
+    { "integer parse overflow", 3, "0 3 1 4 2 9223372036854775808", "one top-left/bottom-right" },
+    { "negative tile", 3, "0 3 -1 4 2 5", "out of range" },
+    { "first tile out of range", 3, "0 3 6 4 2 5", "out of range" },
+    { "last tile out of range", 3, "0 3 1 6 2 5", "out of range" },
+    { "reversed columns", 3, "0 0 2 3 1 5", "reversed rectangle corners" },
+    { "reversed rows", 3, "0 0 3 1 2 5", "reversed rectangle corners" },
+    { "overlap", 3, "0 3 1 4 1 5", "overlap" },
+    { "gap", 3, "0 0 1 4 2 5", "does not cover every tile" },
+    { "first restriction with full coverage", 3, "1 4 0 3 2 5", "must start at tile 0" },
+    { "final restriction with full coverage", 4, "0 0 1 1 3 5 2 2", "must end at the bottom-right tile" },
+    { "two-slice inference", 2, "0 0 2 5", "cannot be inferred for two slices" },
+    { "one partial rectangle", 1, "0 3", "must end at the bottom-right tile" },
+  };
+  for( const InvalidCase& c : invalidCases )
+  {
+    PPS pps;
+    pps.log2CtuSize = 6;
+    pps.picWidthInCtu = pps.picHeightInCtu = 5;
+    pps.picWidthInLumaSamples = pps.picHeightInLumaSamples = 320;
+    pps.numExpTileCols = 3;
+    pps.numExpTileRows = 2;
+    pps.tileColWidth = { 1, 3, 1 };
+    pps.tileRowHeight = { 2, 3 };
+    pps.numSlicesInPic = c.count;
+    pps.initTiles();
+    const std::string context = std::string( "MultiSliceMap invalid rectangle " ) + c.name;
+    bool rejected = false;
+    try
+    {
+      pps.initRectSliceMap( nullptr, c.bounds );
+    }
+    catch( const Exception& e )
+    {
+      rejected = true;
+      passed = compare_value( context + " diagnostic", true,
+                              std::string( e.what() ).find( c.diagnostic ) != std::string::npos ) && passed;
+    }
+    passed = compare_value( context + " rejected", true, rejected ) && passed;
+  }
+  return passed;
+}
+
 static bool test_MultiSliceMap()
 {
   bool passed = true;
@@ -7483,7 +7749,7 @@ static bool test_MultiSliceMap()
       }
     }
   }
-  return passed;
+  return test_CompleteTileRectSliceMap() && passed;
 }
 
 bool test_ThreadPool();   // test_ThreadPool.cpp
