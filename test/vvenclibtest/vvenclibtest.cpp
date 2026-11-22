@@ -258,12 +258,88 @@ static void testMultiSliceConfiguration()
     }
   }
 
+  struct TileCase
+  {
+    const char* name;
+    const char* tiles;
+    const char* columnWidths;
+    const char* rowHeights;
+    std::vector<unsigned> widths, heights;
+  };
+  const TileCase tileCases[] = {
+    { "explicit vertical tiles", "2x1", nullptr, nullptr, { 3, 2 }, { 5 } },
+    { "explicit horizontal tiles", "1x2", nullptr, nullptr, { 5 }, { 3, 2 } },
+    { "explicit grid", "2x2", nullptr, nullptr, { 3, 2 }, { 3, 2 } },
+    { "explicit tile count exceeds CTU rows", "3x2", nullptr, nullptr, { 2, 2, 1 }, { 3, 2 } },
+    { "implicit columns", nullptr, "2", nullptr, { 2, 2, 1 }, { 5 } },
+    { "implicit rows", nullptr, nullptr, "2", { 5 }, { 2, 2, 1 } },
+    { "implicit grid", nullptr, "2", "2", { 2, 2, 1 }, { 2, 2, 1 } },
+    { "implicit unequal grid", nullptr, "1 3", "1 2", { 1, 3, 1 }, { 1, 2, 2 } },
+  };
+  for( const TileCase& c : tileCases )
+  {
+    const unsigned cols = static_cast<unsigned>( c.widths.size() );
+    const unsigned rows = static_cast<unsigned>( c.heights.size() );
+    const unsigned numTiles = cols * rows;
+    for( const unsigned count : { numTiles, numTiles + 1, numTiles > 2 ? numTiles - 1 : numTiles + 2 } )
+    {
+      vvenc_config tiledCfg;
+      vvenc_config_default( &tiledCfg );
+      fillEncoderParameters( tiledCfg, false );
+      tiledCfg.m_SourceWidth = 320;
+      tiledCfg.m_SourceHeight = 272;
+      tiledCfg.m_CTUSize = 64;
+      tiledCfg.m_level = VVENC_LEVEL4;
+      tiledCfg.m_numSlicesInPic = count;
+      if( c.tiles )
+      {
+        TESTT( vvenc_set_param( &tiledCfg, "Tiles", c.tiles ), c.name << " Tiles API" );
+      }
+      if( c.columnWidths )
+      {
+        TESTT( vvenc_set_param( &tiledCfg, "TileColumnWidthArray", c.columnWidths ), c.name << " column array API" );
+      }
+      if( c.rowHeights )
+      {
+        TESTT( vvenc_set_param( &tiledCfg, "TileRowHeightArray", c.rowHeights ), c.name << " row array API" );
+      }
+      for( unsigned init = 0; init < 3; ++init )
+      {
+        tiledCfg.m_numThreads = 8;
+        tiledCfg.m_mtProfile = 0;
+        tiledCfg.m_ifp = 1;
+        tiledCfg.m_ifpLines = 2;
+        tiledCfg.m_maxParallelFrames = 4;
+        tiledCfg.m_numParallelGOPs = 2;
+        const bool valid = count == numTiles;
+        const bool failed = vvenc_init_config_parameter( &tiledCfg );
+        TESTT( failed == valid, c.name << " slices=" << count << " actual tiles=" << numTiles << " init=" << init );
+        if( failed || !valid )
+        {
+          break;
+        }
+        TESTT( tiledCfg.m_numSlicesInPic != count || tiledCfg.m_numTileCols != static_cast<int>( cols )
+               || tiledCfg.m_numTileRows != static_cast<int>( rows ), c.name << " normalized tile/slice counts" );
+        TESTT( tiledCfg.m_numThreads != 1 || tiledCfg.m_maxParallelFrames != 0 || tiledCfg.m_numParallelGOPs != 0
+               || tiledCfg.m_ifp != 0 || tiledCfg.m_ifpLines != 0, c.name << " serial overrides init=" << init );
+        for( unsigned col = 0; col < cols; ++col )
+        {
+          TESTT( tiledCfg.m_tileColumnWidth[col] != c.widths[col], c.name << " normalized column=" << col << " init=" << init );
+        }
+        for( unsigned row = 0; row < rows; ++row )
+        {
+          TESTT( tiledCfg.m_tileRowHeight[row] != c.heights[row], c.name << " normalized row=" << row << " init=" << init );
+        }
+      }
+    }
+  }
+
   vvenc_config cfg;
   vvenc_config_default( &cfg );
   fillEncoderParameters( cfg, false );
   cfg.m_numSlicesInPic = 2;
   cfg.m_tileColumnWidth[0] = 1;
-  TESTT( !vvenc_init_config_parameter( &cfg ), "Multi-slice implicit tiles must be rejected" );
+  TESTT( !vvenc_init_config_parameter( &cfg ), "Multi-slice implicit tile count mismatch must be rejected" );
 
   vvenc_config_default( &cfg );
   fillEncoderParameters( cfg, false );

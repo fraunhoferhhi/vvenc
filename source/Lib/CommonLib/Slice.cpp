@@ -1838,8 +1838,32 @@ void PPS::initRectSliceMap( const SPS* sps )
     return;
   }
 
-  CHECK( numTileCols != 1 || numTileRows != 1, "Multiple slices currently require a single tile" );
-  CHECK( numSlicesInPic > picHeightInCtu,      "Number of slices exceeds the number of CTU rows" );
+  if( getNumTiles() > 1 )
+  {
+    CHECK( numSlicesInPic != getNumTiles(), "Multiple tiles require one slice per tile" );
+    for( uint32_t i = 0; i < numSlicesInPic; i++ )
+    {
+      const uint32_t tileX = i % numTileCols;
+      const uint32_t tileY = i / numTileCols;
+      sliceMap[i].initSliceMap();
+      sliceMap[i].sliceID = i;
+      sliceMap[i].addCtusToSlice( tileColBd[tileX], tileColBd[tileX + 1],
+                                  tileRowBd[tileY], tileRowBd[tileY + 1], picWidthInCtu );
+      RectSlice& rs = rectSlices[i];
+      rs.tileIdx = i;
+      rs.sliceWidthInTiles = rs.sliceHeightInTiles = 1;
+      rs.numSlicesInTile = 1;
+      rs.sliceHeightInCtu = tileRowHeight[tileY];
+      for( const int ctu : sliceMap[i].ctuAddrInSlice )
+      {
+        ctuToSliceIdx[ctu] = i;
+      }
+    }
+    checkSliceMap();
+    return;
+  }
+
+  CHECK( numSlicesInPic > picHeightInCtu, "Number of slices exceeds the number of CTU rows" );
 
   const uint32_t baseRows = picHeightInCtu / numSlicesInPic;
   const uint32_t extraRows = picHeightInCtu % numSlicesInPic;

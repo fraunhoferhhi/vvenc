@@ -2523,11 +2523,11 @@ static void checkCfgPicPartitioningParameter( vvenc_config *c )
   c->m_numExpTileRows = numTileRowHeights;
   pps.initTiles();
 
-  vvenc_confirmParameter( c, c->m_numSlicesInPic > pps.picHeightInCtu, "Number of slices exceeds the number of CTU rows" );
+  vvenc_confirmParameter( c, pps.getNumTiles() == 1 && c->m_numSlicesInPic > pps.picHeightInCtu, "Number of slices exceeds the number of CTU rows" );
   vvenc_confirmParameter( c, c->m_numSlicesInPic > vvenc::LevelTierFeatures::getMaxSlicesPerLevel( c->m_level ),
                           "Number of slices exceeds maximum number allowed according to specified level" );
-  vvenc_confirmParameter( c, c->m_numSlicesInPic > 1 && ( pps.numTileCols != 1 || pps.numTileRows != 1 ),
-                          "Slices cannot be combined with multiple tiles in this version" );
+  vvenc_confirmParameter( c, c->m_numSlicesInPic > 1 && pps.getNumTiles() > 1 && c->m_numSlicesInPic != pps.getNumTiles(),
+                          "Multiple tiles require one slice per tile; slice count must equal tile count" );
 
   uint32_t maxTileCols, maxTileRows;
   vvenc::LevelTierFeatures::getMaxTileColsRowsPerLevel( c->m_level, maxTileCols, maxTileRows );

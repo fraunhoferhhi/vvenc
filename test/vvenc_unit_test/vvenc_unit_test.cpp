@@ -7319,6 +7319,170 @@ static bool test_MultiSliceMap()
                               pps.canFilterCtuBdry( 0, 0, 1, 0 ) ) && passed;
     }
   }
+  struct TileCase
+  {
+    const char* name;
+    std::vector<unsigned> widths, heights;
+  };
+  const TileCase tileCases[] = {
+    { "vertical", { 2, 3 }, { 5 } },
+    { "horizontal tiles", { 5 }, { 2, 3 } },
+    { "grid", { 2, 3 }, { 2, 3 } },
+    { "unequal grid", { 1, 3, 1 }, { 1, 4 } },
+    { "more columns than CTU rows", { 1, 1, 1, 2 }, { 2 } },
+    { "eight tiles in two CTU rows", { 1, 1, 1, 2 }, { 1, 1 } },
+  };
+  for( const TileCase& c : tileCases )
+  {
+    const unsigned width = std::accumulate( c.widths.begin(), c.widths.end(), 0u );
+    const unsigned height = std::accumulate( c.heights.begin(), c.heights.end(), 0u );
+    const unsigned cols = static_cast<unsigned>( c.widths.size() );
+    const unsigned rows = static_cast<unsigned>( c.heights.size() );
+    const unsigned numTiles = cols * rows;
+    PPS tiledPps;
+    tiledPps.log2CtuSize = 6;
+    tiledPps.picWidthInCtu = width;
+    tiledPps.picHeightInCtu = height;
+    tiledPps.picWidthInLumaSamples = width * 64;
+    tiledPps.picHeightInLumaSamples = height == 5 ? 272 : height * 64;
+    tiledPps.numExpTileCols = cols;
+    tiledPps.numExpTileRows = rows;
+    tiledPps.tileColWidth.assign( c.widths.begin(), c.widths.end() );
+    tiledPps.tileRowHeight.assign( c.heights.begin(), c.heights.end() );
+    tiledPps.initTiles();
+    passed = compare_value( std::string( c.name ) + " tile count", numTiles, tiledPps.getNumTiles() ) && passed;
+
+    std::vector<unsigned> tileOwners( width * height );
+    std::vector<std::vector<int>> tileAddresses( numTiles );
+    unsigned startY = 0;
+    for( unsigned tileY = 0; tileY < rows; ++tileY )
+    {
+      unsigned startX = 0;
+      for( unsigned tileX = 0; tileX < cols; ++tileX )
+      {
+        const unsigned tileIdx = tileY * cols + tileX;
+        for( unsigned y = startY; y < startY + c.heights[tileY]; ++y )
+        {
+          for( unsigned x = startX; x < startX + c.widths[tileX]; ++x )
+          {
+            const unsigned addr = y * width + x;
+            tileOwners[addr] = tileIdx;
+            tileAddresses[tileIdx].push_back( static_cast<int>( addr ) );
+            passed = compare_value( std::string( c.name ) + " coordinate tile index", tileIdx,
+                                    tiledPps.getTileIdx( x, y ) ) && passed;
+            passed = compare_value( std::string( c.name ) + " raster tile index", tileIdx,
+                                    tiledPps.getTileIdx( addr ) ) && passed;
+          }
+        }
+        startX += c.widths[tileX];
+      }
+      startY += c.heights[tileY];
+    }
+
+    for( const unsigned count : { 1u, numTiles, 1u, numTiles } )
+    {
+      tiledPps.numSlicesInPic = count;
+      std::vector<std::vector<int>> expectedMaps( count );
+      for( unsigned tileIdx = 0; tileIdx < numTiles; ++tileIdx )
+      {
+        std::vector<int>& addresses = expectedMaps[count == 1 ? 0 : tileIdx];
+        addresses.insert( addresses.end(), tileAddresses[tileIdx].begin(), tileAddresses[tileIdx].end() );
+      }
+      for( unsigned init = 0; init < 2; ++init )
+      {
+        tiledPps.initRectSliceMap( nullptr );
+        std::ostringstream context;
+        context << "MultiSliceMap " << c.name << " slices=" << count << " init=" << init;
+        passed = compare_value( context.str() + " map count", count,
+                                static_cast<unsigned>( tiledPps.sliceMap.size() ) ) && passed;
+        passed = compare_value( context.str() + " rectangle count", count,
+                                static_cast<unsigned>( tiledPps.rectSlices.size() ) ) && passed;
+        passed = compare_value( context.str() + " ownership size", width * height,
+                                static_cast<unsigned>( tiledPps.ctuToSliceIdx.size() ) ) && passed;
+        if( tiledPps.sliceMap.size() != count || tiledPps.rectSlices.size() != count
+            || tiledPps.ctuToSliceIdx.size() != width * height )
+        {
+          return false;
+        }
+        std::vector<unsigned> visits( width * height, 0 );
+        for( unsigned idx = 0; idx < count; ++idx )
+        {
+          const std::string sliceContext = context.str() + " slice=" + std::to_string( idx );
+          const SliceMap& map = tiledPps.sliceMap[idx];
+          const RectSlice& rect = tiledPps.rectSlices[idx];
+          passed = compare_value( sliceContext + " slice ID", idx, map.sliceID ) && passed;
+          passed = compare_value( sliceContext + " first tile", idx, rect.tileIdx ) && passed;
+          passed = compare_value( sliceContext + " width in tiles", count == 1 ? cols : 1u,
+                                  rect.sliceWidthInTiles ) && passed;
+          passed = compare_value( sliceContext + " height in tiles", count == 1 ? rows : 1u,
+                                  rect.sliceHeightInTiles ) && passed;
+          passed = compare_value( sliceContext + " slices in tile", 1u, rect.numSlicesInTile ) && passed;
+          passed = compare_value( sliceContext + " height in CTUs", count == 1 ? height : c.heights[idx / cols],
+                                  rect.sliceHeightInCtu ) && passed;
+          const unsigned expectedSize = static_cast<unsigned>( expectedMaps[idx].size() );
+          passed = compare_value( sliceContext + " CTU count", expectedSize, map.numCtuInSlice ) && passed;
+          passed = compare_value( sliceContext + " address count", expectedSize,
+                                  static_cast<unsigned>( map.ctuAddrInSlice.size() ) ) && passed;
+          if( map.ctuAddrInSlice.size() == expectedSize )
+          {
+            passed = compare_values_1d( sliceContext + " tile-local raster traversal", expectedMaps[idx].data(),
+                                        map.ctuAddrInSlice.data(), expectedSize ) && passed;
+          }
+          for( const int addr : map.ctuAddrInSlice )
+          {
+            const bool inside = addr >= 0 && static_cast<unsigned>( addr ) < width * height;
+            passed = compare_value( sliceContext + " address in picture", true, inside ) && passed;
+            if( inside )
+            {
+              ++visits[addr];
+              passed = compare_value( sliceContext + " CTU owner", idx, tiledPps.ctuToSliceIdx[addr] ) && passed;
+            }
+          }
+        }
+        for( unsigned addr = 0; addr < width * height; ++addr )
+        {
+          passed = compare_value( context.str() + " full coverage exactly once", 1u, visits[addr] ) && passed;
+          passed = compare_value( context.str() + " raster ownership", count == 1 ? 0u : tileOwners[addr],
+                                  tiledPps.ctuToSliceIdx[addr] ) && passed;
+        }
+        for( const bool acrossSlices : { false, true } )
+        {
+          tiledPps.loopFilterAcrossSlicesEnabled = acrossSlices;
+          for( const bool acrossTiles : { false, true } )
+          {
+            tiledPps.loopFilterAcrossTilesEnabled = acrossTiles;
+            for( int y = 0; y < static_cast<int>( height ); ++y )
+            {
+              for( int x = 0; x < static_cast<int>( width ); ++x )
+              {
+                for( int offY = -1; offY <= 1; ++offY )
+                {
+                  for( int offX = -1; offX <= 1; ++offX )
+                  {
+                    if( offX == 0 && offY == 0 )
+                    {
+                      continue;
+                    }
+                    const int nx = x + offX;
+                    const int ny = y + offY;
+                    const bool inside = nx >= 0 && ny >= 0 && nx < static_cast<int>( width )
+                                        && ny < static_cast<int>( height );
+                    const bool sameTile = inside && tileOwners[y * width + x] == tileOwners[ny * width + nx];
+                    const bool expected = inside && ( sameTile || ( acrossTiles && ( count == 1 || acrossSlices ) ) );
+                    std::ostringstream filterContext;
+                    filterContext << context.str() << " filter (" << x << "," << y << ") offset=(" << offX << ","
+                                  << offY << ") acrossTiles=" << acrossTiles << " acrossSlices=" << acrossSlices;
+                    passed = compare_value( filterContext.str(), expected,
+                                            tiledPps.canFilterCtuBdry( x, y, offX, offY ) ) && passed;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
   return passed;
 }
 

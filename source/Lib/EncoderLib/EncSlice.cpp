@@ -1522,10 +1522,17 @@ void EncSlice::encodeSliceData( Picture* pic, int sliceIdx )
   const PreCalcValues& pcv        = *cs.pcv;
   const uint32_t widthInCtus      = pcv.widthInCtus;
   uint32_t uiSubStrm              = 0;
-  const int numSubstreamsColumns  = slice->pps->numTileCols;
-  const int sliceHeightInCtus     = (int)( numCtuInSlice / widthInCtus );
-  const int numSubstreamsRows     = slice->sps->entropyCodingSyncEnabled ? sliceHeightInCtus : slice->pps->numTileRows;
-  const int numSubstreams         = std::max<int>( numSubstreamsRows * numSubstreamsColumns, 0/*(int)pic->brickMap->bricks.size()*/ );
+  uint32_t numSubstreams         = 1;
+  for( uint32_t i = 1; i < numCtuInSlice; i++ )
+  {
+    const uint32_t previous = slice->sliceMap.ctuAddrInSlice[i - 1];
+    const uint32_t current  = slice->sliceMap.ctuAddrInSlice[i];
+    if( slice->pps->getTileIdx( previous ) != slice->pps->getTileIdx( current )
+        || ( wavefrontsEnabled && previous / widthInCtus != current / widthInCtus ) )
+    {
+      numSubstreams++;
+    }
+  }
   std::vector<OutputBitstream> substreamsOut( numSubstreams );
 
   slice->clearSubstreamSizes();
