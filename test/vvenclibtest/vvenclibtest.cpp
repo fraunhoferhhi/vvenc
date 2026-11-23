@@ -647,6 +647,49 @@ static void testRectSliceStringApi()
   TESTT( !vvenc_init_config_parameter( &cfg ), "Repeated initialization must reject overlapping replacement rectangles" );
 }
 
+static void testIfpTileRowConfiguration()
+{
+  for( int ifp : { 0, 1 } )
+  {
+    for( bool stringApi : { false, true } )
+    {
+      for( int variant = 0; variant < 3; ++variant )
+      {
+        vvenc_config cfg;
+        initRectSliceTestConfig( cfg );
+        cfg.m_numThreads = 4;
+        cfg.m_mtProfile = 0;
+        cfg.m_ifp = ifp;
+        cfg.m_ifpLines = ifp;
+        cfg.m_maxParallelFrames = 2;
+        cfg.m_numParallelGOPs = 0;
+        cfg.m_alfTempPred = 0;
+        const char* heights = variant == 0 ? "5" : variant == 1 ? "2" : "2 2 1";
+        if( stringApi )
+        {
+          TESTT( vvenc_set_param( &cfg, "TileRowHeightArray", heights ), "Implicit IFP tile-row setup" );
+        }
+        else
+        {
+          cfg.m_tileRowHeight[0] = variant == 0 ? 5 : 2;
+          if( variant == 2 )
+          {
+            cfg.m_tileRowHeight[1] = 2;
+            cfg.m_tileRowHeight[2] = 1;
+          }
+        }
+        const bool expectedError = ifp && variant != 0;
+        for( int phase = 0; phase < 2; ++phase )
+        {
+          TESTT( vvenc_init_config_parameter( &cfg ) != expectedError,
+                 "Implicit IFP tile-row guard ifp=" << ifp << " stringApi=" << stringApi << " heights=" << heights << " phase=" << phase );
+          TEST( cfg.m_numTileRows != (variant == 0 ? 1 : 3) || cfg.m_ifp != ifp );
+        }
+      }
+    }
+  }
+}
+
 static void testMultiSliceConfiguration()
 {
   for( unsigned count : { 0u, 1u, 2u, 3u, 4u, 601u } )
@@ -808,6 +851,7 @@ static void testMultiSliceConfiguration()
 
 int testLibParameterRanges()
 {
+  testIfpTileRowConfiguration();
   testMultiSliceConfiguration();
   vvenc_config vvencParams;
   vvenc_config_default( &vvencParams );
