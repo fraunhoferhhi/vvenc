@@ -1371,6 +1371,63 @@ fail:
   return -1;
 }
 
+int checkSDKOnePassRCEof()
+{
+  for( int frames : { 17, 33, 129 } )
+  {
+    for( unsigned slices : { 1u, 3u } )
+    {
+      for( int threads : { 1, 4 } )
+      {
+        vvenc_config cfg;
+        vvenc_init_default( &cfg, 176, 144, 60, 500000, VVENC_AUTO_QP, VVENC_FASTER );
+        cfg.m_CTUSize = 64;
+        cfg.m_GOPSize = 16;
+        cfg.m_IntraPeriod = 128;
+        cfg.m_poc0idr = 1;
+        cfg.m_RCNumPasses = 1;
+        cfg.m_LookAhead = 1;
+        cfg.m_numSlicesInPic = slices;
+        cfg.m_numThreads = threads;
+        cfg.m_mtProfile = 0;
+        cfg.m_maxParallelFrames = 2;
+        cfg.m_numParallelGOPs = 0;
+        cfg.m_ifp = 0;
+        cfg.m_ifpLines = 0;
+        vvencEncoder* enc = vvenc_encoder_create();
+        if( !enc ) return -1;
+        if( vvenc_encoder_open( enc, &cfg ) )
+        {
+          vvenc_encoder_close( enc );
+          return -1;
+        }
+        vvenc_get_config( enc, &cfg );
+        bool failed = cfg.m_numSlicesInPic != slices || cfg.m_numThreads != threads
+                      || cfg.m_maxParallelFrames != 2 || cfg.m_LookAhead != 1;
+        vvencAccessUnit* au = vvenc_accessUnit_alloc();
+        vvenc_accessUnit_alloc_payload( au, cfg.m_SourceWidth * cfg.m_SourceHeight );
+        vvencYUVBuffer* input = vvenc_YUVBuffer_alloc();
+        vvenc_YUVBuffer_alloc_buffer( input, cfg.m_internChromaFormat, cfg.m_SourceWidth, cfg.m_SourceHeight );
+        fillInputPic( input );
+        bool done = false;
+        int count = 0;
+        for( int call = 0; !failed && call < 2 * frames + 2 && !done; ++call )
+        {
+          failed = vvenc_encode( enc, call < frames ? input : nullptr, au, &done ) != 0;
+          count += au->payloadUsedSize > 0;
+          failed |= done && call < frames - 1;
+        }
+        failed |= !done || count != frames;
+        vvenc_YUVBuffer_free( input, true );
+        vvenc_accessUnit_free( au, true );
+        failed |= vvenc_encoder_close( enc ) != 0;
+        if( failed ) return -1;
+      }
+    }
+  }
+  return 0;
+}
+
 int checkSDKHdrChromaQpMappingTables()
 {
   // the chroma QP mapping tables signalled in the SPS must pass through the configured QpInVal/QpOutVal points
@@ -1830,6 +1887,7 @@ int testLibCallingOrder()
 int testSDKDefaultBehaviour()
 {
   testfunc( "checkSDKDefaultBehaviourRC", &checkSDKDefaultBehaviourRC, false );
+  testfunc( "checkSDKOnePassRCEof", &checkSDKOnePassRCEof, false );
   testfunc( "checkSDKHdrChromaQpMappingTables", &checkSDKHdrChromaQpMappingTables, false );
   return 0;
 }

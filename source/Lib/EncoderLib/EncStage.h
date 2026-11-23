@@ -258,6 +258,8 @@ public:
   };
 
 protected:
+  bool isFlushing() const { return m_flush; }
+
   virtual void initPicture    ( Picture* pic ) = 0;
   virtual void processPictures( const PicList& picList, AccessUnitList& auList, PicList& doneList, PicList& freeList ) = 0;
 

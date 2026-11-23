@@ -431,18 +431,20 @@ void EncGOP::xProcessPictures( AccessUnitList& auList, PicList& doneList )
         {
           CHECK( m_isPreAnalysis, "rate control enabled for pre analysis" );
 
-          if( pic->isFlush )
+          // Blocking preanalysis has drained at stage EOF, even if this coding-order anchor lacks its picture EOF flag.
+          const bool rcFlush = pic->isFlush || ( isFlushing() && m_pcRateCtrl->lastPOCInCache() <= pic->poc );
+          if( rcFlush )
           {
             m_pcRateCtrl->setRCRateSavingState(0); // tell budget estimation that end of video is near
           }
           if( pic->gopEntry->m_isStartOfGop )
           {
             // check the RC final pass requirement for availability of preprocessed pictures (GOP + 1)
-            if( m_pcRateCtrl->lastPOCInCache() <= pic->poc && ! pic->isFlush )
+            if( m_pcRateCtrl->lastPOCInCache() <= pic->poc && ! rcFlush )
             {
               break;
             }
-            m_pcRateCtrl->processFirstPassData( pic->isFlush, pic->poc );
+            m_pcRateCtrl->processFirstPassData( rcFlush, pic->poc );
           }
         }
 
