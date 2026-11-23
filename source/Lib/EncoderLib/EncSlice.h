@@ -52,6 +52,8 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "InterSearch.h"
 
 #include <atomic>
+#include <array>
+#include <mutex>
 
 //! \ingroup EncoderLib
 //! \{
@@ -64,6 +66,7 @@ class EncAdaptiveLoopFilter;
 class EncPicture;
 class NoMallocThreadPool;
 struct WaitCounter;
+class MsgLog;
 
 // ====================================================================================================================
 // Class definition
@@ -110,8 +113,18 @@ public:
     return *m_sets[threadIdx];
   }
 
+  void beginCtu( const int threadIdx, const Slice& slice, const int ctuRsAddr );
+  void endCtu( const int threadIdx );
+  void printFrameParallelism( MsgLog& msg );
+
 private:
+  struct ActiveCtu { const Picture* pic = nullptr; int poc = 0; int ctu = 0; int slice = 0; };
   std::vector<PerThreadRsrc*> m_sets;
+  bool m_recordFrameParallelism = false;
+  std::mutex m_activeCtuMutex;
+  std::vector<ActiveCtu> m_activeCtus;
+  std::array<ActiveCtu, 2> m_overlapWitness;
+  unsigned m_peakConcurrentPictures = 0;
 };
 
 /// slice encoder class

@@ -149,6 +149,8 @@ private:
 
   NoMallocThreadPool*       m_threadPool;
   std::mutex                m_gopEncMutex;
+  struct FrameParallelEvent { bool start; int poc; size_t active; };
+  std::vector<FrameParallelEvent> m_frameParallelEvents;
   std::condition_variable   m_gopEncCond;
   XUCache                   m_shrdUnitCache;
   std::mutex                m_unitCacheMutex;
@@ -243,6 +245,7 @@ private:
   void xUpdateRasInit                 ( Slice* slice );
   void xProcessPictures               ( AccessUnitList& auList, PicList& doneList );
   void xEncodePicture                 ( Picture* pic, EncPicture* picEncoder );
+  void xPrintFrameParallelEvents      ();
   void xOutputRecYuv                  ( const PicList& picList );
   void xReleasePictures               ( const PicList& picList, PicList& freeList );
 

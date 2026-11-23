@@ -309,6 +309,10 @@ static void testRectSliceConfiguration()
       {
         cfg.m_numThreads = 8;
         cfg.m_ensureWppBitEqual = 1;
+        cfg.m_useAMaxBT = 0;
+        cfg.m_cabacInitPresent = 0;
+        cfg.m_saoEncodingRate = 0.0;
+        cfg.m_saoEncodingRateChroma = 0.0;
         cfg.m_mtProfile = 0;
         cfg.m_ifp = 1;
         cfg.m_ifpLines = 2;
@@ -336,8 +340,8 @@ static void testRectSliceConfiguration()
         }
         if( count > 1 )
         {
-          TESTT( cfg.m_numThreads != 8 || cfg.m_maxParallelFrames != 0 || cfg.m_numParallelGOPs != 0
-                 || cfg.m_ifp != 0 || cfg.m_ifpLines != 0, c.name << " worker count retained, frame parallelism disabled phase=" << phase );
+          TESTT( cfg.m_numThreads != 8 || cfg.m_maxParallelFrames != 4 || cfg.m_numParallelGOPs != 0
+                 || cfg.m_ifp != 0 || cfg.m_ifpLines != 0, c.name << " workers and frame count retained, GOP/IFP disabled phase=" << phase );
         }
       }
       catch( ... )
@@ -346,6 +350,63 @@ static void testRectSliceConfiguration()
         break;
       }
     }
+  }
+
+  for( int parallelFrames : { -1, 0, 1, 2, 4 } )
+  {
+    initRectSliceTestConfig( cfg );
+    cfg.m_numSlicesInPic = 3;
+    cfg.m_numThreads = 4;
+    cfg.m_ensureWppBitEqual = 1;
+    cfg.m_mtProfile = 0;
+    cfg.m_maxParallelFrames = parallelFrames;
+    cfg.m_ifp = 1;
+    cfg.m_ifpLines = 2;
+    cfg.m_numParallelGOPs = 2;
+    const bool failed = vvenc_init_config_parameter( &cfg );
+    TESTT( failed, "Multi-slice full-reference frame configuration=" << parallelFrames );
+    if( failed ) continue;
+    TESTT( cfg.m_maxParallelFrames != std::max( 0, parallelFrames ) || cfg.m_numThreads != 4,
+           "Multi-slice frame parallelism requires an explicit frame count=" << parallelFrames );
+    TESTT( cfg.m_ifp != 0 || cfg.m_ifpLines != 0 || cfg.m_numParallelGOPs != 0,
+           "Multi-slice frame configuration retains GOP/IFP guard=" << parallelFrames );
+    TESTT( vvenc_init_config_parameter( &cfg ) || cfg.m_maxParallelFrames != std::max( 0, parallelFrames ),
+           "Multi-slice frame configuration remains stable on reinitialization=" << parallelFrames );
+  }
+
+  initRectSliceTestConfig( cfg );
+  const unsigned changingWidths[] = { 3, 4, 2, 3 };
+  const int changingWorkers[] = { 1, 8, 16, 8 };
+  for( unsigned phase = 0; phase < 4; ++phase )
+  {
+    const unsigned middle = changingWidths[phase];
+    cfg.m_SourceWidth = ( middle + 2 ) * 64 - 8;
+    cfg.m_SourceHeight = ( middle + 2 ) * 64 - 16;
+    std::memset( cfg.m_tileColumnWidth, 0, sizeof( cfg.m_tileColumnWidth ) );
+    std::memset( cfg.m_tileRowHeight, 0, sizeof( cfg.m_tileRowHeight ) );
+    cfg.m_tileColumnWidth[0] = 1;
+    cfg.m_tileColumnWidth[1] = middle;
+    cfg.m_tileColumnWidth[2] = 1;
+    cfg.m_tileRowHeight[0] = 1;
+    cfg.m_tileRowHeight[1] = middle + 1;
+    cfg.m_numSlicesInPic = 3;
+    std::memcpy( cfg.m_rectSliceTileBounds, "0 3 1 4 2 5", sizeof( "0 3 1 4 2 5" ) );
+    cfg.m_numThreads = changingWorkers[phase];
+    cfg.m_ensureWppBitEqual = 1;
+    cfg.m_mtProfile = 0;
+    cfg.m_maxParallelFrames = 4;
+    cfg.m_numParallelGOPs = 2;
+    cfg.m_ifp = 1;
+    cfg.m_ifpLines = 2;
+    const bool failed = vvenc_init_config_parameter( &cfg );
+    TESTT( failed, "Revalidate changed picture and tile dimensions phase=" << phase );
+    if( failed ) break;
+    TESTT( cfg.m_numTileCols != 3 || cfg.m_numTileRows != 2 || cfg.m_numSlicesInPic != 3,
+           "Changed geometry retains explicit tile/slice counts phase=" << phase );
+    TESTT( cfg.m_tileColumnWidth[1] != middle || cfg.m_tileRowHeight[1] != middle + 1,
+           "Changed geometry retains tile dimensions phase=" << phase );
+    TESTT( cfg.m_numThreads != changingWorkers[phase] || cfg.m_maxParallelFrames != 4 || cfg.m_numParallelGOPs != 0
+           || cfg.m_ifp != 0 || cfg.m_ifpLines != 0, "Changed geometry retains workers/frames and disables GOP/IFP phase=" << phase );
   }
 
   struct InvalidCase { const char* name; unsigned count; const char* bounds; };
@@ -604,7 +665,7 @@ static void testMultiSliceConfiguration()
     TESTT( vvenc_init_config_parameter( &cfg ) == valid, "Multi-slice count validation" );
     if( valid && count > 1 )
     {
-      TEST( cfg.m_numThreads != 8 || cfg.m_maxParallelFrames != 0 || cfg.m_numParallelGOPs != 0 || cfg.m_ifp != 0 || cfg.m_ifpLines != 0 );
+      TEST( cfg.m_numThreads != 8 || cfg.m_maxParallelFrames != 4 || cfg.m_numParallelGOPs != 0 || cfg.m_ifp != 0 || cfg.m_ifpLines != 0 );
       TEST( cfg.m_numTileCols != 1 || cfg.m_numTileRows != 1 );
       TESTT( vvenc_init_config_parameter( &cfg ), "Multi-slice repeated initialization" );
       TEST( cfg.m_numSlicesInPic != count );
@@ -673,8 +734,8 @@ static void testMultiSliceConfiguration()
         }
         TESTT( tiledCfg.m_numSlicesInPic != count || tiledCfg.m_numTileCols != static_cast<int>( cols )
                || tiledCfg.m_numTileRows != static_cast<int>( rows ), c.name << " normalized tile/slice counts" );
-        TESTT( tiledCfg.m_numThreads != 8 || tiledCfg.m_maxParallelFrames != 0 || tiledCfg.m_numParallelGOPs != 0
-               || tiledCfg.m_ifp != 0 || tiledCfg.m_ifpLines != 0, c.name << " worker count retained, frame parallelism disabled init=" << init );
+        TESTT( tiledCfg.m_numThreads != 8 || tiledCfg.m_maxParallelFrames != 4 || tiledCfg.m_numParallelGOPs != 0
+               || tiledCfg.m_ifp != 0 || tiledCfg.m_ifpLines != 0, c.name << " workers and frame count retained, GOP/IFP disabled init=" << init );
         for( unsigned col = 0; col < cols; ++col )
         {
           TESTT( tiledCfg.m_tileColumnWidth[col] != c.widths[col], c.name << " normalized column=" << col << " init=" << init );

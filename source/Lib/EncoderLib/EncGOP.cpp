@@ -334,6 +334,8 @@ void EncGOP::processPictures( const PicList& picList, AccessUnitList& auList, Pi
   // encode pictures
   xProcessPictures( auList, doneList );
 
+  xPrintFrameParallelEvents();
+
   // output reconstructed YUV
   xOutputRecYuv( picList );
 
@@ -389,8 +391,16 @@ void EncGOP::xProcessPictures( AccessUnitList& auList, PicList& doneList )
         //                                     remaining frames of this scene-cut-GOP.
         const std::list<Picture *>* rcUpdateList = &m_rcUpdateList;
         const VVEncCfg* encCfg = m_pcEncCfg;
-        auto picItr            = find_if( m_procList.begin(), m_procList.end(), [encCfg, rcUpdateList]( auto pic ) {
-          return ( encCfg->m_ifp || pic->slices[ 0 ]->checkAllRefPicsReconstructed() )
+        const auto* outputList = &m_gopEncListOutput;
+        auto picItr            = find_if( m_procList.begin(), m_procList.end(), [encCfg, rcUpdateList, outputList]( auto pic ) {
+          // Temporal pumping history must follow TL0 coding order across pictures.
+          const bool qpaHistoryReady = !( encCfg->m_numSlicesInPic > 1 && encCfg->m_usePerceptQPA
+                                         && encCfg->m_internalUsePerceptQPATempFiltISlice == 2
+                                         && encCfg->m_salienceBasedOpt && pic->TLayer == 0 )
+            || std::none_of( outputList->begin(), outputList->end(), [pic]( auto earlier ) {
+              return earlier->TLayer == 0 && earlier->gopEntry->m_codingNum < pic->gopEntry->m_codingNum && !earlier->isReconstructed;
+            } );
+          return qpaHistoryReady && ( encCfg->m_ifp || pic->slices[ 0 ]->checkAllRefPicsReconstructed() )
             && ( !encCfg->m_alf || ( !pic->refApsGlobal || pic->refApsGlobal->initalized ) )
             && ( !encCfg->m_rateCap || !encCfg->m_maxParallelFrames || !pic->isSceneCutGOP || (!rcUpdateList->front()->isSceneCutCheckAdjQP && !rcUpdateList->front()->gopEntry->m_isStartOfGop ) )
             ; } );
@@ -436,6 +446,8 @@ void EncGOP::xProcessPictures( AccessUnitList& auList, PicList& doneList )
         }
 
         m_freePicEncoderList.pop_front();
+        if( m_pcEncCfg->m_numSlicesInPic > 1 && m_pcEncCfg->m_maxParallelFrames > 1 && m_pcEncCfg->m_verbosity >= VVENC_DETAILS )
+          m_frameParallelEvents.push_back( { true, pic->poc, (size_t)m_pcEncCfg->m_maxParallelFrames - m_freePicEncoderList.size() } );
       }
 
       CHECK( picEncoder == nullptr, "no free picture encoder available" );
@@ -600,8 +612,12 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
   // first pass temporal down-sampling
   if( ( ! m_pcRateCtrl->rcIsFinalPass || m_isPreAnalysis ) && pic->gopEntry->m_skipFirstPass )
   {
+    std::unique_lock<std::mutex> lock( m_gopEncMutex, std::defer_lock );
+    if( m_pcEncCfg->m_numThreads > 0 ) lock.lock();
     pic->isReconstructed = true;
     m_freePicEncoderList.push_back( picEncoder );
+    if( m_pcEncCfg->m_numSlicesInPic > 1 && m_pcEncCfg->m_maxParallelFrames > 1 && m_pcEncCfg->m_verbosity >= VVENC_DETAILS )
+      m_frameParallelEvents.push_back( { false, pic->poc, (size_t)m_pcEncCfg->m_maxParallelFrames - m_freePicEncoderList.size() } );
     return;
   }
 
@@ -651,6 +667,10 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
         if( param->pic->picApsGlobal )
           param->pic->picApsGlobal->initalized = true;
         param->gopEncoder->m_freePicEncoderList.push_back( param->picEncoder );
+        const auto* cfg = param->gopEncoder->m_pcEncCfg;
+        if( cfg->m_numSlicesInPic > 1 && cfg->m_maxParallelFrames > 1 && cfg->m_verbosity >= VVENC_DETAILS )
+          param->gopEncoder->m_frameParallelEvents.push_back( { false, param->pic->poc,
+            (size_t)cfg->m_maxParallelFrames - param->gopEncoder->m_freePicEncoderList.size() } );
         param->gopEncoder->m_gopEncCond.notify_one();
       }
       delete param;
@@ -734,8 +754,23 @@ void EncGOP::xReleasePictures( const PicList& picList, PicList& freeList )
   }
 }
 
+void EncGOP::xPrintFrameParallelEvents()
+{
+  if( m_pcEncCfg->m_numSlicesInPic <= 1 || m_pcEncCfg->m_maxParallelFrames <= 1 || m_pcEncCfg->m_verbosity < VVENC_DETAILS )
+    return;
+  std::vector<FrameParallelEvent> events;
+  {
+    std::lock_guard<std::mutex> lock( m_gopEncMutex );
+    events.swap( m_frameParallelEvents );
+  }
+  for( const auto& event : events )
+    msg.log( VVENC_DETAILS, "Frame parallel %s: POC %d, active pictures %zu\n", event.start ? "start" : "finish", event.poc, event.active );
+}
+
 void EncGOP::printOutSummary( const bool printMSEBasedSNR, const bool printSequenceMSE, const bool printHexPsnr )
 {
+  xPrintFrameParallelEvents();
+  m_threadRsrc.printFrameParallelism( msg );
   //--CFG_KDY
   //const int rateMultiplier = 1;
   double fps = m_pcEncCfg->m_FrameRate/(double)m_pcEncCfg->m_FrameScale;

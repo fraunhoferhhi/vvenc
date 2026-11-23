@@ -55,6 +55,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/TimeProfiler.h"
 #include "CommonLib/dtrace_codingstruct.h"
 #include "Utilities/NoMallocThreadPool.h"
+#include "Utilities/MsgLog.h"
 
 #include <math.h>
 #include "vvenc/vvencCfg.h"
@@ -164,6 +165,8 @@ void ThreadRsrcPool::init( const VVEncCfg& encCfg, const SPS& sps, const PPS& pp
   // The quantizers of all sets share the read-only tables of the first set's quantizer.
   TrQuant* firstTrQuant = nullptr;
 
+  m_recordFrameParallelism = encCfg.m_numSlicesInPic > 1 && encCfg.m_maxParallelFrames > 1 && encCfg.m_verbosity >= VVENC_DETAILS;
+  if( m_recordFrameParallelism ) m_activeCtus.resize( numSets );
   m_sets.resize( numSets, nullptr );
   for( PerThreadRsrc*& set : m_sets )
   {
@@ -176,6 +179,55 @@ void ThreadRsrcPool::init( const VVEncCfg& encCfg, const SPS& sps, const PPS& pp
       set->m_saoCtuBuf.create( pps.pcv->chrFormat, Area( 0, 0, pps.pcv->maxCUSize, pps.pcv->maxCUSize ), 0, SAO_CTU_BUF_MARGIN, 0, false );
     }
   }
+}
+
+void ThreadRsrcPool::beginCtu( const int threadIdx, const Slice& slice, const int ctuRsAddr )
+{
+  if( !m_recordFrameParallelism ) return;
+  std::lock_guard<std::mutex> lock( m_activeCtuMutex );
+  m_activeCtus[threadIdx] = { slice.pic, slice.poc, ctuRsAddr, (int)slice.independentSliceIdx };
+  unsigned distinct = 0;
+  int first = -1, second = -1;
+  for( int i = 0; i < (int)m_activeCtus.size(); ++i )
+  {
+    if( !m_activeCtus[i].pic ) continue;
+    bool duplicate = false;
+    for( int j = 0; j < i; ++j )
+      duplicate |= m_activeCtus[j].pic == m_activeCtus[i].pic;
+    if( !duplicate )
+    {
+      ++distinct;
+      if( first < 0 ) first = i;
+      else if( second < 0 ) second = i;
+    }
+  }
+  if( distinct > m_peakConcurrentPictures )
+  {
+    m_peakConcurrentPictures = distinct;
+    if( second >= 0 ) m_overlapWitness = { m_activeCtus[first], m_activeCtus[second] };
+  }
+}
+
+void ThreadRsrcPool::endCtu( const int threadIdx )
+{
+  if( !m_recordFrameParallelism ) return;
+  std::lock_guard<std::mutex> lock( m_activeCtuMutex );
+  m_activeCtus[threadIdx].pic = nullptr;
+}
+
+void ThreadRsrcPool::printFrameParallelism( MsgLog& msg )
+{
+  if( !m_recordFrameParallelism ) return;
+  unsigned peak, active = 0;
+  std::array<ActiveCtu, 2> witness;
+  {
+    std::lock_guard<std::mutex> lock( m_activeCtuMutex );
+    peak = m_peakConcurrentPictures;
+    witness = m_overlapWitness;
+    for( const auto& ctu : m_activeCtus ) active += ctu.pic != nullptr;
+  }
+  msg.log( VVENC_DETAILS, "Frame CTU parallelism: peak distinct pictures %u, active workers %u; witness POC %d CTU %d slice %d and POC %d CTU %d slice %d\n",
+           peak, active, witness[0].poc, witness[0].ctu, witness[0].slice, witness[1].poc, witness[1].ctu, witness[1].slice );
 }
 
 struct CtuEncParam
@@ -1011,7 +1063,9 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
 
         encCu.bindToPicture( encSlice->m_picEncState );
         encCu.setCtuEncRsrc( &lineEncRsrc->m_CABACEstimator, &taskRsrc->m_CtxCache, &lineEncRsrc->m_ReuseUniMv, &lineEncRsrc->m_BlkUniMvInfoBuffer, &lineEncRsrc->m_AffineProfList, &lineEncRsrc->m_CachedBvs );
+        encSlice->m_threadRsrc->beginCtu( threadIdx, ctuSlice, ctuRsAddr );
         encCu.encodeCtu( pic, lineEncRsrc->m_prevQp, ctuPosX, ctuPosY );
+        encSlice->m_threadRsrc->endCtu( threadIdx );
 
         // cleanup line memory when last ctu in line done to reduce overall memory consumption
         if( encSlice->m_pcEncCfg->m_ensureWppBitEqual && ( ctuPosX == pcv.widthInCtus - 1 || slice.pps->getTileIdx( ctuPosX, ctuPosY ) != slice.pps->getTileIdx( ctuPosX + 1, ctuPosY ) ) )
