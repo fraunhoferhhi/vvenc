@@ -115,7 +115,7 @@ public:
 
   void beginCtu( const int threadIdx, const Slice& slice, const int ctuRsAddr );
   void endCtu( const int threadIdx );
-  void printFrameParallelism( MsgLog& msg );
+  void printFrameParallelism( MsgLog& msg, int pass, const char* stage );
 
 private:
   struct ActiveCtu { const Picture* pic = nullptr; int poc = 0; int ctu = 0; int slice = 0; };

@@ -176,6 +176,7 @@ void EncGOP::init( const VVEncCfg& encCfg, const GOPCfg* gopCfg, RateCtrl& rateC
   m_pcRateCtrl    = &rateCtrl;
   m_threadPool    = threadPool;
   m_isPreAnalysis = isPreAnalysis;
+  m_frameParallelPass = rateCtrl.rcPass + 1;
 
   // setup parameter sets
   const int dciId = m_pcEncCfg->m_decodingParameterSetEnabled ? 1 : 0;
@@ -764,13 +765,25 @@ void EncGOP::xPrintFrameParallelEvents()
     events.swap( m_frameParallelEvents );
   }
   for( const auto& event : events )
-    msg.log( VVENC_DETAILS, "Frame parallel %s: POC %d, active pictures %zu\n", event.start ? "start" : "finish", event.poc, event.active );
+    msg.log( VVENC_DETAILS, "Frame parallel %s: POC %d, active pictures %zu; pass %d, stage %s\n",
+             event.start ? "start" : "finish", event.poc, event.active, m_frameParallelPass, m_isPreAnalysis ? "preanalysis" : "encode" );
+}
+
+void EncGOP::printFrameParallelism()
+{
+  if( m_frameParallelSummaryPrinted || m_pcEncCfg->m_numSlicesInPic <= 1 || m_pcEncCfg->m_maxParallelFrames <= 1 || m_pcEncCfg->m_verbosity < VVENC_DETAILS )
+    return;
+  m_frameParallelSummaryPrinted = true;
+  xPrintFrameParallelEvents();
+  const char* stage = m_isPreAnalysis ? "preanalysis" : "encode";
+  msg.log( VVENC_DETAILS, "Frame parallel stage: pass %d, stage %s, CTU size %d, slices %d, parallel frames %d, threads %d\n",
+           m_frameParallelPass, stage, m_pcEncCfg->m_CTUSize, m_pcEncCfg->m_numSlicesInPic, m_pcEncCfg->m_maxParallelFrames, m_pcEncCfg->m_numThreads );
+  m_threadRsrc.printFrameParallelism( msg, m_frameParallelPass, stage );
 }
 
 void EncGOP::printOutSummary( const bool printMSEBasedSNR, const bool printSequenceMSE, const bool printHexPsnr )
 {
-  xPrintFrameParallelEvents();
-  m_threadRsrc.printFrameParallelism( msg );
+  printFrameParallelism();
   //--CFG_KDY
   //const int rateMultiplier = 1;
   double fps = m_pcEncCfg->m_FrameRate/(double)m_pcEncCfg->m_FrameScale;

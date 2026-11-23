@@ -205,6 +205,9 @@ void EncLib::initPass( int pass, const char* statsFName )
     return;
   }
 
+  if( m_preEncoder ) m_preEncoder->printFrameParallelism();
+  if( m_gopEncoder ) m_gopEncoder->printFrameParallelism();
+
   // reset
   xUninitLib();
 
@@ -566,6 +569,7 @@ void EncLib::encodePicture( bool flush, const vvencYUVBuffer* yuvInBuf, AccessUn
 
 void EncLib::printSummary()
 {
+  if( m_preEncoder ) m_preEncoder->printFrameParallelism();
   if( m_gopEncoder )
   {
     m_gopEncoder->printOutSummary( m_encCfg.m_printMSEBasedSequencePSNR, m_encCfg.m_printSequenceMSE, m_encCfg.m_printHexPsnr );

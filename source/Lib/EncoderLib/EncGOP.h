@@ -151,6 +151,8 @@ private:
   std::mutex                m_gopEncMutex;
   struct FrameParallelEvent { bool start; int poc; size_t active; };
   std::vector<FrameParallelEvent> m_frameParallelEvents;
+  int                       m_frameParallelPass = 0;
+  bool                      m_frameParallelSummaryPrinted = false;
   std::condition_variable   m_gopEncCond;
   XUCache                   m_shrdUnitCache;
   std::mutex                m_unitCacheMutex;
@@ -234,6 +236,7 @@ public:
 
   void init               ( const VVEncCfg& encCfg, const GOPCfg* gopCfg, RateCtrl& rateCtrl, NoMallocThreadPool* threadPool, bool isPreAnalysis );
   void printOutSummary    ( const bool printMSEBasedSNR, const bool printSequenceMSE, const bool printHexPsnr );
+  void printFrameParallelism();
   void getParameterSets   ( AccessUnitList& accessUnit );
 
 protected:

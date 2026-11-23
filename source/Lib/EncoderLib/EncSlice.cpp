@@ -215,7 +215,7 @@ void ThreadRsrcPool::endCtu( const int threadIdx )
   m_activeCtus[threadIdx].pic = nullptr;
 }
 
-void ThreadRsrcPool::printFrameParallelism( MsgLog& msg )
+void ThreadRsrcPool::printFrameParallelism( MsgLog& msg, int pass, const char* stage )
 {
   if( !m_recordFrameParallelism ) return;
   unsigned peak, active = 0;
@@ -226,8 +226,8 @@ void ThreadRsrcPool::printFrameParallelism( MsgLog& msg )
     witness = m_overlapWitness;
     for( const auto& ctu : m_activeCtus ) active += ctu.pic != nullptr;
   }
-  msg.log( VVENC_DETAILS, "Frame CTU parallelism: peak distinct pictures %u, active workers %u; witness POC %d CTU %d slice %d and POC %d CTU %d slice %d\n",
-           peak, active, witness[0].poc, witness[0].ctu, witness[0].slice, witness[1].poc, witness[1].ctu, witness[1].slice );
+  msg.log( VVENC_DETAILS, "Frame CTU parallelism: peak distinct pictures %u, active workers %u; witness POC %d CTU %d slice %d and POC %d CTU %d slice %d; pass %d, stage %s\n",
+           peak, active, witness[0].poc, witness[0].ctu, witness[0].slice, witness[1].poc, witness[1].ctu, witness[1].slice, pass, stage );
 }
 
 struct CtuEncParam
