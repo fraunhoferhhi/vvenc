@@ -7488,6 +7488,75 @@ static bool test_CompleteTileRectSliceMap()
   return passed;
 }
 
+static bool test_MultiSliceDeblockingEdges()
+{
+  bool passed = true;
+  for( const unsigned cols : { 1u, 3u } )
+  {
+    for( const unsigned count : { 1u, 3u } )
+    {
+      const auto sps = std::make_unique<SPS>();
+      sps->CTUSize = 64;
+      sps->log2MinCodingBlockSize = MIN_CU_LOG2;
+      const auto pps = std::make_unique<PPS>();
+      pps->log2CtuSize = 6;
+      pps->picWidthInCtu = pps->picHeightInCtu = 6;
+      pps->picWidthInLumaSamples = pps->picHeightInLumaSamples = 384;
+      pps->numExpTileCols = cols;
+      pps->numExpTileRows = 1;
+      pps->tileColWidth.assign( cols, 6 / cols );
+      pps->tileRowHeight = { 6 };
+      pps->numSlicesInPic = count;
+      pps->initTiles();
+      pps->initRectSliceMap( nullptr );
+      const unsigned maxQtSize[3] = { 64, 64, 64 };
+      pps->pcv = new PreCalcValues( *sps, *pps, maxQtSize );
+      const auto slice = std::make_unique<Slice>();
+      slice->sps = sps.get();
+      slice->pps = pps.get();
+      for( const bool acrossSlices : { false, true } )
+      {
+        pps->loopFilterAcrossSlicesEnabled = acrossSlices;
+        for( const bool acrossTiles : { false, true } )
+        {
+          pps->loopFilterAcrossTilesEnabled = acrossTiles;
+          for( int y = 0; y < 384; y += 8 )
+          {
+            for( int x = 0; x < 384; x += 8 )
+            {
+              for( const ChannelType channel : { CH_L, CH_C } )
+              {
+                CodingUnit cu( VVENC_CHROMA_420, Area( x, y, 8, 8 ) );
+                cu.slice = slice.get();
+                cu.chType = channel;
+                auto available = [&]( int nx, int ny )
+                {
+                  if( nx < 0 || ny < 0 ) return false;
+                  const int addr = ( y / 64 ) * 6 + x / 64;
+                  const int neighbor = ( ny / 64 ) * 6 + nx / 64;
+                  return ( acrossSlices || pps->ctuToSliceIdx[addr] == pps->ctuToSliceIdx[neighbor] )
+                      && ( acrossTiles || pps->getTileIdx( x / 64, y / 64 ) == pps->getTileIdx( nx / 64, ny / 64 ) );
+                };
+                slice->deblockingFilterDisable = false;
+                const LFCUParam edges = xGetLoopfilterParam( cu );
+                const std::string context = "MultiSliceMap deblocking edges cols=" + std::to_string( cols )
+                  + " slices=" + std::to_string( count ) + " x=" + std::to_string( x ) + " y=" + std::to_string( y );
+                passed = compare_value( context + " top", available( x, y - 1 ), edges.topEdge ) && passed;
+                passed = compare_value( context + " left", available( x - 1, y ), edges.leftEdge ) && passed;
+                slice->deblockingFilterDisable = true;
+                const LFCUParam disabled = xGetLoopfilterParam( cu );
+                passed = compare_value( context + " disabled top", false, disabled.topEdge ) && passed;
+                passed = compare_value( context + " disabled left", false, disabled.leftEdge ) && passed;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return passed;
+}
+
 static bool test_MultiSliceMap()
 {
   bool passed = true;
@@ -7749,6 +7818,7 @@ static bool test_MultiSliceMap()
       }
     }
   }
+  passed = test_MultiSliceDeblockingEdges() && passed;
   return test_CompleteTileRectSliceMap() && passed;
 }
 

@@ -64,6 +64,8 @@ using namespace x86_simd;
 // Class definition
 // ====================================================================================================================
 
+LFCUParam xGetLoopfilterParam( const CodingUnit& cu );
+
 /// deblocking filter class
 class LoopFilter
 {

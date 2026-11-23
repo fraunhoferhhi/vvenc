@@ -3704,6 +3704,9 @@ void EncCu::xCalDebCost( CodingStructure &cs, Partitioner &partitioner )
     leftEdgeAvai &= horOffset != 0;
   }
 
+  const LFCUParam lfParam = xGetLoopfilterParam( *cu );
+  const bool topNeighborAvai = topEdgeAvai && lfParam.topEdge;
+  const bool leftNeighborAvai = leftEdgeAvai && lfParam.leftEdge;
   const UnitArea  areaTop  = UnitArea( format, Area( lumaPos.x,             lumaPos.y - verOffset, lumaSize.width, verOffset       ) );
   const UnitArea  areaLeft = UnitArea( format, Area( lumaPos.x - horOffset, lumaPos.y,             horOffset,      lumaSize.height ) );
 
@@ -3720,7 +3723,7 @@ void EncCu::xCalDebCost( CodingStructure &cs, Partitioner &partitioner )
       PelBuf reco = cs.getRecoBuf( compId );
       dbReco.copyFrom( reco );
     //left neighbour
-    if ( leftEdgeAvai )
+    if ( leftNeighborAvai )
     {
       const CompArea&  compArea = areaLeft.block(compId);
       CompArea         locArea = compArea;
@@ -3730,7 +3733,7 @@ void EncCu::xCalDebCost( CodingStructure &cs, Partitioner &partitioner )
         dbReco.copyFrom( cs.picture->getRecoBuf( compArea ) );
       }
     //top neighbour
-    if ( topEdgeAvai )
+    if ( topNeighborAvai )
     {
       const CompArea&  compArea = areaTop.block( compId );
       CompArea         locArea = compArea;
@@ -3774,7 +3777,7 @@ void EncCu::xCalDebCost( CodingStructure &cs, Partitioner &partitioner )
       distCur += xGetDistortionDb( cs, org, reco, compArea, false );
     }
 
-    if ( leftEdgeAvai )
+    if ( leftNeighborAvai )
     {
       const CompArea&  compArea = areaLeft.block( compId );
       CompArea         locArea  = compArea;
@@ -3791,7 +3794,7 @@ void EncCu::xCalDebCost( CodingStructure &cs, Partitioner &partitioner )
       distAfterDb   += xGetDistortionDb( cs, org, recoDb, compArea, false  );
     }
 
-    if ( topEdgeAvai )
+    if ( topNeighborAvai )
     {
       const CompArea&  compArea = areaTop.block( compId );
       CompArea         locArea  = compArea;
