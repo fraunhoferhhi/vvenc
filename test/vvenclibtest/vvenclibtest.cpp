@@ -672,6 +672,29 @@ static void testMultiSliceConfiguration()
     }
   }
 
+  for( int variant = 0; variant < 5; ++variant )
+  {
+    vvenc_config cfg;
+    vvenc_config_default( &cfg );
+    fillEncoderParameters( cfg, false );
+    cfg.m_numSlicesInPic = 3;
+    cfg.m_numThreads = 4;
+    cfg.m_mtProfile = 0;
+    cfg.m_ifp = 0;
+    cfg.m_ifpLines = 0;
+    cfg.m_maxParallelFrames = variant == 2 ? 0 : 2;
+    cfg.m_numParallelGOPs = variant == 0 ? -1 : 2;
+    cfg.m_RCTargetBitrate = variant == 3 ? 200000 : 0;
+    cfg.m_RCMaxBitrate = variant == 4 ? 300000 : 0;
+    const bool expectedError = variant >= 2;
+    TESTT( vvenc_init_config_parameter( &cfg ) != expectedError, "Multi-slice GOP read-ahead guards" );
+    if( !expectedError )
+    {
+      TEST( cfg.m_numParallelGOPs != (variant == 0 ? 0 : 2) || cfg.m_ifp != 0 || cfg.m_ifpLines != 0 );
+      TESTT( vvenc_init_config_parameter( &cfg ), "Repeated GOP read-ahead initialization" );
+    }
+  }
+
   struct TileCase
   {
     const char* name;

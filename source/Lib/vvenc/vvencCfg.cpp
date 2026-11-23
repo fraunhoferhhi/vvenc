@@ -973,13 +973,14 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
   if( c->m_numSlicesInPic > 1 )
   {
     c->m_picPartitionFlag = true;
-    if( c->m_numParallelGOPs > 0 || c->m_ifp > 0 || c->m_ifpLines > 0 )
+    if( c->m_ifp > 0 || c->m_ifpLines > 0 )
     {
-      msg.log( VVENC_WARNING, "Multiple slices support CTU/tile/WPP and full-reference frame parallelism; GOP parallelism and IFP remain disabled.\n" );
+      msg.log( VVENC_WARNING, "Multiple slices support full-reference frame parallelism and explicit GOP read-ahead without IFP; IFP remains disabled.\n" );
+      c->m_numParallelGOPs = 0;
     }
     if( c->m_numThreads == 0 ) c->m_numThreads = 1;
     if( c->m_maxParallelFrames < 0 ) c->m_maxParallelFrames = 0;
-    c->m_numParallelGOPs   = 0;
+    if( c->m_numParallelGOPs < 0 ) c->m_numParallelGOPs = 0;
     c->m_ifp              = 0;
     c->m_ifpLines         = 0;
   }

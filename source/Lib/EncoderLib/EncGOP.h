@@ -153,6 +153,7 @@ private:
   std::vector<FrameParallelEvent> m_frameParallelEvents;
   int                       m_frameParallelPass = 0;
   bool                      m_frameParallelSummaryPrinted = false;
+  int                       m_gopReadAheadPeak = 0;
   std::condition_variable   m_gopEncCond;
   XUCache                   m_shrdUnitCache;
   std::mutex                m_unitCacheMutex;

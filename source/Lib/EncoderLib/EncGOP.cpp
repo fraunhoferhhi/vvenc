@@ -1633,6 +1633,21 @@ void EncGOP::xInitPicsInCodingOrder( const PicList& picList )
     m_gopEncListInput.push_back( pic );
     m_gopEncListOutput.push_back( pic );
 
+    if( m_pcEncCfg->m_numSlicesInPic > 1 && m_pcEncCfg->m_numParallelGOPs > 0 && !m_pcEncCfg->m_ifp
+        && m_pcEncCfg->m_verbosity >= VVENC_DETAILS )
+    {
+      auto earlier = std::find_if( m_gopEncListOutput.begin(), m_gopEncListOutput.end(),
+                                   []( auto pending ) { return !pending->isReconstructed; } );
+      const int distance = pic->gopEntry->m_gopNum - ( *earlier )->gopEntry->m_gopNum;
+      if( distance > m_gopReadAheadPeak )
+      {
+        m_gopReadAheadPeak = distance;
+        msg.log( VVENC_DETAILS, "GOP read-ahead: POC %d GOP %d queued while POC %d GOP %d unfinished; distance %d, configured %d\n",
+                 pic->poc, pic->gopEntry->m_gopNum, ( *earlier )->poc, ( *earlier )->gopEntry->m_gopNum,
+                 distance, m_pcEncCfg->m_numParallelGOPs );
+      }
+    }
+
     if( m_pcEncCfg->m_alf && m_pcEncCfg->m_alfTempPred )
     {
         xSetupPicAps( pic );
