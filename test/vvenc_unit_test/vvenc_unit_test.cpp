@@ -74,6 +74,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/TrQuant_EMT.h"
 #include "CommonLib/TypeDef.h"
 #include "CommonLib/Unit.h"
+#include "CommonLib/UnitTools.h"
 
 #include "EncoderLib/EncAdaptiveLoopFilter.h"
 #include "EncoderLib/CuTree.h"
@@ -7488,6 +7489,143 @@ static bool test_CompleteTileRectSliceMap()
   return passed;
 }
 
+static bool test_MultiSliceRefCtuLineReady()
+{
+  bool passed = true;
+  const unsigned height = 6;
+  const int checkRow = 3;
+  const int activeRefs = 2;
+  for( const unsigned cols : { 1u, 3u } )
+  {
+    for( const unsigned count : { 1u, 3u } )
+    {
+      const auto spsStorage = std::make_unique<SPS>();
+      SPS& sps = *spsStorage;
+      sps.CTUSize = 64;
+      sps.log2MinCodingBlockSize = MIN_CU_LOG2;
+      const auto ppsStorage = std::make_unique<PPS>();
+      PPS& pps = *ppsStorage;
+      pps.log2CtuSize = 6;
+      pps.picWidthInCtu = 2 * cols;
+      pps.picHeightInCtu = height;
+      pps.picWidthInLumaSamples = pps.picWidthInCtu * 64;
+      pps.picHeightInLumaSamples = height * 64;
+      pps.numExpTileCols = cols;
+      pps.numExpTileRows = 1;
+      pps.tileColWidth.assign( cols, 2 );
+      pps.tileRowHeight = { height };
+      pps.numSlicesInPic = count;
+      pps.loopFilterAcrossSlicesEnabled = false;
+      pps.initTiles();
+      // One tile gives horizontal slice bands; three columns give one slice per tile in the same tile row.
+      pps.initRectSliceMap( nullptr );
+      const unsigned maxQtSize[3] = { 64, 64, 64 };
+      const PreCalcValues pcv( sps, pps, maxQtSize );
+      const int ready = static_cast<int>( cols ) + 1;
+      const std::string context = "MultiSliceMap refPicCtuLineReady cols=" + std::to_string( cols )
+                                + " slices=" + std::to_string( count );
+
+      Picture refs[NUM_REF_PIC_LIST_01][activeRefs];
+      const auto sliceStorage = std::make_unique<Slice>();
+      Slice& slice = *sliceStorage;
+      slice.sps = &sps;
+      slice.pps = &pps;
+      slice.sliceType = VVENC_B_SLICE;
+      for( int list = 0; list < NUM_REF_PIC_LIST_01; ++list )
+      {
+        slice.numRefIdx[list] = activeRefs;
+        for( int index = 0; index < activeRefs; ++index )
+        {
+          // Match finalInit's heap-owned row counters without allocating unused picture buffers or a CS.
+          refs[list][index].m_tileColsDone = new std::vector<std::atomic<int>>( pcv.heightInCtus );
+          slice.refPicList[list][index] = &refs[list][index];
+        }
+      }
+      auto setReadyRows = [&]( int lastRow )
+      {
+        for( auto& list : refs )
+        {
+          for( Picture& ref : list )
+          {
+            for( unsigned row = 0; row < height; ++row )
+            {
+              ref.m_tileColsDone->at( row ) = static_cast<int>( row ) <= lastRow ? ready : 0;
+            }
+          }
+        }
+      };
+      auto expectReady = [&]( const std::string& name, int row, bool expected )
+      {
+        passed = compare_value( context + " " + name, expected, refPicCtuLineReady( slice, row, pcv ) ) && passed;
+      };
+
+      setReadyRows( checkRow );
+      expectReady( "all prefix published, later rows incomplete", checkRow, true );
+      expectReady( "first row only", 0, true );
+      for( int list = 0; list < NUM_REF_PIC_LIST_01; ++list )
+      {
+        for( int index = 0; index < activeRefs; ++index )
+        {
+          auto& done = *refs[list][index].m_tileColsDone;
+          const std::string refContext = "L" + std::to_string( list ) + " ref=" + std::to_string( index );
+          for( int row = 0; row <= checkRow; ++row )
+          {
+            // numTileCols is fully reconstructed but lacks the additional border-publication increment.
+            for( const int incomplete : { 0, static_cast<int>( cols ) } )
+            {
+              done.at( row ) = incomplete;
+              const bool expected = count == 1 && row != checkRow;
+              expectReady( refContext + " incomplete row=" + std::to_string( row )
+                           + " tileColsDone=" + std::to_string( incomplete ), checkRow, expected );
+              done.at( row ) = ready;
+            }
+          }
+          expectReady( refContext + " prefix publication restored", checkRow, true );
+
+          // Populated but inactive references must not block readiness in either list.
+          done.at( checkRow ) = 0;
+          slice.numRefIdx[list] = index;
+          expectReady( refContext + " inactive", checkRow, true );
+          slice.numRefIdx[list] = activeRefs;
+          expectReady( refContext + " active again", checkRow, false );
+          done.at( checkRow ) = ready;
+        }
+      }
+
+      setReadyRows( height - 1 );
+      expectReady( "bottom row", height - 1, true );
+      expectReady( "one row beyond bottom clamps", height, true );
+      expectReady( "well beyond bottom clamps", height + 5, true );
+      for( int list = 0; list < NUM_REF_PIC_LIST_01; ++list )
+      {
+        for( int index = 0; index < activeRefs; ++index )
+        {
+          auto& done = *refs[list][index].m_tileColsDone;
+          for( unsigned row = 0; row < height; ++row )
+          {
+            done.at( row ) = cols;
+            const std::string name = "clamped L" + std::to_string( list ) + " ref=" + std::to_string( index )
+                                   + " unpublished row=" + std::to_string( row );
+            expectReady( name, height + 5, count == 1 && row != height - 1 );
+            done.at( row ) = ready;
+          }
+        }
+      }
+      expectReady( "clamped full prefix restored", height + 5, true );
+
+      // Picture has no counter-owning destructor; destroy() releases the vector just as in native picture teardown.
+      for( auto& list : refs )
+      {
+        for( Picture& ref : list )
+        {
+          ref.destroy( false );
+        }
+      }
+    }
+  }
+  return passed;
+}
+
 static bool test_MultiSliceDeblockingEdges()
 {
   bool passed = true;
@@ -7818,6 +7956,7 @@ static bool test_MultiSliceMap()
       }
     }
   }
+  passed = test_MultiSliceRefCtuLineReady() && passed;
   passed = test_MultiSliceDeblockingEdges() && passed;
   return test_CompleteTileRectSliceMap() && passed;
 }
