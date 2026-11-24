@@ -973,16 +973,11 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
   if( c->m_numSlicesInPic > 1 )
   {
     c->m_picPartitionFlag = true;
-    if( c->m_ifp > 0 || c->m_ifpLines > 0 )
-    {
-      msg.log( VVENC_WARNING, "Multiple slices support full-reference frame parallelism and explicit GOP read-ahead without IFP; IFP remains disabled.\n" );
-      c->m_numParallelGOPs = 0;
-    }
     if( c->m_numThreads == 0 ) c->m_numThreads = 1;
     if( c->m_maxParallelFrames < 0 ) c->m_maxParallelFrames = 0;
     if( c->m_numParallelGOPs < 0 ) c->m_numParallelGOPs = 0;
-    c->m_ifp              = 0;
-    c->m_ifpLines         = 0;
+    if( c->m_ifp < 0 ) c->m_ifp = 0;
+    if( !c->m_ifp ) c->m_ifpLines = 0;
   }
 
   initMultithreading( c );
@@ -2239,6 +2234,14 @@ static bool checkCfgParameter( vvenc_config *c )
     vvenc_confirmParameter(c, c->m_ifpLines && c->m_alfTempPred != 0, "IFP: ALFTempPred is not supported (must be disabled)" );
     vvenc_confirmParameter(c, c->m_ifpLines < 0, "IFPLines must be >= 0" );
     vvenc_confirmParameter(c, c->m_ifp && c->m_ifpLines == 0, "IFP requires IFPLines=[-1 or >0]" );
+  }
+  if( c->m_numSlicesInPic > 1 && c->m_ifp )
+  {
+    vvenc_confirmParameter(c, c->m_maxParallelFrames <= 1, "Multi-slice IFP requires MaxParallelFrames > 1" );
+    vvenc_confirmParameter(c, c->m_numParallelGOPs != 0, "Multi-slice IFP does not support GOP read-ahead" );
+    vvenc_confirmParameter(c, c->m_RCTargetBitrate > 0 || c->m_RCMaxBitrate != INT32_MAX
+                             || c->m_RCNumPasses != 1 || c->m_RCPass > 0 || c->m_LookAhead != 0,
+                           "Multi-slice IFP supports uncapped fixed-QP single-pass encoding without look-ahead only" );
   }
   if( c->m_ifpLines )
   {

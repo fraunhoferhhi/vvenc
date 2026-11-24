@@ -340,6 +340,8 @@ public:
   // tables, such as the dependent quantization scan tables (see DepQuant::DepQuant).
   void  init                  ( const VVEncCfg& encCfg, const SPS& sps, std::vector<int>* const globalCtuQpVector, RateCtrl* pRateCtrl, TrQuant* otherTrQuant );
   TrQuant& getTrQuant         ()                            { return m_cTrQuant; }
+  void resetIfpReferenceUse( bool enabled ) { m_cInterSearch.resetIfpReferenceUse( enabled ); }
+  const InterPredInterpolation::IfpReferenceUse& getIfpReferenceUse() const { return m_cInterSearch.getIfpReferenceUse(); }
   void  setCtuEncRsrc         ( CABACWriter* cabacEstimator, CtxCache* ctxCache, ReuseUniMv* pReuseUniMv, BlkUniMvInfoBuffer* pBlkUniMvInfoBuffer, AffineProfList* pAffineProfList, IbcBvCand* pCachedBvs );
   void  destroy               ();
 

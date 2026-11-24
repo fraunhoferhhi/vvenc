@@ -88,6 +88,19 @@ protected:
   Pel*                 m_filteredBlock        [LUMA_INTERPOLATION_FILTER_SUB_SAMPLE_POSITIONS_SIGNAL][LUMA_INTERPOLATION_FILTER_SUB_SAMPLE_POSITIONS_SIGNAL][MAX_NUM_COMP];
   Pel*                 m_filteredBlockTmp     [LUMA_INTERPOLATION_FILTER_SUB_SAMPLE_POSITIONS_SIGNAL][MAX_NUM_COMP];
   int                  m_ifpLines;
+  bool                 m_recordIfpReference = false;
+
+public:
+  struct IfpReferenceUse
+  {
+    bool consumed = false;
+    int refPoc = 0, checkedRow = 0, ready = 0, required = 0, pendingRow = 0, pendingReady = 0;
+  };
+  void resetIfpReferenceUse( bool enabled ) { m_recordIfpReference = enabled; m_ifpReferenceUse = {}; }
+  const IfpReferenceUse& getIfpReferenceUse() const { return m_ifpReferenceUse; }
+
+protected:
+  IfpReferenceUse m_ifpReferenceUse;
 
   void xApplyBDOF             ( PelBuf& yuvDst, const ClpRng& clpRng );
 

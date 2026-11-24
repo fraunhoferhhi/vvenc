@@ -93,6 +93,7 @@ class EncPicture
                                   ThreadRsrcPool& threadRsrc );
     void compressPicture        ( Picture& pic, EncGOP& gopEncoder );
     void finalizePicture        ( Picture& pic );
+    const Barrier& getCtuEncodeDoneBarrier() const { return m_SliceEncoder.getCtuEncodeDoneBarrier(); }
 
   protected:
     void xInitPicEncoder        ( Picture& pic );

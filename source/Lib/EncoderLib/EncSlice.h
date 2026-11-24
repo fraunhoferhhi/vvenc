@@ -50,6 +50,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/CommonDef.h"
 #include "CommonLib/Picture.h"
 #include "InterSearch.h"
+#include "Utilities/NoMallocThreadPool.h"
 
 #include <atomic>
 #include <array>
@@ -93,6 +94,27 @@ enum TaskType {
 
 using ProcessCtuState = std::atomic<TaskType>;
 
+struct CtuEncodeCompletion
+{
+  void reset( unsigned numCtus )
+  {
+    done.lock();
+    m_remaining.store( numCtus, std::memory_order_relaxed );
+  }
+
+  void complete()
+  {
+    // The last worker acquires all preceding workers' writes before publishing the barrier.
+    if( m_remaining.fetch_sub( 1, std::memory_order_acq_rel ) == 1 )
+      done.unlock();
+  }
+
+  Barrier done;
+
+private:
+  std::atomic<unsigned> m_remaining{ 0 };
+};
+
 /// CU encoders and scratch buffers for CTU tasks, one set per worker thread.
 /// A worker runs one task at a time, so the slice encoders of all pictures that are encoded in
 /// parallel can share these sets instead of owning one each. A set takes about 12 MB with 128x128
@@ -125,6 +147,10 @@ private:
   std::vector<ActiveCtu> m_activeCtus;
   std::array<ActiveCtu, 2> m_overlapWitness;
   unsigned m_peakConcurrentPictures = 0;
+  bool m_recordIfp = false;
+  unsigned m_ifpCtus = 0;
+  ActiveCtu m_ifpWitness;
+  int m_ifpRefPoc = 0, m_ifpRow = 0, m_ifpReady = 0, m_ifpRequired = 0, m_ifpPendingRow = 0, m_ifpPendingReady = 0;
 };
 
 /// slice encoder class
@@ -140,6 +166,8 @@ private:
   std::vector<TileLineEncRsrc*>m_TileLineEncRsrc;
   NoMallocThreadPool*          m_threadPool;
   WaitCounter*                 m_ctuTasksDoneCounter;
+  CtuEncodeCompletion          m_ctuEncodeCompletion;
+  bool                         m_publishQpaHistory = false;
   std::vector<ProcessCtuState> m_processStates;
   int                          m_ctuEncDelay;
 
@@ -186,6 +214,7 @@ public:
   void    encodeSliceData     ( Picture* pic, int sliceIdx );
   void    saoDisabledRate     ( CodingStructure& cs, SAOBlkParam* reconParams );
   void    finishCompressSlice ( Picture* pic, Slice& slice );
+  const Barrier& getCtuEncodeDoneBarrier() const { return m_ctuEncodeCompletion.done; }
 
 private:
   void    xInitSliceLambdaQP  ( Slice* slice );

@@ -173,15 +173,19 @@ void EncPicture::finalizePicture( Picture& pic )
     for( size_t i = 1; i < pic.slices.size(); i++ )
     {
       Slice* const slice = pic.slices[i];
-      slice->copySliceInfo( base, true );
-      slice->picHeader                  = pic.cs->picHeader;
-      slice->independentSliceIdx        = (uint32_t)i;
-      slice->sliceMap                   = pic.cs->pps->sliceMap[i];
-      slice->sliceMap.sliceID           = (uint32_t)i;
-      slice->sliceSubPicId              = 0;
-      slice->pictureHeaderInSliceHeader = false;
-      slice->depQuantEnabled            = base->depQuantEnabled;
-      slice->signDataHidingEnabled      = base->signDataHidingEnabled;
+      // Ready reference rows already expose slice motion metadata to other pictures.
+      std::copy_n( base->alfAps, ALF_CTB_MAX_NUM_APS, slice->alfAps );
+      std::copy_n( base->alfEnabled, MAX_NUM_COMP, slice->alfEnabled );
+      slice->numAps               = base->numAps;
+      slice->lumaApsId            = base->lumaApsId;
+      slice->chromaApsId          = base->chromaApsId;
+      slice->ccAlfFilterParam     = base->ccAlfFilterParam;
+      slice->ccAlfFilterControl[0] = base->ccAlfFilterControl[0];
+      slice->ccAlfFilterControl[1] = base->ccAlfFilterControl[1];
+      slice->ccAlfCbEnabled       = base->ccAlfCbEnabled;
+      slice->ccAlfCrEnabled       = base->ccAlfCrEnabled;
+      slice->ccAlfCbApsId         = base->ccAlfCbApsId;
+      slice->ccAlfCrApsId         = base->ccAlfCrApsId;
     }
   }
 

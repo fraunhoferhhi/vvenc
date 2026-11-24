@@ -246,6 +246,10 @@ protected:
   virtual bool waitForFreeEncoders();
 
 private:
+  friend struct EncGOPIfpAdmissionTest;
+  bool xIsPictureReady               ( const Picture& pic ) const;
+  bool xHasRunnablePictures          () const;
+  bool xIfpProgressReady             ();
   void xUpdateRasInit                 ( Slice* slice );
   void xProcessPictures               ( AccessUnitList& auList, PicList& doneList );
   void xEncodePicture                 ( Picture* pic, EncPicture* picEncoder );

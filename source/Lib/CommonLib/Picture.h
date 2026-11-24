@@ -220,6 +220,8 @@ public:
 
   bool                          isInitDone;
   std::atomic_bool              isReconstructed;
+  bool                          qpaHistoryReady;
+  bool                          hasEncoderReservation;
   bool                          isBorderExtended;
   bool                          isReferenced;
   bool                          isNeededForOutput;

@@ -46,9 +46,17 @@ POSSIBILITY OF SUCH DAMAGE.
   \brief   This vvenclibtest.cpp file contains the main entry point of the test application.
 */
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <condition_variable>
 #include <iostream>
 #include <limits.h>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <set>
@@ -57,7 +65,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <stdio.h>
 #include <string.h>
 #include <string>
+#include <thread>
 #include <time.h>
+#include <vector>
 
 #include "CommonLib/AdaptiveLoopFilter.h"
 #include "CommonLib/LoopFilter.h"
@@ -77,11 +87,14 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/UnitTools.h"
 
 #include "EncoderLib/EncAdaptiveLoopFilter.h"
+#include "EncoderLib/EncGOP.h"
+#include "EncoderLib/EncSlice.h"
 #include "EncoderLib/CuTree.h"
 #include "EncoderLib/BvSearchOps.h"
 #include "EncoderLib/SEIFilmGrainAnalyzer.h"
 
 #include "apputils/ParseArg.h"
+#include "Utilities/MsgLog.h"
 #include "vvenc/vvenc.h"
 
 using namespace vvenc;
@@ -7961,6 +7974,770 @@ static bool test_MultiSliceMap()
   return test_CompleteTileRectSliceMap() && passed;
 }
 
+static bool test_CtuEncodeCompletionOrder()
+{
+  CtuEncodeCompletion completion;
+  bool passed = true;
+  // Independent tiles may finish the last raster CTU before any other CTU.
+  const unsigned order[] = { 7, 3, 6, 1, 4, 2, 5, 0 };
+  for( unsigned count : { 8u, 1u, 8u } )
+  {
+    completion.reset( count );
+    passed = compare_value( "QpaHistoryPublication reset blocks", true, completion.done.isBlocked() ) && passed;
+    std::array<unsigned, 8> visits{};
+    for( unsigned idx = 0; idx < count; ++idx )
+    {
+      ++visits[count == 1 ? 0 : order[idx]];
+      completion.complete();
+      passed = compare_value( "QpaHistoryPublication aggregate, not last raster CTU", idx + 1 < count,
+                              completion.done.isBlocked() ) && passed;
+    }
+    if( count == 8 )
+      for( unsigned visitsPerCtu : visits )
+        passed = compare_value( "QpaHistoryPublication whole-picture coverage", 1u, visitsPerCtu ) && passed;
+  }
+  return passed;
+}
+
+struct QpaHistoryWorkerState
+{
+  static constexpr unsigned NUM_WORKERS = 4;
+  CtuEncodeCompletion completion;
+  std::array<unsigned, NUM_WORKERS> history{};
+  std::array<int, NUM_WORKERS> workerIds{};
+  std::atomic<unsigned> arrived{ 0 };
+  std::atomic_bool timedOut{ false };
+  bool publishedWrites = false;
+  unsigned generation = 0;
+};
+
+struct QpaHistoryWorkerParam
+{
+  QpaHistoryWorkerState* state;
+  unsigned ctu;
+};
+
+static bool test_CtuEncodeCompletionWrites()
+{
+  VVEncCfg cfg;
+  vvenc_config_default( &cfg );
+  QpaHistoryWorkerState state;
+  WaitCounter done;
+  NoMallocThreadPool pool( QpaHistoryWorkerState::NUM_WORKERS, "QpaHistoryWrites", &cfg );
+  static auto encode = []( int workerId, void* taskParam )
+  {
+    const auto& param = *static_cast<QpaHistoryWorkerParam*>( taskParam );
+    auto& state = *param.state;
+    // Rendezvous BEFORE ordinary writes, to ensure distinct workers without publishing those writes.
+    state.arrived.fetch_add( 1, std::memory_order_relaxed );
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
+    while( state.arrived.load( std::memory_order_relaxed ) != QpaHistoryWorkerState::NUM_WORKERS )
+    {
+      if( std::chrono::steady_clock::now() >= deadline )
+      {
+        state.timedOut = true;
+        break;
+      }
+      std::this_thread::yield();
+    }
+    state.history[param.ctu] = state.generation * 100 + param.ctu + 1;
+    state.workerIds[param.ctu] = workerId;
+    state.completion.complete();
+    return true;
+  };
+  static auto publish = []( int, void* taskParam )
+  {
+    auto& state = *static_cast<QpaHistoryWorkerState*>( taskParam );
+    state.publishedWrites = true;
+    std::set<int> workers;
+    for( unsigned ctu = 0; ctu < QpaHistoryWorkerState::NUM_WORKERS; ++ctu )
+    {
+      state.publishedWrites &= state.history[ctu] == state.generation * 100 + ctu + 1;
+      workers.insert( state.workerIds[ctu] );
+    }
+    state.publishedWrites &= workers.size() == QpaHistoryWorkerState::NUM_WORKERS;
+    return true;
+  };
+  bool passed = true;
+  for( unsigned generation = 1; generation <= 2; ++generation )
+  {
+    state.generation = generation;
+    state.arrived = 0;
+    state.timedOut = false;
+    state.publishedWrites = false;
+    state.history.fill( 0 );
+    state.workerIds.fill( -1 );
+    state.completion.reset( QpaHistoryWorkerState::NUM_WORKERS );
+    Barrier start;
+    std::array<QpaHistoryWorkerParam, QpaHistoryWorkerState::NUM_WORKERS> params;
+    for( unsigned ctu = 0; ctu < QpaHistoryWorkerState::NUM_WORKERS; ++ctu )
+    {
+      params[ctu] = { &state, ctu };
+      pool.addBarrierTask( encode, &params[ctu], &done, nullptr, { &start } );
+    }
+    // This consumer reads ordinary, disjoint writes through the encode barrier, not a per-worker join.
+    pool.addBarrierTask( publish, &state, &done, nullptr, { &state.completion.done } );
+    start.unlock();
+    pool.signalProgress();
+    done.wait();
+    passed = compare_value( "QpaHistoryPublication worker rendezvous", false, state.timedOut.load() ) && passed;
+    passed = compare_value( "QpaHistoryPublication acquires every worker's ordinary writes", true,
+                            state.publishedWrites ) && passed;
+    passed = compare_value( "QpaHistoryPublication drained completion", false, state.completion.done.isBlocked() ) && passed;
+  }
+  return passed;
+}
+
+struct QpaHistoryLifetimeState
+{
+  CtuEncodeCompletion completion;
+  Picture pic;
+  std::mutex gopMutex;
+  std::mutex startedMutex;
+  std::condition_variable startedCond;
+  bool publicationStarted = false;
+  bool publicationParamDeleted = false;
+  bool orderedFinish = false;
+  std::atomic_bool finalized{ false };
+};
+
+struct QpaHistoryLifetimeParam
+{
+  QpaHistoryLifetimeState* state;
+  ~QpaHistoryLifetimeParam() { state->publicationParamDeleted = true; }
+};
+
+static bool test_QpaHistoryPublicationLifetime()
+{
+  VVEncCfg cfg;
+  vvenc_config_default( &cfg );
+  QpaHistoryLifetimeState state;
+  WaitCounter ctuTasksDone, finishDone;
+  NoMallocThreadPool pool( 2, "QpaHistoryLifetime", &cfg );
+  static auto publish = []( int, void* taskParam )
+  {
+    auto* param = static_cast<QpaHistoryLifetimeParam*>( taskParam );
+    auto& state = *param->state;
+    {
+      std::lock_guard<std::mutex> lock( state.startedMutex );
+      state.publicationStarted = true;
+      state.startedCond.notify_one();
+    }
+    {
+      std::lock_guard<std::mutex> lock( state.gopMutex );
+      state.pic.qpaHistoryReady = true;
+    }
+    delete param;
+    return true;
+  };
+  static auto finish = []( int, void* taskParam )
+  {
+    auto& state = *static_cast<QpaHistoryLifetimeState*>( taskParam );
+    {
+      std::lock_guard<std::mutex> lock( state.gopMutex );
+      state.orderedFinish = state.pic.qpaHistoryReady && state.publicationParamDeleted;
+      state.pic.isReconstructed = true;
+    }
+    state.finalized = true;
+    return true;
+  };
+  bool passed = true;
+  for( unsigned generation = 0; generation < 2; ++generation )
+  {
+    passed = compare_value( "QpaHistoryPublication Picture constructor/reset", false, state.pic.qpaHistoryReady ) && passed;
+    state.publicationStarted = false;
+    state.publicationParamDeleted = false;
+    state.orderedFinish = false;
+    state.finalized = false;
+    state.completion.reset( 1 );
+    std::unique_lock<std::mutex> gopLock( state.gopMutex );
+    pool.addBarrierTask( publish, new QpaHistoryLifetimeParam{ &state }, &ctuTasksDone, nullptr,
+                         { &state.completion.done } );
+    passed = compare_value( "QpaHistoryPublication queued task is counted", true, ctuTasksDone.isBlocked() ) && passed;
+    pool.addBarrierTask( finish, &state, &finishDone, nullptr, { &ctuTasksDone.done } );
+    state.completion.complete();
+    pool.signalProgress();
+    {
+      std::unique_lock<std::mutex> startedLock( state.startedMutex );
+      const bool started = state.startedCond.wait_for( startedLock, std::chrono::seconds( 3 ),
+                                                       [&state] { return state.publicationStarted; } );
+      passed = compare_value( "QpaHistoryPublication task started", true, started ) && passed;
+    }
+    passed = compare_value( "QpaHistoryPublication running task remains counted", true, ctuTasksDone.isBlocked() ) && passed;
+    passed = compare_value( "QpaHistoryPublication finish stays blocked", true, finishDone.isBlocked() ) && passed;
+    passed = compare_value( "QpaHistoryPublication no premature finalization", false, state.finalized.load() ) && passed;
+    passed = compare_value( "QpaHistoryPublication no publication outside GOP mutex", false, state.pic.qpaHistoryReady ) && passed;
+    gopLock.unlock();
+    finishDone.wait();
+    ctuTasksDone.wait();
+    passed = compare_value( "QpaHistoryPublication deleted parameter before finalization", true, state.orderedFinish ) && passed;
+    passed = compare_value( "QpaHistoryPublication finalized after publication", true, state.finalized.load() ) && passed;
+    state.pic.reset();
+  }
+  return passed;
+}
+
+static bool test_QpaHistoryPublication()
+{
+  bool passed = test_CtuEncodeCompletionOrder();
+  passed = test_CtuEncodeCompletionWrites() && passed;
+  return test_QpaHistoryPublicationLifetime() && passed;
+}
+
+namespace vvenc {
+
+struct EncGOPIfpAdmissionTest
+{
+  class AdmissionStage : public EncGOP
+  {
+  public:
+    explicit AdmissionStage( MsgLog& msg ) : EncGOP( msg ) {}
+    using EncStage::canRunStage;
+    using EncStage::isFlushing;
+
+  protected:
+    void initPicture( Picture* ) override {}
+  };
+
+  enum class StageWait { NoQueue, BelowThresholdWork, BelowThresholdOutput, ThresholdWork, FlushWork };
+
+  MsgLog msg;
+  VVEncCfg cfg;
+  std::array<GOPEntry, 4> entries;
+  std::array<Picture, 4> pics;
+  std::array<Slice, 4> slices;
+  std::vector<std::unique_ptr<EncPicture>> heldEncoders;
+  std::vector<std::unique_ptr<PicShared>> stageShared;
+  bool passed = true;
+  AdmissionStage gop;
+
+  EncGOPIfpAdmissionTest() : gop( msg )
+  {
+    vvenc_config_default( &cfg );
+    cfg.m_numSlicesInPic = 2;
+    cfg.m_ifpLines = 1;
+    cfg.m_ifp = 1;
+    cfg.m_numThreads = 2;
+    cfg.m_maxParallelFrames = 2;
+    cfg.m_usePerceptQPA = true;
+    cfg.m_internalUsePerceptQPATempFiltISlice = 2;
+    cfg.m_salienceBasedOpt = true;
+    cfg.m_alf = 0;
+    cfg.m_rateCap = false;
+    gop.m_pcEncCfg = &cfg;
+    const int pocs[] = { 0, 16, 8, 24 };
+    for( unsigned idx = 0; idx < pics.size(); ++idx )
+    {
+      entries[idx].setDefaultGOPEntry();
+      entries[idx].m_codingNum = idx;
+      pics[idx].gopEntry = &entries[idx];
+      pics[idx].poc = pocs[idx];
+      pics[idx].TLayer = idx == 2 ? 1 : 0;
+      pics[idx].slices.push_back( &slices[idx] );
+      slices[idx].pic = &pics[idx];
+      slices[idx].sliceType = idx == 0 ? VVENC_I_SLICE : idx == 2 ? VVENC_B_SLICE : VVENC_P_SLICE;
+    }
+    slices[1].numRefIdx[0] = 1;
+    slices[1].refPicList[0][0] = &pics[0];
+    slices[2].numRefIdx[0] = slices[2].numRefIdx[1] = 1;
+    slices[2].refPicList[0][0] = &pics[0];
+    slices[2].refPicList[1][0] = &pics[1];
+    pics[0].hasEncoderReservation = true;
+    gop.m_procList = { &pics[1], &pics[2] };
+    gop.m_gopEncListOutput = { &pics[0], &pics[1], &pics[2] };
+    for( unsigned idx = 0; idx < 2; ++idx )
+      gop.m_freePicEncoderList.push_back( new EncPicture );
+    setFreeEncoders( 1 );
+  }
+
+  ~EncGOPIfpAdmissionTest()
+  {
+    setFreeEncoders( 2 );
+    gop.m_procList.clear();
+    gop.m_gopEncListOutput.clear();
+    gop.freePicList();
+    // freePicList destroys stage pictures without releasing their shared references.
+    for( auto& shared : stageShared )
+      if( shared->isUsed() ) shared->decUsed();
+  }
+
+  void addStagePictures( unsigned count, bool flush )
+  {
+    std::array<int16_t, 16 * 16> pixels{};
+    vvencYUVBuffer input{};
+    input.planes[0] = { pixels.data(), 16, 16, 16 };
+    for( unsigned idx = 0; idx < count; ++idx )
+    {
+      stageShared.emplace_back( new PicShared );
+      PicShared& shared = *stageShared.back();
+      shared.create( -1, CHROMA_400, Size( 16, 16 ), false );
+      shared.reuse( idx, &input );
+      shared.m_gopEntry.m_codingNum = idx;
+      shared.m_gopEntry.m_isValid = true;
+      gop.addPicSorted( &shared, flush );
+      expect( "stage queue holds shared picture", true, shared.isUsed() );
+    }
+  }
+
+  void setFreeEncoders( unsigned count )
+  {
+    while( gop.m_freePicEncoderList.size() > count )
+    {
+      heldEncoders.emplace_back( gop.m_freePicEncoderList.front() );
+      gop.m_freePicEncoderList.pop_front();
+    }
+    while( gop.m_freePicEncoderList.size() < count )
+    {
+      gop.m_freePicEncoderList.push_back( heldEncoders.back().release() );
+      heldEncoders.pop_back();
+    }
+  }
+
+  void expect( const std::string& name, bool expected, bool actual )
+  {
+    passed = compare_value( "QpaHistoryAdmission " + name, expected, actual ) && passed;
+  }
+
+  Picture* firstReady() const
+  {
+    const auto it = std::find_if( gop.m_procList.begin(), gop.m_procList.end(),
+                                 [this]( const Picture* pic ) { return gop.xIsPictureReady( *pic ); } );
+    return it == gop.m_procList.end() ? nullptr : *it;
+  }
+
+  static bool testAdmissionOrder()
+  {
+    EncGOPIfpAdmissionTest t;
+    auto& p0 = t.pics[0];
+    auto& p16 = t.pics[1];
+    auto& p8 = t.pics[2];
+    t.expect( "cap two has one running encoder", false, t.gop.xEncodersFinished() );
+    t.expect( "POC16 waits for earlier TL0 history", false, t.gop.xIsPictureReady( p16 ) );
+    t.expect( "POC8 waits for unreserved L1 producer", false, t.gop.xIsPictureReady( p8 ) );
+    t.expect( "blocked list has no first eligible picture", true, t.firstReady() == nullptr );
+    t.expect( "blocked list cannot use free capacity", false, t.gop.xHasRunnablePictures() );
+    t.expect( "blocked list cannot make IFP progress", false, t.gop.xIfpProgressReady() );
+    p0.qpaHistoryReady = true;
+    t.expect( "history admits POC16 before reconstruction", true, t.gop.xIsPictureReady( p16 ) );
+    t.expect( "history does not reserve POC16 for POC8", false, t.gop.xIsPictureReady( p8 ) );
+    t.expect( "first eligible remains POC16", true, t.firstReady() == &p16 );
+    t.gop.m_procList = { &p8, &p16 };
+    t.expect( "find_if skips blocked head without reordering", true, t.firstReady() == &p16 );
+    t.expect( "runnable search includes eligible picture after blocked head", true, t.gop.xHasRunnablePictures() );
+    t.gop.m_procList = { &p16, &p8 };
+    t.expect( "history makes pending work runnable", true, t.gop.xHasRunnablePictures() );
+    t.expect( "history permits IFP progress", true, t.gop.xIfpProgressReady() );
+    p16.qpaHistoryReady = true;
+    t.expect( "producer history alone cannot admit POC8", false, t.gop.xIsPictureReady( p8 ) );
+    p16.hasEncoderReservation = true;
+    t.expect( "reserved POC16 admits POC8", true, t.gop.xIsPictureReady( p8 ) );
+    t.expect( "two eligible pictures retain list order", true, t.firstReady() == &p16 );
+    t.gop.m_procList = { &p8, &p16 };
+    t.expect( "find_if does not sort by POC or coding number", true, t.firstReady() == &p8 );
+    t.gop.m_procList = { &p16, &p8 };
+    t.gop.m_procList.pop_front();
+    t.expect( "next eligible after POC16 removal is POC8", true, t.firstReady() == &p8 );
+    t.expect( "POC0 still running", false, p0.isReconstructed );
+    t.expect( "POC16 still running", false, p16.isReconstructed );
+    return t.passed;
+  }
+
+  static bool testReferences()
+  {
+    EncGOPIfpAdmissionTest t;
+    auto& p0 = t.pics[0];
+    auto& p16 = t.pics[1];
+    auto& p8 = t.pics[2];
+    auto& inactive = t.pics[3];
+    auto& slice = t.slices[2];
+    p0.qpaHistoryReady = true;
+    p16.hasEncoderReservation = true;
+    slice.numRefIdx[0] = slice.numRefIdx[1] = 2;
+    for( int list = 0; list < NUM_REF_PIC_LIST_01; ++list )
+    {
+      slice.refPicList[list][1] = slice.refPicList[list][0];
+      slice.refPicList[list][2] = &inactive;
+    }
+    t.expect( "duplicate active references and inactive entries", true, t.gop.xIsPictureReady( p8 ) );
+    for( int list = 0; list < NUM_REF_PIC_LIST_01; ++list )
+    {
+      Picture* saved = slice.refPicList[list][1];
+      slice.refPicList[list][1] = &inactive;
+      t.expect( "checks every active entry in L" + std::to_string( list ), false, t.gop.xIsPictureReady( p8 ) );
+      slice.refPicList[list][1] = saved;
+    }
+    p0.hasEncoderReservation = false;
+    t.expect( "unreserved L0 blocks despite reserved L1", false, t.gop.xIsPictureReady( p8 ) );
+    p0.isReconstructed = true;
+    t.expect( "terminal L0 accepts false reservation", true, t.gop.xIsPictureReady( p8 ) );
+    p16.hasEncoderReservation = false;
+    p16.qpaHistoryReady = true;
+    t.expect( "unreserved L1 blocks despite reconstructed L0", false, t.gop.xIsPictureReady( p8 ) );
+    p16.isReconstructed = true;
+    t.expect( "terminal L1 accepts false reservation", true, t.gop.xIsPictureReady( p8 ) );
+    slice.sliceType = VVENC_I_SLICE;
+    slice.numRefIdx[0] = slice.numRefIdx[1] = 0;
+    slice.refPicList[0][0] = slice.refPicList[1][0] = &inactive;
+    t.expect( "all-intra active reference gate is vacuous", true, t.gop.xIsPictureReady( p8 ) );
+    p8.TLayer = 0;
+    p0.isReconstructed = p0.qpaHistoryReady = false;
+    t.expect( "all-intra still observes independent TL0 history", false, t.gop.xIsPictureReady( p8 ) );
+    p0.qpaHistoryReady = true;
+    t.expect( "all-intra admits published history", true, t.gop.xIsPictureReady( p8 ) );
+    slice.sliceType = VVENC_B_SLICE;
+    slice.numRefIdx[1] = 1;
+    p8.TLayer = 1;
+    for( unsigned mode = 0; mode < 3; ++mode )
+    {
+      t.cfg.m_usePerceptQPA = mode != 0;
+      t.cfg.m_internalUsePerceptQPATempFiltISlice = mode == 1 ? 1 : 2;
+      t.cfg.m_salienceBasedOpt = mode != 2;
+      t.expect( "source gate independent of QPA mode " + std::to_string( mode ), false,
+                t.gop.xIsPictureReady( p8 ) );
+    }
+    slice.refPicList[1][0] = &p16;
+    p0.isReconstructed = true;
+    p16.isReconstructed = false;
+    p16.hasEncoderReservation = true;
+    t.cfg.m_ifp = 0;
+    t.expect( "non-IFP reconstruction gate survives reservation", false, t.gop.xIsPictureReady( p8 ) );
+    p16.isReconstructed = true;
+    t.expect( "non-IFP reconstructed references admitted", true, t.gop.xIsPictureReady( p8 ) );
+    return t.passed;
+  }
+
+  static bool testHistoryScope()
+  {
+    EncGOPIfpAdmissionTest t;
+    auto& earlier = t.pics[0];
+    auto& candidate = t.pics[1];
+    auto& other = t.pics[2];
+    auto& later = t.pics[3];
+    t.slices[1].numRefIdx[0] = 0;
+    t.slices[1].sliceType = VVENC_I_SLICE;
+    earlier.poc = 32;
+    other.TLayer = 1;
+    t.entries[2].m_codingNum = -1;
+    t.gop.m_gopEncListOutput = { &later, &other, &candidate, &earlier };
+    t.expect( "history uses coding number rather than POC or output position", false,
+              t.gop.xIsPictureReady( candidate ) );
+    earlier.qpaHistoryReady = true;
+    t.expect( "non-TL0, self and later coding numbers are ignored", true, t.gop.xIsPictureReady( candidate ) );
+    other.TLayer = 0;
+    t.entries[2].m_codingNum = t.entries[1].m_codingNum;
+    t.expect( "equal coding number is not earlier history", true, t.gop.xIsPictureReady( candidate ) );
+    t.entries[2].m_codingNum = 0;
+    t.expect( "every earlier TL0 must publish history", false, t.gop.xIsPictureReady( candidate ) );
+    other.qpaHistoryReady = true;
+    t.expect( "all earlier TL0 publications suffice", true, t.gop.xIsPictureReady( candidate ) );
+    earlier.qpaHistoryReady = false;
+    earlier.isReconstructed = true;
+    t.expect( "terminal earlier TL0 needs no history flag", true, t.gop.xIsPictureReady( candidate ) );
+    earlier.isReconstructed = other.qpaHistoryReady = false;
+    candidate.TLayer = 1;
+    t.expect( "non-TL0 candidate bypasses history", true, t.gop.xIsPictureReady( candidate ) );
+    candidate.TLayer = 0;
+    for( unsigned mode = 0; mode < 3; ++mode )
+    {
+      t.cfg.m_usePerceptQPA = mode != 0;
+      t.cfg.m_internalUsePerceptQPATempFiltISlice = mode == 1 ? 1 : 2;
+      t.cfg.m_salienceBasedOpt = mode != 2;
+      t.expect( "disabled history prerequisite " + std::to_string( mode ), true,
+                t.gop.xIsPictureReady( candidate ) );
+    }
+    return t.passed;
+  }
+
+  static bool testLegacyScope()
+  {
+    struct Scope { unsigned slices; int ifp; int lines; const char* name; };
+    const Scope scopes[] = { { 2, 0, 0, "C" }, { 2, 1, 0, "D" },
+                             { 1, 0, 0, "Ns1 serial" }, { 1, 1, 1, "Ns1 IFP" } };
+    bool passed = true;
+    for( const auto& scope : scopes )
+    {
+      EncGOPIfpAdmissionTest t;
+      t.cfg.m_numSlicesInPic = scope.slices;
+      t.cfg.m_ifp = scope.ifp;
+      t.cfg.m_ifpLines = scope.lines;
+      auto& p0 = t.pics[0];
+      auto& p16 = t.pics[1];
+      auto& p8 = t.pics[2];
+      const std::string name = std::string( scope.name ) + " ";
+      p0.qpaHistoryReady = true;
+      t.expect( name + "reserved reference preserves old readiness", scope.slices == 1 && scope.ifp != 0,
+                t.gop.xIsPictureReady( p16 ) );
+      p0.isReconstructed = true;
+      t.expect( name + "reconstructed reference admits TL0", true, t.gop.xIsPictureReady( p16 ) );
+      t.expect( name + "unreserved producer preserves old IFP scope", scope.ifp != 0,
+                t.gop.xIsPictureReady( p8 ) );
+      p16.hasEncoderReservation = true;
+      t.expect( name + "reservation does not replace non-IFP reconstruction", scope.ifp != 0,
+                t.gop.xIsPictureReady( p8 ) );
+      p16.isReconstructed = true;
+      t.expect( name + "reconstructed producers admitted", true, t.gop.xIsPictureReady( p8 ) );
+      t.slices[1].numRefIdx[0] = 0;
+      p16.isReconstructed = p16.hasEncoderReservation = false;
+      p0.isReconstructed = false;
+      t.expect( name + "history is not early accepted outside E", scope.slices == 1,
+                t.gop.xIsPictureReady( p16 ) );
+      p0.isReconstructed = true;
+      p0.qpaHistoryReady = false;
+      t.expect( name + "terminal TL0 accepted without publication", true, t.gop.xIsPictureReady( p16 ) );
+      passed = t.passed && passed;
+    }
+    return passed;
+  }
+
+  static bool testProgressPredicates()
+  {
+    EncGOPIfpAdmissionTest t;
+    auto& front = t.pics[0];
+    auto& producer = t.pics[1];
+    auto& consumer = t.pics[2];
+    t.gop.m_procList.clear();
+    t.gop.m_gopEncListOutput.clear();
+    for( unsigned free : { 0u, 1u, 2u } )
+    {
+      t.setFreeEncoders( free );
+      t.expect( "empty processing list is not runnable", false, t.gop.xHasRunnablePictures() );
+      t.expect( "empty output and processing lists progress only when all finished", free == 2,
+                t.gop.xIfpProgressReady() );
+    }
+    t.cfg.m_numThreads = 0;
+    t.expect( "actual wait returns false when all encoders finished", false, t.gop.waitForFreeEncoders() );
+    t.cfg.m_numThreads = 2;
+    t.setFreeEncoders( 1 );
+    t.gop.m_gopEncListOutput = { &front, &producer };
+    producer.isReconstructed = true;
+    t.expect( "later reconstructed output cannot bypass front", false, t.gop.xIfpProgressReady() );
+    front.qpaHistoryReady = true;
+    t.expect( "front history is not terminal output", false, t.gop.xIfpProgressReady() );
+    t.setFreeEncoders( 0 );
+    front.isReconstructed = true;
+    t.expect( "ordered output progresses with no free encoder", true, t.gop.xIfpProgressReady() );
+    front.isReconstructed = producer.isReconstructed = false;
+    t.gop.m_gopEncListOutput.clear();
+    t.gop.m_procList = { &consumer };
+    t.setFreeEncoders( 1 );
+    t.expect( "consumer not ready despite free capacity", false, t.gop.xHasRunnablePictures() );
+    t.expect( "free capacity alone cannot satisfy progress", false, t.gop.xIfpProgressReady() );
+    producer.hasEncoderReservation = true;
+    t.expect( "free encoder plus eligible consumer is runnable", true, t.gop.xHasRunnablePictures() );
+    t.expect( "free encoder plus eligible consumer permits progress", true, t.gop.xIfpProgressReady() );
+    t.setFreeEncoders( 0 );
+    t.expect( "eligibility independent of available encoder", true, t.gop.xIsPictureReady( consumer ) );
+    t.expect( "eligible consumer needs free encoder", false, t.gop.xHasRunnablePictures() );
+    t.expect( "eligible consumer alone cannot satisfy progress", false, t.gop.xIfpProgressReady() );
+    producer.hasEncoderReservation = false;
+    t.setFreeEncoders( 2 );
+    t.expect( "all finished does not imply runnable consumer", false, t.gop.xHasRunnablePictures() );
+    t.expect( "all finished permits progress with blocked consumer", true, t.gop.xIfpProgressReady() );
+    return t.passed;
+  }
+
+  static bool testPictureReset()
+  {
+    EncGOPIfpAdmissionTest t;
+    Picture pic;
+    t.expect( "constructor clears history", false, pic.qpaHistoryReady );
+    t.expect( "constructor clears reservation", false, pic.hasEncoderReservation );
+    for( unsigned generation = 0; generation < 2; ++generation )
+    {
+      pic.qpaHistoryReady = pic.hasEncoderReservation = pic.isReconstructed = true;
+      pic.reset();
+      t.expect( "reset clears history", false, pic.qpaHistoryReady );
+      t.expect( "reset clears reservation", false, pic.hasEncoderReservation );
+      t.expect( "reset clears terminal reconstruction", false, pic.isReconstructed );
+    }
+    return t.passed;
+  }
+
+  static bool testActualWait( bool alreadyPublished, StageWait stageWait = StageWait::NoQueue )
+  {
+    EncGOPIfpAdmissionTest t;
+    const bool belowThreshold = stageWait == StageWait::BelowThresholdWork || stageWait == StageWait::BelowThresholdOutput;
+    std::string name = alreadyPublished ? "pre-published wait " : "notified wait ";
+    switch( stageWait )
+    {
+    case StageWait::BelowThresholdWork:   name = "below-threshold runnable wait "; break;
+    case StageWait::BelowThresholdOutput: name = "below-threshold ordered-output wait "; break;
+    case StageWait::ThresholdWork:        name = "threshold pre-published wait "; break;
+    case StageWait::FlushWork:            name = "flush pre-published wait "; break;
+    default: break;
+    }
+    if( stageWait != StageWait::NoQueue )
+    {
+      t.gop.initStage( t.cfg, 2, 0, false, false, true );
+      AccessUnitList auList;
+      const bool flush = stageWait == StageWait::FlushWork;
+      if( flush )
+      {
+        t.expect( name + "empty flush makes no progress", false, t.gop.runStage( true, auList ) );
+        t.expect( name + "empty flush cannot run", false, t.gop.canRunStage( true ) );
+      }
+      t.addStagePictures( stageWait == StageWait::ThresholdWork ? 2 : 1, flush );
+      t.expect( name + "nonflush queue threshold", stageWait == StageWait::ThresholdWork, t.gop.canRunStage( false ) );
+      t.expect( name + "actual stage readiness", !belowThreshold, t.gop.canRunStage( t.gop.isFlushing() ) );
+      if( belowThreshold )
+        t.expect( name + "runStage cannot consume progress", false, t.gop.runStage( false, auList ) );
+      if( stageWait == StageWait::BelowThresholdOutput )
+      {
+        t.gop.m_procList.clear();
+        t.pics[0].hasEncoderReservation = false;
+        t.pics[0].isReconstructed = true;
+      }
+    }
+    if( alreadyPublished )
+    {
+      std::lock_guard<std::mutex> lock( t.gop.m_gopEncMutex );
+      t.pics[0].qpaHistoryReady = true;
+      t.gop.m_gopEncCond.notify_all();
+    }
+    std::mutex mutex;
+    std::condition_variable cond;
+    bool started = false, done = false, result = false, threw = false;
+    std::thread waiter( [&] {
+      {
+        std::lock_guard<std::mutex> lock( mutex );
+        started = true;
+        cond.notify_all();
+      }
+      try
+      {
+        result = t.gop.waitForFreeEncoders();
+      }
+      catch( ... )
+      {
+        threw = true;
+      }
+      {
+        std::lock_guard<std::mutex> lock( mutex );
+        done = true;
+        cond.notify_all();
+      }
+    } );
+    const auto waitDone = [&]( std::chrono::milliseconds timeout ) {
+      std::unique_lock<std::mutex> lock( mutex );
+      return cond.wait_for( lock, timeout, [&] { return done; } );
+    };
+    {
+      std::unique_lock<std::mutex> lock( mutex );
+      t.expect( name + "worker starts within deadline", true,
+                cond.wait_for( lock, std::chrono::seconds( 3 ), [&] { return started; } ) );
+    }
+    if( !alreadyPublished )
+    {
+      for( unsigned notification = 0; notification < 4; ++notification )
+      {
+        {
+          std::lock_guard<std::mutex> lock( t.gop.m_gopEncMutex );
+          t.expect( name + "predicate false before publication", false, t.gop.xIfpProgressReady() );
+          t.gop.m_gopEncCond.notify_all();
+        }
+        const bool woke = waitDone( std::chrono::milliseconds( 25 ) );
+        t.expect( name + "spurious notification cannot return", false, woke );
+        if( woke ) break;
+      }
+      {
+        std::lock_guard<std::mutex> lock( t.gop.m_gopEncMutex );
+        t.pics[0].qpaHistoryReady = true;
+        t.gop.m_gopEncCond.notify_all();
+      }
+    }
+    if( belowThreshold )
+    {
+      for( unsigned notification = 0; notification < 4; ++notification )
+      {
+        {
+          std::lock_guard<std::mutex> lock( t.gop.m_gopEncMutex );
+          t.expect( name + "encoders still running", false, t.gop.xEncodersFinished() );
+          t.expect( name + "IFP progress already ready", true, t.gop.xIfpProgressReady() );
+          t.expect( name + "runnable work versus output-only progress", stageWait == StageWait::BelowThresholdWork,
+                    t.gop.xHasRunnablePictures() );
+          t.gop.m_gopEncCond.notify_all();
+        }
+        const bool woke = waitDone( std::chrono::milliseconds( 25 ) );
+        t.expect( name + "wait stays blocked despite ready progress", false, woke );
+        if( woke ) break;
+      }
+      {
+        std::lock_guard<std::mutex> lock( t.gop.m_gopEncMutex );
+        t.pics[0].hasEncoderReservation = false;
+        t.pics[0].isReconstructed = true;
+        t.setFreeEncoders( 2 );
+        t.gop.m_gopEncCond.notify_all();
+      }
+    }
+    const bool completed = waitDone( std::chrono::seconds( 3 ) );
+    t.expect( name + ( belowThreshold ? "actual wait completes after terminal drain" : "actual wait completes without producer finish" ),
+              true, completed );
+    if( !completed )
+    {
+      {
+        std::lock_guard<std::mutex> lock( t.gop.m_gopEncMutex );
+        for( auto& pic : t.pics )
+          pic.qpaHistoryReady = pic.hasEncoderReservation = pic.isReconstructed = true;
+        t.setFreeEncoders( 2 );
+      }
+      bool rescued = false;
+      for( unsigned attempt = 0; attempt < 30 && !rescued; ++attempt )
+      {
+        {
+          std::lock_guard<std::mutex> lock( t.gop.m_gopEncMutex );
+          t.gop.m_gopEncCond.notify_all();
+        }
+        rescued = waitDone( std::chrono::milliseconds( 100 ) );
+      }
+      // A broken wait must not hang the harness on an unbounded thread join.
+      if( !rescued )
+      {
+        std::cerr << "QpaHistoryAdmission " << name << "rescue deadline exceeded\n";
+        std::abort();
+      }
+    }
+    waiter.join();
+    t.expect( name + "does not throw", false, threw );
+    t.expect( name + "returns true after waiting", true, result );
+    if( completed )
+    {
+      std::lock_guard<std::mutex> lock( t.gop.m_gopEncMutex );
+      if( belowThreshold )
+      {
+        t.expect( name + "all encoders drained", true, t.gop.xEncodersFinished() );
+        t.expect( name + "stage remains below threshold", false, t.gop.canRunStage( t.gop.isFlushing() ) );
+      }
+      else
+      {
+        t.expect( name + "producer remains unreconstructed", false, t.pics[0].isReconstructed );
+        t.expect( name + "pending producer remains unreserved", false, t.pics[1].hasEncoderReservation );
+        t.expect( name + "not all encoders finished", false, t.gop.xEncodersFinished() );
+        t.expect( name + "history makes POC16 runnable", true, t.gop.xHasRunnablePictures() );
+        t.expect( name + "POC8 remains blocked", false, t.gop.xIsPictureReady( t.pics[2] ) );
+      }
+    }
+    return t.passed;
+  }
+};
+
+}
+
+static bool test_QpaHistoryAdmission()
+{
+  bool passed = EncGOPIfpAdmissionTest::testAdmissionOrder();
+  passed = EncGOPIfpAdmissionTest::testReferences() && passed;
+  passed = EncGOPIfpAdmissionTest::testHistoryScope() && passed;
+  passed = EncGOPIfpAdmissionTest::testLegacyScope() && passed;
+  passed = EncGOPIfpAdmissionTest::testProgressPredicates() && passed;
+  passed = EncGOPIfpAdmissionTest::testPictureReset() && passed;
+  passed = EncGOPIfpAdmissionTest::testActualWait( true ) && passed;
+  passed = EncGOPIfpAdmissionTest::testActualWait( false ) && passed;
+  using StageWait = EncGOPIfpAdmissionTest::StageWait;
+  for( auto stageWait : { StageWait::BelowThresholdWork, StageWait::BelowThresholdOutput, StageWait::ThresholdWork, StageWait::FlushWork } )
+    passed = EncGOPIfpAdmissionTest::testActualWait( true, stageWait ) && passed;
+  return passed;
+}
+
 bool test_ThreadPool();   // test_ThreadPool.cpp
 
 struct UnitTestEntry
@@ -8019,6 +8796,8 @@ static const UnitTestEntry test_suites[] = {
 #endif
     { "CuTreeRefs", test_CuTreeRefs },
     { "ThreadPool", test_ThreadPool },
+    { "QpaHistoryPublication", test_QpaHistoryPublication },
+    { "QpaHistoryAdmission", test_QpaHistoryAdmission },
     { "RefreshMarking", test_RefreshMarking },
     { "MultiSliceMap", test_MultiSliceMap },
 };

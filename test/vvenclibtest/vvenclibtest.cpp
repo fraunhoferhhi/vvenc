@@ -314,10 +314,10 @@ static void testRectSliceConfiguration()
         cfg.m_saoEncodingRate = 0.0;
         cfg.m_saoEncodingRateChroma = 0.0;
         cfg.m_mtProfile = 0;
-        cfg.m_ifp = 1;
-        cfg.m_ifpLines = 2;
+        cfg.m_ifp = 0;
+        cfg.m_ifpLines = 0;
         cfg.m_maxParallelFrames = 4;
-        cfg.m_numParallelGOPs = 2;
+        cfg.m_numParallelGOPs = 0;
       }
       try
       {
@@ -360,9 +360,9 @@ static void testRectSliceConfiguration()
     cfg.m_ensureWppBitEqual = 1;
     cfg.m_mtProfile = 0;
     cfg.m_maxParallelFrames = parallelFrames;
-    cfg.m_ifp = 1;
-    cfg.m_ifpLines = 2;
-    cfg.m_numParallelGOPs = 2;
+    cfg.m_ifp = 0;
+    cfg.m_ifpLines = 0;
+    cfg.m_numParallelGOPs = 0;
     const bool failed = vvenc_init_config_parameter( &cfg );
     TESTT( failed, "Multi-slice full-reference frame configuration=" << parallelFrames );
     if( failed ) continue;
@@ -395,9 +395,9 @@ static void testRectSliceConfiguration()
     cfg.m_ensureWppBitEqual = 1;
     cfg.m_mtProfile = 0;
     cfg.m_maxParallelFrames = 4;
-    cfg.m_numParallelGOPs = 2;
-    cfg.m_ifp = 1;
-    cfg.m_ifpLines = 2;
+    cfg.m_numParallelGOPs = 0;
+    cfg.m_ifp = 0;
+    cfg.m_ifpLines = 0;
     const bool failed = vvenc_init_config_parameter( &cfg );
     TESTT( failed, "Revalidate changed picture and tile dimensions phase=" << phase );
     if( failed ) break;
@@ -703,12 +703,12 @@ static void testMultiSliceConfiguration()
     cfg.m_ifp = 1;
     cfg.m_ifpLines = 2;
     cfg.m_maxParallelFrames = 4;
-    cfg.m_numParallelGOPs = 2;
+    cfg.m_numParallelGOPs = 0;
     const bool valid = count >= 1 && count <= 3;
     TESTT( vvenc_init_config_parameter( &cfg ) == valid, "Multi-slice count validation" );
     if( valid && count > 1 )
     {
-      TEST( cfg.m_numThreads != 8 || cfg.m_maxParallelFrames != 4 || cfg.m_numParallelGOPs != 0 || cfg.m_ifp != 0 || cfg.m_ifpLines != 0 );
+      TEST( cfg.m_numThreads != 8 || cfg.m_maxParallelFrames != 4 || cfg.m_numParallelGOPs != 0 || cfg.m_ifp != 1 || cfg.m_ifpLines != 2 );
       TEST( cfg.m_numTileCols != 1 || cfg.m_numTileRows != 1 );
       TESTT( vvenc_init_config_parameter( &cfg ), "Multi-slice repeated initialization" );
       TEST( cfg.m_numSlicesInPic != count );
@@ -735,6 +735,42 @@ static void testMultiSliceConfiguration()
     {
       TEST( cfg.m_numParallelGOPs != (variant == 0 ? 0 : 2) || cfg.m_ifp != 0 || cfg.m_ifpLines != 0 );
       TESTT( vvenc_init_config_parameter( &cfg ), "Repeated GOP read-ahead initialization" );
+    }
+  }
+
+  for( int variant = 0; variant < 16; ++variant )
+  {
+    vvenc_config cfg;
+    initRectSliceTestConfig( cfg );
+    cfg.m_numSlicesInPic = 3;
+    cfg.m_numThreads = 4;
+    cfg.m_mtProfile = variant == 2 ? 3 : 0;
+    cfg.m_ifp = variant == 2 ? -1 : 1;
+    cfg.m_ifpLines = variant == 0 ? 1 : (variant == 12 ? 0 : 2);
+    cfg.m_maxParallelFrames = variant == 3 ? 0 : (variant == 4 ? 1 : 4);
+    cfg.m_numParallelGOPs = variant == 5 ? 2 : 0;
+    cfg.m_RCTargetBitrate = variant == 7 ? 200000 : 0;
+    cfg.m_RCMaxBitrate = variant == 8 ? 300000 : 0;
+    cfg.m_RCNumPasses = variant == 9 ? 2 : 1;
+    cfg.m_RCPass = variant == 13 ? 1 : -1;
+    cfg.m_LookAhead = variant == 10 ? 1 : 0;
+    cfg.m_alfTempPred = variant == 11 ? 1 : 0;
+    if( variant == 1 )
+      TESTT( vvenc_set_param( &cfg, "TileColumnWidthArray", "1 3 1" ), "IFP asymmetric columns" );
+    if( variant == 6 )
+    {
+      cfg.m_numSlicesInPic = 6;
+      TESTT( vvenc_set_param( &cfg, "Tiles", "3x2" ), "IFP multiple tile-row rejection setup" );
+    }
+    if( variant >= 14 )
+      TESTT( vvenc_set_param( &cfg, "TileRowHeightArray", variant == 14 ? "2" : "2 2 1" ), "Multi-slice implicit IFP tile-row setup" );
+    const bool expectedError = variant >= 3;
+    TESTT( vvenc_init_config_parameter( &cfg ) != expectedError, "Multi-slice IFP guards variant=" << variant );
+    if( !expectedError )
+    {
+      TEST( cfg.m_ifp != (variant == 2 ? 0 : 1) || cfg.m_ifpLines != (variant == 2 ? 0 : variant == 0 ? 1 : 2) );
+      TEST( cfg.m_numTileRows != 1 || cfg.m_numParallelGOPs != 0 );
+      TESTT( vvenc_init_config_parameter( &cfg ), "Repeated multi-slice IFP initialization" );
     }
   }
 
@@ -787,10 +823,10 @@ static void testMultiSliceConfiguration()
       {
         tiledCfg.m_numThreads = 8;
         tiledCfg.m_mtProfile = 0;
-        tiledCfg.m_ifp = 1;
-        tiledCfg.m_ifpLines = 2;
+        tiledCfg.m_ifp = 0;
+        tiledCfg.m_ifpLines = 0;
         tiledCfg.m_maxParallelFrames = 4;
-        tiledCfg.m_numParallelGOPs = 2;
+        tiledCfg.m_numParallelGOPs = 0;
         const bool valid = count == numTiles;
         const bool failed = vvenc_init_config_parameter( &tiledCfg );
         TESTT( failed == valid, c.name << " slices=" << count << " actual tiles=" << numTiles << " init=" << init );
@@ -1495,6 +1531,223 @@ int checkSDKOnePassRCEof()
   return 0;
 }
 
+int checkSDKMultiSliceIFPEof()
+{
+  for( int frames : { 1, 2, 3, 17 } )
+  {
+    for( int tileColumns : { 1, 3 } )
+    {
+      for( int lines : { 1, 2 } )
+      {
+        for( int threads : { 1, 4 } )
+        {
+          vvenc_config cfg;
+          vvenc_init_default( &cfg, 320, 272, 60, 0, 42, VVENC_FASTER );
+          cfg.m_level = VVENC_LEVEL4;
+          cfg.m_CTUSize = 64;
+          cfg.m_GOPSize = 16;
+          cfg.m_IntraPeriod = 32;
+          cfg.m_poc0idr = 1;
+          cfg.m_RCNumPasses = 1;
+          cfg.m_LookAhead = 0;
+          cfg.m_numSlicesInPic = 3;
+          cfg.m_numThreads = threads;
+          cfg.m_mtProfile = 0;
+          cfg.m_maxParallelFrames = 4;
+          cfg.m_numParallelGOPs = 0;
+          cfg.m_ifp = 1;
+          cfg.m_ifpLines = lines;
+          cfg.m_alfTempPred = 0;
+          cfg.m_usePerceptQPA = false;
+          cfg.m_vvencMCTF.MCTF = 0;
+          cfg.m_blockImportanceMapping = false;
+          cfg.m_numTileCols = tileColumns;
+          cfg.m_numTileRows = 1;
+          if( tileColumns == 3 )
+          {
+            cfg.m_tileColumnWidth[0] = 1;
+            cfg.m_tileColumnWidth[1] = 3;
+            cfg.m_tileColumnWidth[2] = 1;
+          }
+          vvencEncoder* enc = vvenc_encoder_create();
+          if( !enc ) return -1;
+          if( vvenc_encoder_open( enc, &cfg ) )
+          {
+            std::cerr << "IFP EOF open failed frames=" << frames << " tiles=" << tileColumns << " lines=" << lines
+                      << " threads=" << threads << ": " << vvenc_get_last_error( enc ) << std::endl;
+            vvenc_encoder_close( enc );
+            return -1;
+          }
+          vvenc_get_config( enc, &cfg );
+          bool failed = cfg.m_numSlicesInPic != 3 || cfg.m_numThreads != threads || cfg.m_maxParallelFrames != 4
+                        || cfg.m_ifp != 1 || cfg.m_ifpLines != lines || cfg.m_numTileCols != tileColumns || cfg.m_numTileRows != 1;
+          vvencAccessUnit* au = vvenc_accessUnit_alloc();
+          vvenc_accessUnit_alloc_payload( au, cfg.m_SourceWidth * cfg.m_SourceHeight );
+          vvencYUVBuffer* input = vvenc_YUVBuffer_alloc();
+          vvenc_YUVBuffer_alloc_buffer( input, cfg.m_internChromaFormat, cfg.m_SourceWidth, cfg.m_SourceHeight );
+          fillInputPic( input );
+          bool done = false;
+          int count = 0;
+          for( int call = 0; !failed && call < 2 * frames + 2 && !done; ++call )
+          {
+            failed = vvenc_encode( enc, call < frames ? input : nullptr, au, &done ) != 0;
+            count += au->payloadUsedSize > 0;
+            failed |= done && call < frames - 1;
+          }
+          failed |= !done || count != frames;
+          if( failed )
+            std::cerr << "IFP EOF encode failed frames=" << frames << " tiles=" << tileColumns << " lines=" << lines
+                      << " threads=" << threads << " done=" << done << " output=" << count
+                      << " normalized=" << cfg.m_numSlicesInPic << ',' << cfg.m_numThreads << ',' << cfg.m_maxParallelFrames
+                      << ',' << cfg.m_ifp << ',' << (int)cfg.m_ifpLines << ',' << cfg.m_numTileCols << ',' << cfg.m_numTileRows
+                      << ": " << vvenc_get_last_error( enc ) << std::endl;
+          vvenc_YUVBuffer_free( input, true );
+          vvenc_accessUnit_free( au, true );
+          const int closeError = vvenc_encoder_close( enc );
+          if( closeError )
+            std::cerr << "IFP EOF close failed frames=" << frames << " tiles=" << tileColumns << " lines=" << lines
+                      << " threads=" << threads << " error=" << closeError << std::endl;
+          failed |= closeError != 0;
+          if( failed ) return -1;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+int checkSDKMultiSliceQpaHistoryEof()
+{
+  for( int frames : { 1, 3, 17 } )
+  {
+    for( bool allIntra : { true, false } )
+    {
+      for( int tileColumns : { 1, 3 } )
+      {
+        for( int threads : { 1, 4 } )
+        {
+          const int gopSize = allIntra ? 1 : 16;
+          const int intraPeriod = allIntra ? 1 : 32;
+          // Mode 2 is deliberately normalized to 1 for GOPSize <= 8. Hierarchical cases must retain pumping history.
+          const int temporalFilterMode = allIntra ? 1 : 2;
+          vvenc_config cfg;
+          vvenc_init_default( &cfg, 320, 272, 60, 0, 42, VVENC_FASTER );
+          cfg.m_level = VVENC_LEVEL4;
+          cfg.m_CTUSize = 64;
+          cfg.m_GOPSize = gopSize;
+          cfg.m_IntraPeriod = intraPeriod;
+          cfg.m_DecodingRefreshType = allIntra ? VVENC_DRT_NONE : VVENC_DRT_CRA;
+          cfg.m_picReordering = !allIntra;
+          cfg.m_sliceTypeAdapt = 0;
+          cfg.m_poc0idr = 1;
+          cfg.m_RCMaxBitrate = 0;
+          cfg.m_RCNumPasses = 1;
+          cfg.m_RCPass = -1;
+          cfg.m_LookAhead = 0;
+          cfg.m_numSlicesInPic = 3;
+          cfg.m_numThreads = threads;
+          cfg.m_mtProfile = 0;
+          cfg.m_maxParallelFrames = 2;
+          cfg.m_numParallelGOPs = 0;
+          cfg.m_ifp = 1;
+          cfg.m_ifpLines = 1;
+          cfg.m_alfTempPred = 0;
+          cfg.m_usePerceptQPA = true;
+          cfg.m_usePerceptQPATempFiltISlice = 2;
+          cfg.m_vvencMCTF.MCTF = 1;
+          cfg.m_blockImportanceMapping = false;
+          cfg.m_numTileCols = tileColumns;
+          cfg.m_numTileRows = 1;
+          if( tileColumns == 3 )
+          {
+            cfg.m_tileColumnWidth[0] = 1;
+            cfg.m_tileColumnWidth[1] = 3;
+            cfg.m_tileColumnWidth[2] = 1;
+          }
+          vvencEncoder* enc = vvenc_encoder_create();
+          if( !enc )
+          {
+            std::cerr << "QPA history EOF create failed frames=" << frames << " GOP=" << gopSize << " intra=" << intraPeriod
+                      << " tiles=" << tileColumns << " threads=" << threads << std::endl;
+            return -1;
+          }
+          if( vvenc_encoder_open( enc, &cfg ) )
+          {
+            std::cerr << "QPA history EOF open failed frames=" << frames << " GOP=" << gopSize << " intra=" << intraPeriod
+                      << " tiles=" << tileColumns << " threads=" << threads << ": " << vvenc_get_last_error( enc ) << std::endl;
+            vvenc_encoder_close( enc );
+            return -1;
+          }
+          bool failed = vvenc_get_config( enc, &cfg ) != 0;
+          failed |= cfg.m_numSlicesInPic != 3 || cfg.m_numThreads != threads || cfg.m_maxParallelFrames != 2
+                    || cfg.m_ifp != 1 || cfg.m_ifpLines != 1 || cfg.m_numParallelGOPs != 0
+                    || cfg.m_numTileCols != tileColumns || cfg.m_numTileRows != 1
+                    || cfg.m_GOPSize != gopSize || cfg.m_IntraPeriod != intraPeriod || cfg.m_picReordering != !allIntra
+                    || cfg.m_DecodingRefreshType != ( allIntra ? VVENC_DRT_NONE : VVENC_DRT_CRA )
+                    || cfg.m_sliceTypeAdapt != 0 || cfg.m_poc0idr != 1 || cfg.m_CTUSize != 64
+                    || !cfg.m_usePerceptQPA || cfg.m_usePerceptQPATempFiltISlice != temporalFilterMode
+                    || cfg.m_vvencMCTF.MCTF != 1 || cfg.m_cuQpDeltaSubdiv != 2 || cfg.m_maxDeltaQP <= 0
+                    || cfg.m_blockImportanceMapping != 0 || cfg.m_alfTempPred != 0
+                    || cfg.m_QP != 42 || cfg.m_RCTargetBitrate != 0 || cfg.m_RCMaxBitrate != INT32_MAX
+                    || cfg.m_RCNumPasses != 1 || cfg.m_RCPass != -1 || cfg.m_LookAhead != 0;
+          vvencAccessUnit* au = nullptr;
+          vvencYUVBuffer* input = nullptr;
+          if( !failed )
+          {
+            au = vvenc_accessUnit_alloc();
+            input = vvenc_YUVBuffer_alloc();
+            failed = !au || !input;
+            if( !failed )
+            {
+              vvenc_accessUnit_alloc_payload( au, cfg.m_SourceWidth * cfg.m_SourceHeight );
+              vvenc_YUVBuffer_alloc_buffer( input, cfg.m_internChromaFormat, cfg.m_SourceWidth, cfg.m_SourceHeight );
+              failed = !au->payload;
+              for( int comp = 0; comp < VVENC_MAX_NUM_COMP; ++comp )
+                failed |= input->planes[comp].width > 0 && !input->planes[comp].ptr;
+              if( !failed ) fillInputPic( input );
+            }
+          }
+          bool done = false;
+          int count = 0;
+          int submitted = 0;
+          int calls = 0;
+          for( ; !failed && calls < 2 * frames + 2 && !done; ++calls )
+          {
+            failed = vvenc_encode( enc, calls < frames ? input : nullptr, au, &done ) != 0;
+            if( !failed )
+            {
+              submitted += calls < frames;
+              count += au->payloadUsedSize > 0;
+            }
+            failed |= done && submitted < frames;
+          }
+          failed |= !done || submitted != frames || count != frames;
+          if( failed )
+            std::cerr << "QPA history EOF failed frames=" << frames << " GOP=" << gopSize << " intra=" << intraPeriod
+                      << " tiles=" << tileColumns << " threads=" << threads << " calls=" << calls
+                      << " submitted=" << submitted << " done=" << done << " output=" << count
+                      << " normalized slices/threads/cap/IFP/lines/tiles=" << cfg.m_numSlicesInPic << ',' << cfg.m_numThreads
+                      << ',' << cfg.m_maxParallelFrames << ',' << cfg.m_ifp << ',' << (int)cfg.m_ifpLines
+                      << ',' << cfg.m_numTileCols << ',' << cfg.m_numTileRows
+                      << " QPA/tempfilt/MCTF/DQP=" << cfg.m_usePerceptQPA << ',' << cfg.m_usePerceptQPATempFiltISlice
+                      << ',' << cfg.m_vvencMCTF.MCTF << ',' << cfg.m_cuQpDeltaSubdiv << ',' << cfg.m_maxDeltaQP
+                      << " GOP/intra=" << cfg.m_GOPSize << ',' << cfg.m_IntraPeriod
+                      << ": " << vvenc_get_last_error( enc ) << std::endl;
+          vvenc_YUVBuffer_free( input, true );
+          vvenc_accessUnit_free( au, true );
+          const int closeError = vvenc_encoder_close( enc );
+          if( closeError )
+            std::cerr << "QPA history EOF close failed frames=" << frames << " GOP=" << gopSize << " intra=" << intraPeriod
+                      << " tiles=" << tileColumns << " threads=" << threads << " error=" << closeError << std::endl;
+          failed |= closeError != 0;
+          if( failed ) return -1;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
 int checkSDKHdrChromaQpMappingTables()
 {
   // the chroma QP mapping tables signalled in the SPS must pass through the configured QpInVal/QpOutVal points
@@ -1955,6 +2208,8 @@ int testSDKDefaultBehaviour()
 {
   testfunc( "checkSDKDefaultBehaviourRC", &checkSDKDefaultBehaviourRC, false );
   testfunc( "checkSDKOnePassRCEof", &checkSDKOnePassRCEof, false );
+  testfunc( "checkSDKMultiSliceIFPEof", &checkSDKMultiSliceIFPEof, false );
+  testfunc( "checkSDKMultiSliceQpaHistoryEof", &checkSDKMultiSliceQpaHistoryEof, false );
   testfunc( "checkSDKHdrChromaQpMappingTables", &checkSDKHdrChromaQpMappingTables, false );
   return 0;
 }

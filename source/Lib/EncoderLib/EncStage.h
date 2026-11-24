@@ -259,6 +259,10 @@ public:
 
 protected:
   bool isFlushing() const { return m_flush; }
+  bool canRunStage( bool flush ) const
+  {
+    return (int)m_procList.size() >= m_minQueueSize || ( !m_procList.empty() && flush );
+  }
 
   virtual void initPicture    ( Picture* pic ) = 0;
   virtual void processPictures( const PicList& picList, AccessUnitList& auList, PicList& doneList, PicList& freeList ) = 0;
@@ -402,8 +406,7 @@ public:
     }
 
     // ready to go?
-    if( ( (int)m_procList.size() >= m_minQueueSize )
-        || ( m_procList.size() && flush ) )
+    if( canRunStage( flush ) )
     {
       // process always one picture or all if encoder should be flushed
       do

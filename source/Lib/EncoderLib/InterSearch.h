@@ -109,7 +109,7 @@ struct BlkUniMvInfoBuffer
     for (; j < m_uniMvListSize; j++)
     {
       BlkUniMvInfo* prevMvInfo = getBlkUniMvInfo( j );
-      if ((blkArea.x == prevMvInfo->x) && (blkArea.y == prevMvInfo->y) && (blkArea.width == prevMvInfo->w) && (blkArea.height == prevMvInfo->h))
+      if ((blkArea.x == prevMvInfo->x) && (blkArea.y == prevMvInfo->y) && (blkArea.width == static_cast<unsigned>(prevMvInfo->w)) && (blkArea.height == static_cast<unsigned>(prevMvInfo->h)))
       {
         break;
       }
@@ -140,7 +140,7 @@ struct BlkUniMvInfoBuffer
     for (; j < m_uniMvListSize; j++)
     {
       curMvInfo = getBlkUniMvInfo( j );
-      if ((blkArea.x == curMvInfo->x) && (blkArea.y == curMvInfo->y) && (blkArea.width == curMvInfo->w) && (blkArea.height == curMvInfo->h))
+      if ((blkArea.x == curMvInfo->x) && (blkArea.y == curMvInfo->y) && (blkArea.width == static_cast<unsigned>(curMvInfo->w)) && (blkArea.height == static_cast<unsigned>(curMvInfo->h)))
       {
         break;
       }
@@ -297,7 +297,7 @@ struct AffineProfList
     for (; j < m_affMVListSize; j++)
     {
       AffineMVInfo *prevMvInfo = m_affMVList + ((m_affMVListIdx - j - 1 + m_affMVListMaxSize) % (m_affMVListMaxSize));
-      if ((area.x == prevMvInfo->x) && (area.y == prevMvInfo->y) && (area.width == prevMvInfo->w) && (area.height == prevMvInfo->h))
+      if ((area.x == prevMvInfo->x) && (area.y == prevMvInfo->y) && (area.width == static_cast<unsigned>(prevMvInfo->w)) && (area.height == static_cast<unsigned>(prevMvInfo->h)))
       {
         break;
       }

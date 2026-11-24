@@ -166,6 +166,7 @@ void ThreadRsrcPool::init( const VVEncCfg& encCfg, const SPS& sps, const PPS& pp
   TrQuant* firstTrQuant = nullptr;
 
   m_recordFrameParallelism = encCfg.m_numSlicesInPic > 1 && encCfg.m_maxParallelFrames > 1 && encCfg.m_verbosity >= VVENC_DETAILS;
+  m_recordIfp = m_recordFrameParallelism && encCfg.m_ifpLines > 0;
   if( m_recordFrameParallelism ) m_activeCtus.resize( numSets );
   m_sets.resize( numSets, nullptr );
   for( PerThreadRsrc*& set : m_sets )
@@ -184,6 +185,7 @@ void ThreadRsrcPool::init( const VVEncCfg& encCfg, const SPS& sps, const PPS& pp
 void ThreadRsrcPool::beginCtu( const int threadIdx, const Slice& slice, const int ctuRsAddr )
 {
   if( !m_recordFrameParallelism ) return;
+  m_sets[threadIdx]->m_encCu.resetIfpReferenceUse( m_recordIfp );
   std::lock_guard<std::mutex> lock( m_activeCtuMutex );
   m_activeCtus[threadIdx] = { slice.pic, slice.poc, ctuRsAddr, (int)slice.independentSliceIdx };
   unsigned distinct = 0;
@@ -212,6 +214,17 @@ void ThreadRsrcPool::endCtu( const int threadIdx )
 {
   if( !m_recordFrameParallelism ) return;
   std::lock_guard<std::mutex> lock( m_activeCtuMutex );
+  const auto& use = m_sets[threadIdx]->m_encCu.getIfpReferenceUse();
+  if( m_recordIfp && use.consumed && !m_ifpCtus++ )
+  {
+    m_ifpWitness = m_activeCtus[threadIdx];
+    m_ifpRefPoc = use.refPoc;
+    m_ifpRow = use.checkedRow;
+    m_ifpReady = use.ready;
+    m_ifpRequired = use.required;
+    m_ifpPendingRow = use.pendingRow;
+    m_ifpPendingReady = use.pendingReady;
+  }
   m_activeCtus[threadIdx].pic = nullptr;
 }
 
@@ -228,6 +241,13 @@ void ThreadRsrcPool::printFrameParallelism( MsgLog& msg, int pass, const char* s
   }
   msg.log( VVENC_DETAILS, "Frame CTU parallelism: peak distinct pictures %u, active workers %u; witness POC %d CTU %d slice %d and POC %d CTU %d slice %d; pass %d, stage %s\n",
            peak, active, witness[0].poc, witness[0].ctu, witness[0].slice, witness[1].poc, witness[1].ctu, witness[1].slice, pass, stage );
+  if( m_recordIfp )
+  {
+    std::lock_guard<std::mutex> lock( m_activeCtuMutex );
+    msg.log( VVENC_DETAILS, "IFP reference sample use: CTUs %u; witness POC %d CTU %d slice %d ref POC %d checked row %d ready %d required %d pending row %d ready %d; pass %d, stage %s\n",
+             m_ifpCtus, m_ifpWitness.poc, m_ifpWitness.ctu, m_ifpWitness.slice, m_ifpRefPoc,
+             m_ifpRow, m_ifpReady, m_ifpRequired, m_ifpPendingRow, m_ifpPendingReady, pass, stage );
+  }
 }
 
 struct CtuEncParam
@@ -928,6 +948,11 @@ void EncSlice::xProcessCtus( Picture* pic, const unsigned startCtuTsAddr, const 
 
   CHECK( idx != pcv.sizeInCtus, "array index out of bounds" );
 
+  m_publishQpaHistory = m_pcEncCfg->m_numSlicesInPic > 1 && m_pcEncCfg->m_ifpLines > 0 && m_pcEncCfg->m_usePerceptQPA
+    && m_pcEncCfg->m_internalUsePerceptQPATempFiltISlice == 2 && m_pcEncCfg->m_salienceBasedOpt && pic->TLayer == 0;
+  if( m_publishQpaHistory )
+    m_ctuEncodeCompletion.reset( pcv.sizeInCtus );
+
   // process ctu's until last ctu is done
   if( m_pcEncCfg->m_numThreads > 0 )
   {
@@ -1080,6 +1105,8 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
         ITT_TASKEND( itt_domain_encode, itt_handle_ctuEncode );
 
         processStates[ ctuRsAddr ] = LF_VER;
+        if( encSlice->m_publishQpaHistory )
+          encSlice->m_ctuEncodeCompletion.complete();
       }
       break;
 
