@@ -7330,7 +7330,11 @@ static bool test_CompleteTileRectSliceMap()
       context << "MultiSliceMap rectangles " << c.name << " phase=" << phase;
       try
       {
-        pps.initRectSliceMap( nullptr, bounds );
+        std::string zeroHeights;
+        for( unsigned idx = 0; idx < count; ++idx ) zeroHeights += "0 ";
+        // Explicit zero heights must retain the old whole-tile rectangle maps; empty text is the default.
+        const char* heights = original && ( phase == 1 || phase == 7 ) ? zeroHeights.c_str() : phase == 5 ? "" : nullptr;
+        pps.initRectSliceMap( nullptr, bounds, heights );
       }
       catch( const Exception& e )
       {
@@ -7502,15 +7506,230 @@ static bool test_CompleteTileRectSliceMap()
   return passed;
 }
 
+static bool test_RectSliceCtuHeightMap()
+{
+  struct HeightCase
+  {
+    const char* name;
+    std::vector<unsigned> widths, tileHeights, corners, heights;
+  };
+  const HeightCase cases[] = {
+    { "first tile unequal bands", { 1, 3, 2 }, { 4, 5 }, { 0, 0, 0, 0, 1, 2, 3, 5 }, { 1, 3, 0, 0 } },
+    { "nonfirst tile repeated bands", { 1, 3, 2 }, { 4, 5 }, { 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 3, 5 }, { 0, 1, 2, 1, 0, 0 } },
+    { "bottom-right unequal repeated bands", { 1, 3, 2 }, { 4, 5 }, { 0, 2, 3, 4, 5, 5, 5, 5, 5, 5 }, { 0, 0, 2, 1, 2 } },
+    { "mixed groups and whole rectangles", { 1, 3, 2 }, { 4, 5 },
+      { 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 3, 4, 5, 5, 5, 5, 5, 5 }, { 1, 3, 1, 2, 1, 0, 0, 2, 1, 2 } },
+    { "two slices split entire tile", { 3 }, { 5 }, { 0, 0, 0, 0 }, { 2, 3 } },
+    { "single positive full-height band", { 3 }, { 5 }, { 0, 0 }, { 5 } },
+    { "nonfirst single positive full-height band", { 1, 3, 2 }, { 4, 5 }, { 0, 0, 1, 1, 2, 2, 3, 5 }, { 0, 4, 0, 0 } },
+    { "all whole-tile zeros", { 1, 3, 2 }, { 4, 5 }, { 0, 3, 1, 4, 2, 5 }, { 0, 0, 0 } },
+  };
+  bool passed = true;
+  const auto sps = std::make_unique<SPS>();
+  const auto slice = std::make_unique<Slice>();
+  for( const HeightCase& c : cases )
+  {
+    const unsigned cols = static_cast<unsigned>( c.widths.size() );
+    const unsigned rows = static_cast<unsigned>( c.tileHeights.size() );
+    const unsigned width = std::accumulate( c.widths.begin(), c.widths.end(), 0u );
+    const unsigned height = std::accumulate( c.tileHeights.begin(), c.tileHeights.end(), 0u );
+    const unsigned count = static_cast<unsigned>( c.heights.size() );
+    std::vector<unsigned> xBd( cols + 1, 0 ), yBd( rows + 1, 0 );
+    std::partial_sum( c.widths.begin(), c.widths.end(), xBd.begin() + 1 );
+    std::partial_sum( c.tileHeights.begin(), c.tileHeights.end(), yBd.begin() + 1 );
+    std::string bounds, heights;
+    for( unsigned corner : c.corners ) bounds += std::to_string( corner ) + " ";
+    for( unsigned band : c.heights ) heights += std::to_string( band ) + " ";
+    PPS pps;
+    pps.log2CtuSize = 6;
+    pps.picWidthInCtu = width;
+    pps.picHeightInCtu = height;
+    pps.picWidthInLumaSamples = width * 64 - 8;
+    pps.picHeightInLumaSamples = height * 64 - 16;
+    pps.numExpTileCols = cols;
+    pps.numExpTileRows = rows;
+    pps.tileColWidth = c.widths;
+    pps.tileRowHeight = c.tileHeights;
+    pps.initTiles();
+    // Reuse the same PPS across explicit bands, default tiles, then bands again.
+    for( unsigned phase = 0; phase < 4; ++phase )
+    {
+      if( phase == 2 )
+      {
+        pps.numSlicesInPic = cols * rows;
+        pps.initRectSliceMap( nullptr );
+        continue;
+      }
+      const std::string context = std::string( "MultiSliceMap CTU heights " ) + c.name + " phase=" + std::to_string( phase );
+      pps.numSlicesInPic = count;
+      try
+      {
+        pps.initRectSliceMap( nullptr, bounds.c_str(), heights.c_str() );
+      }
+      catch( const Exception& e )
+      {
+        std::cerr << "failed: " << context << ": " << e.what() << "\n";
+        passed = false;
+        continue;
+      }
+      passed = compare_value( context + " explicit count", count, pps.numSlicesInPic ) && passed;
+      passed = compare_value( context + " tile delta signalling", count > 2, pps.tileIdxDeltaPresent ) && passed;
+      if( pps.sliceMap.size() != count || pps.rectSlices.size() != count || pps.ctuToSliceIdx.size() != width * height )
+      {
+        std::cerr << "failed: " << context << " map dimensions\n";
+        return false;
+      }
+      std::vector<unsigned> usedRows( cols * rows, 0 ), owners( width * height, count ), visits( width * height, 0 );
+      std::vector<unsigned> tileOwners( width * height, cols * rows );
+      for( unsigned idx = 0; idx < count; ++idx )
+      {
+        const unsigned first = c.corners[2 * idx], last = c.corners[2 * idx + 1];
+        const unsigned left = first % cols, top = first / cols, right = last % cols, bottom = last / cols;
+        const bool band = c.heights[idx] > 0;
+        const unsigned bandStart = usedRows[first];
+        unsigned groupSize = 1;
+        if( band )
+        {
+          if( idx > 0 && c.heights[idx - 1] > 0 && c.corners[2 * ( idx - 1 )] == first ) groupSize = 0;
+          else
+            while( idx + groupSize < count && c.heights[idx + groupSize] > 0
+                   && c.corners[2 * ( idx + groupSize )] == first ) ++groupSize;
+        }
+        const std::string sliceContext = context + " slice=" + std::to_string( idx );
+        const RectSlice& rect = pps.rectSlices[idx];
+        const SliceMap& map = pps.sliceMap[idx];
+        passed = compare_value( sliceContext + " first tile", first, rect.tileIdx ) && passed;
+        passed = compare_value( sliceContext + " tile width", right - left + 1, rect.sliceWidthInTiles ) && passed;
+        passed = compare_value( sliceContext + " tile height", bottom - top + 1, rect.sliceHeightInTiles ) && passed;
+        passed = compare_value( sliceContext + " first group count / following zero", groupSize, rect.numSlicesInTile ) && passed;
+        passed = compare_value( sliceContext + " CTU height", band ? c.heights[idx] : yBd[bottom + 1] - yBd[top], rect.sliceHeightInCtu ) && passed;
+        passed = compare_value( sliceContext + " slice ID", idx, map.sliceID ) && passed;
+        std::vector<int> expected;
+        unsigned expectedTiles = 0, expectedTileRows = 0;
+        for( unsigned ty = top; ty <= bottom; ++ty )
+        for( unsigned tx = left; tx <= right; ++tx )
+        {
+          const unsigned tile = ty * cols + tx;
+          const unsigned start = yBd[ty] + ( band ? bandStart : 0 );
+          const unsigned end = band ? start + c.heights[idx] : yBd[ty + 1];
+          ++expectedTiles;
+          expectedTileRows += end - start;
+          for( unsigned y = start; y < end; ++y )
+          for( unsigned x = xBd[tx]; x < xBd[tx + 1]; ++x )
+          {
+            const unsigned addr = y * width + x;
+            expected.push_back( static_cast<int>( addr ) );
+            owners[addr] = idx;
+            tileOwners[addr] = tile;
+          }
+        }
+        if( band ) usedRows[first] += c.heights[idx];
+        const unsigned size = static_cast<unsigned>( expected.size() );
+        passed = compare_value( sliceContext + " CTU count", size, map.numCtuInSlice ) && passed;
+        passed = compare_value( sliceContext + " address count", size, static_cast<unsigned>( map.ctuAddrInSlice.size() ) ) && passed;
+        if( map.ctuAddrInSlice.size() == size )
+          passed = compare_values_1d( sliceContext + " independent tile/band raster oracle", expected.data(), map.ctuAddrInSlice.data(), size ) && passed;
+        for( int addr : map.ctuAddrInSlice )
+        {
+          if( addr < 0 || static_cast<unsigned>( addr ) >= width * height ) return false;
+          ++visits[addr];
+        }
+        slice->sliceMap = map;
+        for( bool entryPoints : { false, true } )
+        for( bool wpp : { false, true } )
+        {
+          sps->entryPointsPresent = entryPoints;
+          sps->entropyCodingSyncEnabled = wpp;
+          const int entries = entryPoints ? static_cast<int>( wpp ? expectedTileRows : expectedTiles ) - 1 : 0;
+          passed = compare_value( sliceContext + " entry points present=" + std::to_string( entryPoints ) + " WPP=" + std::to_string( wpp ),
+                                  entries, slice->getNumEntryPoints( *sps, pps ) ) && passed;
+        }
+      }
+      for( unsigned addr = 0; addr < width * height; ++addr )
+      {
+        passed = compare_value( context + " no holes/overlaps", 1u, visits[addr] ) && passed;
+        passed = compare_value( context + " independent CTU owner", owners[addr], pps.ctuToSliceIdx[addr] ) && passed;
+        passed = compare_value( context + " independent tile owner", tileOwners[addr], pps.getTileIdx( addr ) ) && passed;
+      }
+      for( bool acrossSlices : { false, true } )
+      for( bool acrossTiles : { false, true } )
+      {
+        pps.loopFilterAcrossSlicesEnabled = acrossSlices;
+        pps.loopFilterAcrossTilesEnabled = acrossTiles;
+        for( int y = 0; y < static_cast<int>( height ); ++y )
+        for( int x = 0; x < static_cast<int>( width ); ++x )
+        for( int dy = -1; dy <= 1; ++dy )
+        for( int dx = -1; dx <= 1; ++dx )
+        {
+          const int nx = x + dx, ny = y + dy;
+          const bool inside = nx >= 0 && ny >= 0 && nx < static_cast<int>( width ) && ny < static_cast<int>( height );
+          const bool allowed = inside && ( acrossSlices || owners[y * width + x] == owners[ny * width + nx] )
+                                      && ( acrossTiles || tileOwners[y * width + x] == tileOwners[ny * width + nx] );
+          passed = compare_value( context + " band/tile filter boundary", allowed, pps.canFilterCtuBdry( x, y, dx, dy ) ) && passed;
+        }
+      }
+    }
+  }
+  struct InvalidCase { const char* name; unsigned count; const char* bounds; const char* heights; };
+  const InvalidCase invalidCases[] = {
+    { "zero count with heights", 0, "0 5", "0" },
+    { "excess count with heights", MAX_SLICES + 1u, "0 5", "0" },
+    { "missing bounds", 4, nullptr, "1 3 0 0" },
+    { "empty bounds with zeros", 6, "", "0 0 0 0 0 0" },
+    { "whitespace heights", 4, "0 0 0 0 1 2 3 5", " \t\n" },
+    { "too few heights", 4, "0 0 0 0 1 2 3 5", "1 3 0" },
+    { "too many heights", 4, "0 0 0 0 1 2 3 5", "1 3 0 0 0" },
+    { "negative height", 4, "0 0 0 0 1 2 3 5", "-1 5 0 0" },
+    { "garbage height", 4, "0 0 0 0 1 2 3 5", "1 garbage 0 0" },
+    { "decimal height", 4, "0 0 0 0 1 2 3 5", "1 3.0 0 0" },
+    { "comma heights", 4, "0 0 0 0 1 2 3 5", "1,3,0,0" },
+    { "trailing garbage", 4, "0 0 0 0 1 2 3 5", "1 3 0 0x" },
+    { "integer overflow", 4, "0 0 0 0 1 2 3 5", "1 9223372036854775808 0 0" },
+    { "unsigned height overflow", 4, "0 0 0 0 1 2 3 5", "1 4294967296 0 0" },
+    { "underfilled group", 4, "0 0 0 0 1 2 3 5", "1 2 0 0" },
+    { "overfilled group", 4, "0 0 0 0 1 2 3 5", "2 3 0 0" },
+    { "nonconsecutive group", 4, "0 0 1 2 0 0 3 5", "1 0 3 0" },
+    { "positive multi-tile rectangle", 2, "0 2 3 5", "4 0" },
+    { "old duplicate zero bounds", 4, "0 0 0 0 1 2 3 5", "0 0 0 0" },
+    { "duplicate bounds with empty heights", 4, "0 0 0 0 1 2 3 5", "" },
+    { "duplicate bounds with null heights", 4, "0 0 0 0 1 2 3 5", nullptr },
+    { "whole tile then band overlap", 4, "0 0 0 0 1 2 3 5", "0 4 0 0" },
+    { "band then whole tile overlap", 4, "0 0 0 0 1 2 3 5", "4 0 0 0" },
+    { "bottom-right underfilled", 4, "0 2 3 4 5 5 5 5", "0 0 1 3" },
+  };
+  for( const InvalidCase& c : invalidCases )
+  {
+    PPS pps;
+    pps.log2CtuSize = 6;
+    pps.picWidthInCtu = 6;
+    pps.picHeightInCtu = 9;
+    pps.picWidthInLumaSamples = 384;
+    pps.picHeightInLumaSamples = 560;
+    pps.numExpTileCols = 3;
+    pps.numExpTileRows = 2;
+    pps.tileColWidth = { 1, 3, 2 };
+    pps.tileRowHeight = { 4, 5 };
+    pps.numSlicesInPic = c.count;
+    pps.initTiles();
+    bool rejected = false;
+    try { pps.initRectSliceMap( nullptr, c.bounds, c.heights ); }
+    catch( const Exception& ) { rejected = true; }
+    passed = compare_value( std::string( "MultiSliceMap invalid CTU heights " ) + c.name, true, rejected ) && passed;
+  }
+  return passed;
+}
+
 static bool test_MultiSliceRefCtuLineReady()
 {
   bool passed = true;
   const unsigned height = 6;
   const int checkRow = 3;
   const int activeRefs = 2;
-  for( const unsigned cols : { 1u, 3u } )
+  struct Geometry { unsigned cols, rows; };
+  for( const Geometry geometry : { Geometry{ 1, 1 }, Geometry{ 3, 1 }, Geometry{ 1, 3 }, Geometry{ 3, 3 } } )
   {
-    for( const unsigned count : { 1u, 3u } )
+    const unsigned cols = geometry.cols, rows = geometry.rows;
+    for( const unsigned count : { 1u, rows == 1 ? 3u : cols * rows } )
     {
       const auto spsStorage = std::make_unique<SPS>();
       SPS& sps = *spsStorage;
@@ -7524,19 +7743,20 @@ static bool test_MultiSliceRefCtuLineReady()
       pps.picWidthInLumaSamples = pps.picWidthInCtu * 64;
       pps.picHeightInLumaSamples = height * 64;
       pps.numExpTileCols = cols;
-      pps.numExpTileRows = 1;
+      pps.numExpTileRows = rows;
       pps.tileColWidth.assign( cols, 2 );
-      pps.tileRowHeight = { height };
+      pps.tileRowHeight.assign( rows, height / rows );
       pps.numSlicesInPic = count;
       pps.loopFilterAcrossSlicesEnabled = false;
+      pps.loopFilterAcrossTilesEnabled = false;
       pps.initTiles();
-      // One tile gives horizontal slice bands; three columns give one slice per tile in the same tile row.
       pps.initRectSliceMap( nullptr );
       const unsigned maxQtSize[3] = { 64, 64, 64 };
       const PreCalcValues pcv( sps, pps, maxQtSize );
       const int ready = static_cast<int>( cols ) + 1;
+      const bool prefixRequired = count > 1 || rows > 1;
       const std::string context = "MultiSliceMap refPicCtuLineReady cols=" + std::to_string( cols )
-                                + " slices=" + std::to_string( count );
+                                + " tileRows=" + std::to_string( rows ) + " slices=" + std::to_string( count );
 
       Picture refs[NUM_REF_PIC_LIST_01][activeRefs];
       const auto sliceStorage = std::make_unique<Slice>();
@@ -7587,7 +7807,7 @@ static bool test_MultiSliceRefCtuLineReady()
             for( const int incomplete : { 0, static_cast<int>( cols ) } )
             {
               done.at( row ) = incomplete;
-              const bool expected = count == 1 && row != checkRow;
+              const bool expected = !prefixRequired && row != checkRow;
               expectReady( refContext + " incomplete row=" + std::to_string( row )
                            + " tileColsDone=" + std::to_string( incomplete ), checkRow, expected );
               done.at( row ) = ready;
@@ -7619,7 +7839,7 @@ static bool test_MultiSliceRefCtuLineReady()
             done.at( row ) = cols;
             const std::string name = "clamped L" + std::to_string( list ) + " ref=" + std::to_string( index )
                                    + " unpublished row=" + std::to_string( row );
-            expectReady( name, height + 5, count == 1 && row != height - 1 );
+            expectReady( name, height + 5, !prefixRequired && row != height - 1 );
             done.at( row ) = ready;
           }
         }
@@ -7971,6 +8191,7 @@ static bool test_MultiSliceMap()
   }
   passed = test_MultiSliceRefCtuLineReady() && passed;
   passed = test_MultiSliceDeblockingEdges() && passed;
+  passed = test_RectSliceCtuHeightMap() && passed;
   return test_CompleteTileRectSliceMap() && passed;
 }
 

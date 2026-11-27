@@ -486,7 +486,7 @@ void EncGOP::xProcessPictures( AccessUnitList& auList, PicList& doneList )
 
         m_freePicEncoderList.pop_front();
         pic->hasEncoderReservation = true;
-        if( m_pcEncCfg->m_numSlicesInPic > 1 && m_pcEncCfg->m_maxParallelFrames > 1 && m_pcEncCfg->m_verbosity >= VVENC_DETAILS )
+        if( ( m_pcEncCfg->m_numSlicesInPic > 1 || m_pcEncCfg->m_numTileRows > 1 ) && m_pcEncCfg->m_maxParallelFrames > 1 && m_pcEncCfg->m_verbosity >= VVENC_DETAILS )
           m_frameParallelEvents.push_back( { true, pic->poc, (size_t)m_pcEncCfg->m_maxParallelFrames - m_freePicEncoderList.size() } );
       }
 
@@ -657,7 +657,7 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
     pic->hasEncoderReservation = false;
     pic->isReconstructed = true;
     m_freePicEncoderList.push_back( picEncoder );
-    if( m_pcEncCfg->m_numSlicesInPic > 1 && m_pcEncCfg->m_maxParallelFrames > 1 && m_pcEncCfg->m_verbosity >= VVENC_DETAILS )
+    if( ( m_pcEncCfg->m_numSlicesInPic > 1 || m_pcEncCfg->m_numTileRows > 1 ) && m_pcEncCfg->m_maxParallelFrames > 1 && m_pcEncCfg->m_verbosity >= VVENC_DETAILS )
       m_frameParallelEvents.push_back( { false, pic->poc, (size_t)m_pcEncCfg->m_maxParallelFrames - m_freePicEncoderList.size() } );
     return;
   }
@@ -730,7 +730,7 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
           param->pic->picApsGlobal->initalized = true;
         param->gopEncoder->m_freePicEncoderList.push_back( param->picEncoder );
         const auto* cfg = param->gopEncoder->m_pcEncCfg;
-        if( cfg->m_numSlicesInPic > 1 && cfg->m_maxParallelFrames > 1 && cfg->m_verbosity >= VVENC_DETAILS )
+        if( ( cfg->m_numSlicesInPic > 1 || cfg->m_numTileRows > 1 ) && cfg->m_maxParallelFrames > 1 && cfg->m_verbosity >= VVENC_DETAILS )
           param->gopEncoder->m_frameParallelEvents.push_back( { false, param->pic->poc,
             (size_t)cfg->m_maxParallelFrames - param->gopEncoder->m_freePicEncoderList.size() } );
         param->gopEncoder->m_gopEncCond.notify_one();
@@ -819,7 +819,7 @@ void EncGOP::xReleasePictures( const PicList& picList, PicList& freeList )
 
 void EncGOP::xPrintFrameParallelEvents()
 {
-  if( m_pcEncCfg->m_numSlicesInPic <= 1 || m_pcEncCfg->m_maxParallelFrames <= 1 || m_pcEncCfg->m_verbosity < VVENC_DETAILS )
+  if( ( m_pcEncCfg->m_numSlicesInPic <= 1 && m_pcEncCfg->m_numTileRows <= 1 ) || m_pcEncCfg->m_maxParallelFrames <= 1 || m_pcEncCfg->m_verbosity < VVENC_DETAILS )
     return;
   std::vector<FrameParallelEvent> events;
   {
@@ -833,7 +833,7 @@ void EncGOP::xPrintFrameParallelEvents()
 
 void EncGOP::printFrameParallelism()
 {
-  if( m_frameParallelSummaryPrinted || m_pcEncCfg->m_numSlicesInPic <= 1 || m_pcEncCfg->m_maxParallelFrames <= 1 || m_pcEncCfg->m_verbosity < VVENC_DETAILS )
+  if( m_frameParallelSummaryPrinted || ( m_pcEncCfg->m_numSlicesInPic <= 1 && m_pcEncCfg->m_numTileRows <= 1 ) || m_pcEncCfg->m_maxParallelFrames <= 1 || m_pcEncCfg->m_verbosity < VVENC_DETAILS )
     return;
   m_frameParallelSummaryPrinted = true;
   xPrintFrameParallelEvents();
@@ -1350,7 +1350,7 @@ void EncGOP::xInitPPSforTiles(PPS &pps,const SPS &sps) const
     pps.initTiles();
     pps.rectSlice            = true;
     pps.tileIdxDeltaPresent  = false;
-    pps.initRectSliceMap( &sps, m_pcEncCfg->m_rectSliceTileBounds );
+    pps.initRectSliceMap( &sps, m_pcEncCfg->m_rectSliceTileBounds, m_pcEncCfg->m_rectSliceCtuHeights );
   }
 }
 

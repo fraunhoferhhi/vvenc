@@ -573,6 +573,7 @@ int parse( int argc, char* argv[], vvenc_config* c, std::ostream& rcOstr )
   IStreamToArr<unsigned int>        toTileColumnWidth            ( &c->m_tileColumnWidth[0], 10 );
   IStreamToArr<unsigned int>        toTileRowHeight              ( &c->m_tileRowHeight[0], 10 );
   IStreamToArr<char>                toRectSliceTileBounds        ( c->m_rectSliceTileBounds, sizeof(c->m_rectSliceTileBounds), true );
+  IStreamToArr<char>                toRectSliceCtuHeights        ( c->m_rectSliceCtuHeights, sizeof(c->m_rectSliceCtuHeights), true );
 
   IStreamToArr<int>                 toMCTFFrames                 ( &c->m_vvencMCTF.MCTFFrames[0], VVENC_MAX_MCTF_FRAMES, &c->m_vvencMCTF.numFrames );
   IStreamToArr<double>              toMCTFStrengths              ( &c->m_vvencMCTF.MCTFStrengths[0], VVENC_MAX_MCTF_FRAMES, &c->m_vvencMCTF.numStrength );
@@ -1140,7 +1141,8 @@ int parse( int argc, char* argv[], vvenc_config* c, std::ostream& rcOstr )
     ("WppBitEqual",                                     c->m_ensureWppBitEqual,                              "Ensure bit equality with WPP case (0:off (sequencial mode), 1:copy from wpp line above, 2:line wise reset)")
     ("EnablePicPartitioning",                           c->m_picPartitionFlag,                               "Enable picture partitioning (0: single tile, single slice, 1: multiple tiles/slices)")
     ("Slices",                                          c->m_numSlicesInPic,                                 "Number of rectangular slices per picture (default layout: horizontal CTU-row bands in one tile, or one slice per tile; CTU/tile/WPP parallelism supported, frame/GOP/IFP disabled)")
-    ("RectSliceTileBounds",                              toRectSliceTileBounds,                               "Inclusive top-left/bottom-right tile index pairs for each complete-tile rectangular slice, in slice order (e.g. Tiles=3x2 Slices=3: \"0 3 1 4 2 5\"); first starts at tile 0, last ends at the bottom-right tile")
+    ("RectSliceTileBounds",                              toRectSliceTileBounds,                               "Inclusive top-left/bottom-right tile index pairs for each rectangular slice, in slice order; first starts at tile 0, last ends at the bottom-right tile")
+    ("RectSliceCtuHeights",                              toRectSliceCtuHeights,                               "One nonnegative CTU-row height per slice, requires RectSliceTileBounds: 0 for complete tiles, positive for consecutive horizontal slices that exactly cover one tile")
     ("TileColumnWidthArray",                            toTileColumnWidth,                                   "Tile column widths in units of CTUs. Last column width in list will be repeated uniformly to cover any remaining picture width")
     ("TileRowHeightArray",                              toTileRowHeight,                                     "Tile row heights in units of CTUs. Last row height in list will be repeated uniformly to cover any remaining picture height")
     ("TileParallelCtuEnc",                              c->m_tileParallelCtuEnc,                             "Allow parallel CTU block search in different tiles")

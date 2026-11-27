@@ -3699,8 +3699,8 @@ bool refPicCtuLineReady( const Slice& slice, const int refCtuRow, const PreCalcV
     int numOfActiveRef = slice.numRefIdx[refList];
     for (int i = 0; i < numOfActiveRef; i++)
     {
-      // Slice boundaries can let later rows finish filtering before earlier reference samples are stable.
-      const int firstRow = slice.pps->numSlicesInPic > 1 ? 0 : checkRow;
+      // Slice and tile-row boundaries can let later rows finish before earlier reference samples are stable.
+      const int firstRow = ( slice.pps->numSlicesInPic > 1 || slice.pps->numTileRows > 1 ) ? 0 : checkRow;
       for( int row = firstRow; row <= checkRow; ++row )
       {
         if( slice.refPicList[refList][i]->m_tileColsDone->at( row ) < (slice.pps->numTileCols + 1) )

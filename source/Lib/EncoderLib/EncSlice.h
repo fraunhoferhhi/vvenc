@@ -94,6 +94,20 @@ enum TaskType {
 
 using ProcessCtuState = std::atomic<TaskType>;
 
+/// Read-only audit points of the ALF/CCALF CTU stages, see ThreadRsrcPool::auditAlfRead
+enum AlfAuditSite
+{
+  ALF_AUDIT_STAT = 0,       ///< ALF_GET_STATISTICS: segment CTUs of the CTU row below read from the pre-ALF buffer
+  ALF_AUDIT_RECON,          ///< ALF_RECONSTRUCT: same region read while the ALF filter writes the reconstruction
+  CCALF_AUDIT_STAT,         ///< CCALF_GET_STATISTICS: luma of the CTU row below read from the pre-ALF buffer
+  CCALF_AUDIT_RECON,        ///< CCALF_RECONSTRUCT: same region read while CCALF filters the reconstruction
+  ALF_AUDIT_DERIVE,         ///< ALF derive barrier: segment tails of all checked CTU rows before derivation
+  CCALF_AUDIT_DERIVE,       ///< CCALF derive barrier: segment tails of all checked CTU rows before derivation
+  ALF_AUDIT_DERIVE_WAIT,    ///< derive barrier observed a segment tail that is not ready yet
+  ALF_AUDIT_ASU,            ///< ALF_RECONSTRUCT waited for the last CTU row of an ALF unit spanning several rows
+  ALF_AUDIT_SITES
+};
+
 struct CtuEncodeCompletion
 {
   void reset( unsigned numCtus )
@@ -139,6 +153,10 @@ public:
   void endCtu( const int threadIdx );
   void printFrameParallelism( MsgLog& msg, int pass, const char* stage );
 
+  bool recordRowPublication() const { return m_recordIfp; }
+  void auditRowPublication( int poc, int row, int boundary, int badOwn, int badBelow, int badCtu, int badState, int readyValue, int readyExpected );
+  void auditAlfRead( int poc, int row, int site, int examined, int badCtu, int badState );
+
 private:
   struct ActiveCtu { const Picture* pic = nullptr; int poc = 0; int ctu = 0; int slice = 0; };
   std::vector<PerThreadRsrc*> m_sets;
@@ -151,6 +169,12 @@ private:
   unsigned m_ifpCtus = 0;
   ActiveCtu m_ifpWitness;
   int m_ifpRefPoc = 0, m_ifpRow = 0, m_ifpReady = 0, m_ifpRequired = 0, m_ifpPendingRow = 0, m_ifpPendingReady = 0;
+  unsigned m_pubTiles = 0, m_pubRows = 0, m_pubBoundary = 0;
+  unsigned m_pubBadOwn = 0, m_pubBadBelow = 0, m_pubBadReady = 0;
+  int m_pubBadKind = 0, m_pubBadPoc = 0, m_pubBadRow = 0, m_pubBadCtu = 0, m_pubBadState = 0, m_pubBadValue = 0, m_pubBadExpected = 0;
+  unsigned m_alfScans[ALF_AUDIT_SITES] = { 0 };
+  unsigned m_alfBads[ALF_AUDIT_SITES]  = { 0 };
+  int m_alfBadSite = 0, m_alfBadPoc = 0, m_alfBadRow = 0, m_alfBadCtu = 0, m_alfBadState = 0;
 };
 
 /// slice encoder class

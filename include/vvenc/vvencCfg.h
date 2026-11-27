@@ -808,6 +808,7 @@ typedef struct vvenc_config
   bool                m_confirmFailed;                                                   // state variable, Private context used for internal data ( do not change )
   vvencLoggingCallback m_msgFnc;                                                         // logger callback function (internal info/errors will use this function to return log messages)
   void                *m_msgCtx;                                                         // caller context ( if not needed null )
+  char                m_rectSliceCtuHeights[2 * VVENC_MAX_STRING_LEN];
 
 }vvenc_config;
 
@@ -887,6 +888,7 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *cfg );
 #define VVENC_OPT_TILES                "tiles"                // number of tile column x rows in m_numTileColsxm_numTileRows, e.g. 2x2
 #define VVENC_OPT_VERBOSITY            "verbosity"            // m_verbosity
 #define VVENC_OPT_RECTSLICEBOUNDS       "rectslicetilebounds"  // m_rectSliceTileBounds
+#define VVENC_OPT_RECTSLICECTUHEIGHTS   "rectslicectuheights"
 
 #define VVENC_OPT_PROFILE               "profile"             // m_profile
 #define VVENC_OPT_LEVEL                 "level"               // m_level

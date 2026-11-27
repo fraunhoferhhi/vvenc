@@ -669,6 +669,7 @@ VVENC_DECL void vvenc_config_default(vvenc_config *c )
   c->m_numTileRows                             = -1;
   c->m_numSlicesInPic                          = 1;
   memset( c->m_rectSliceTileBounds, 0, sizeof(c->m_rectSliceTileBounds) );
+  memset( c->m_rectSliceCtuHeights, 0, sizeof(c->m_rectSliceCtuHeights) );
 
   memset( c->m_summaryOutFilename    , '\0', sizeof(c->m_summaryOutFilename) );
   memset( c->m_summaryPicFilenameBase, '\0', sizeof(c->m_summaryPicFilenameBase) );
@@ -737,7 +738,8 @@ static bool canStartLaterGops( const vvenc_config *c )
 VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
 {
   c->m_confirmFailed = false;
-  if( vvenc_confirmParameter( c, !memchr( c->m_rectSliceTileBounds, 0, sizeof(c->m_rectSliceTileBounds) ), "RectSliceTileBounds must be null-terminated" ) )
+  if( vvenc_confirmParameter( c, !memchr( c->m_rectSliceTileBounds, 0, sizeof(c->m_rectSliceTileBounds) ), "RectSliceTileBounds must be null-terminated" )
+      || vvenc_confirmParameter( c, !memchr( c->m_rectSliceCtuHeights, 0, sizeof(c->m_rectSliceCtuHeights) ), "RectSliceCtuHeights must be null-terminated" ) )
   {
     return true;
   }
@@ -2235,14 +2237,6 @@ static bool checkCfgParameter( vvenc_config *c )
     vvenc_confirmParameter(c, c->m_ifpLines < 0, "IFPLines must be >= 0" );
     vvenc_confirmParameter(c, c->m_ifp && c->m_ifpLines == 0, "IFP requires IFPLines=[-1 or >0]" );
   }
-  if( c->m_numSlicesInPic > 1 && c->m_ifp )
-  {
-    vvenc_confirmParameter(c, c->m_maxParallelFrames <= 1, "Multi-slice IFP requires MaxParallelFrames > 1" );
-    vvenc_confirmParameter(c, c->m_numParallelGOPs != 0, "Multi-slice IFP does not support GOP read-ahead" );
-    vvenc_confirmParameter(c, c->m_RCTargetBitrate > 0 || c->m_RCMaxBitrate != INT32_MAX
-                             || c->m_RCNumPasses != 1 || c->m_RCPass > 0 || c->m_LookAhead != 0,
-                           "Multi-slice IFP supports uncapped fixed-QP single-pass encoding without look-ahead only" );
-  }
   if( c->m_ifpLines )
   {
     const int minNumThreadsIfp = getNumThreadsDefault( c ) * 3 / 2;
@@ -2338,14 +2332,26 @@ static bool checkCfgParameter( vvenc_config *c )
 
   vvenc_confirmParameter(c, c->m_fastLocalDualTreeMode < 0 || c->m_fastLocalDualTreeMode > 2, "FastLocalDualTreeMode must be in range [0..2]" );
 
-  if( c->m_picPartitionFlag || c->m_numTileCols > 1 || c->m_numTileRows > 1 || c->m_tileColumnWidth[0] > 0 || c->m_tileRowHeight[0] > 0 || c->m_rectSliceTileBounds[0] )
+  if( c->m_picPartitionFlag || c->m_numTileCols > 1 || c->m_numTileRows > 1 || c->m_tileColumnWidth[0] > 0 || c->m_tileRowHeight[0] > 0 || c->m_rectSliceTileBounds[0] || c->m_rectSliceCtuHeights[0] )
   {
     if( !c->m_picPartitionFlag ) c->m_picPartitionFlag = true;
 
     checkCfgPicPartitioningParameter( c );
   }
-  vvenc_confirmParameter(c, c->m_maxParallelFrames && c->m_ifpLines && c->m_numTileRows > 1,
-                        "IFP: Only single tile row is supported" );
+  if( c->m_ifp && ( c->m_numSlicesInPic > 1 || c->m_numTileRows > 1 ) )
+  {
+    vvenc_confirmParameter(c, c->m_maxParallelFrames <= 1, "Multi-slice IFP requires MaxParallelFrames > 1" );
+    vvenc_confirmParameter(c, c->m_numParallelGOPs != 0, "Multi-slice IFP does not support GOP read-ahead" );
+    vvenc_confirmParameter(c, c->m_RCTargetBitrate > 0 || c->m_RCMaxBitrate != INT32_MAX
+                             || c->m_RCNumPasses != 1 || c->m_RCPass > 0 || c->m_LookAhead != 0,
+                           "Multi-slice IFP supports uncapped fixed-QP single-pass encoding without look-ahead only" );
+    if( c->m_numTileRows > 1 && ( c->m_alf || c->m_ccalf ) )
+    {
+      // ALF statistics and reconstruction are synchronized per CTU row, so an ALF unit must not span tile rows
+      vvenc_confirmParameter(c, c->m_alfUnitSize != c->m_CTUSize,
+                             "IFP: Multiple tile rows with ALF or CCALF require ALFUnitSize equal to CTUSize" );
+    }
+  }
   vvenc_confirmParameter(c, c->m_GOPQPA < 0, "GOPQPA must be >= 0");
 
   vvenc_confirmParameter(c, c->m_GOPQPA > 0 && c->m_usePerceptQPA, "GOP-wise QPA cannot be enabled if perceptual QPA is enabled");
@@ -2561,12 +2567,12 @@ static void checkCfgPicPartitioningParameter( vvenc_config *c )
   vvenc_confirmParameter( c, pps.getNumTiles() == 1 && c->m_numSlicesInPic > pps.picHeightInCtu, "Number of slices exceeds the number of CTU rows" );
   vvenc_confirmParameter( c, c->m_numSlicesInPic > vvenc::LevelTierFeatures::getMaxSlicesPerLevel( c->m_level ),
                           "Number of slices exceeds maximum number allowed according to specified level" );
-  if( c->m_rectSliceTileBounds[0] )
+  if( c->m_rectSliceTileBounds[0] || c->m_rectSliceCtuHeights[0] )
   {
     pps.numSlicesInPic = c->m_numSlicesInPic;
     try
     {
-      pps.initRectSliceMap( nullptr, c->m_rectSliceTileBounds );
+      pps.initRectSliceMap( nullptr, c->m_rectSliceTileBounds, c->m_rectSliceCtuHeights );
     }
     catch( const vvenc::Exception& e )
     {
@@ -3402,6 +3408,7 @@ VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLeve
     css << "Tiles:" << c->m_numTileCols << "x" << c->m_numTileRows << " ";
     css << "Slices:"<< c->m_numSlicesInPic << " ";
     if( c->m_rectSliceTileBounds[0] ) css << "RectSliceTileBounds:[" << c->m_rectSliceTileBounds << "] ";
+    if( c->m_rectSliceCtuHeights[0] ) css << "RectSliceCtuHeights:[" << c->m_rectSliceCtuHeights << "] ";
 
     const int iWaveFrontSubstreams = c->m_entropyCodingSyncEnabled ? ( c->m_PadSourceHeight + c->m_CTUSize - 1 ) / c->m_CTUSize : 1;
     css << "WPP:" << (c->m_entropyCodingSyncEnabled ? 1 : 0) << " ";
