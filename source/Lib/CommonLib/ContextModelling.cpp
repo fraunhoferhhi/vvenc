@@ -164,7 +164,7 @@ CoeffCodingContext::CoeffCodingContext( const TransformUnit& tu, ComponentID com
   , m_bdpcm                     (bdpcm)
   , m_tplBuf                    (tplBuf + m_width * m_height - 1)
 {
-  if( tplBuf && ( tu.mtsIdx[ component ] != MTS_SKIP || tu.cu->slice->tsResidualCodingDisabled ) )
+  if( tplBuf && scanPosLast != DeferTplClear && ( tu.mtsIdx[ component ] != MTS_SKIP || tu.cu->slice->tsResidualCodingDisabled ) )
   {
     // With a known last position (scanPosLast >= 0) only positions up to it are read, and the templates only write to
     // positions before those. The diagonal scan of the groups bounds their rows. The buffer runs backwards from position 0,
@@ -177,6 +177,17 @@ CoeffCodingContext::CoeffCodingContext( const TransformUnit& tu, ComponentID com
     }
     memset( tplBuf + ( m_height - rows ) * m_width, 0, rows * m_width * sizeof( CtxTpl ) );
   }
+}
+
+// The deferred part of the constructor (scanPosLast = DeferTplClear): clears the template buffer rows the positions up to
+// scanPosLast can read or write (as the constructor does for a known last position)
+void CoeffCodingContext::clearTemplates( int scanPosLast )
+{
+  CHECKD( scanPosLast < 0, "clearTemplates needs a last position" );
+  const auto&    lastGroup = m_scanCG[scanPosLast >> m_log2CGSize];
+  const unsigned rows      = std::min<unsigned>( m_height, ( lastGroup.x + lastGroup.y + 1u ) << m_log2CGHeight );
+  CtxTpl*        tplBuf    = m_tplBuf - ( m_width * m_height - 1 );
+  memset( tplBuf + ( m_height - rows ) * m_width, 0, rows * m_width * sizeof( CtxTpl ) );
 }
 
 void CoeffCodingContext::initSubblock( int SubsetId, bool sigGroupFlag )

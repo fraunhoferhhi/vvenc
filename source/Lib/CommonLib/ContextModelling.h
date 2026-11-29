@@ -76,7 +76,25 @@ static const int CTX_TPL_BUF_SIZE = MAX_TB_SIZEY * MAX_TB_SIZEY + 2 * MAX_TB_SIZ
 struct CoeffCodingContext
 {
 public:
+  // scanPosLast: the last position if known (bounds the template buffer rows cleared), -1 if not, DeferTplClear to clear
+  // nothing here and call clearTemplates once the last position is known (RDOQ2)
+  static const int DeferTplClear = -2;
   CoeffCodingContext( const TransformUnit& tu, ComponentID component, bool signHide, bool bdpcm = false, CtxTpl* tplBuf = nullptr, int scanPosLast = -1 );
+  void clearTemplates( int scanPosLast );
+  // As initSubblock without the sig group flag and the transform-skip context (RDOQ2's regular path never reads it)
+  void initSubblockRegular( int SubsetId )
+  {
+    m_subSetId          = SubsetId;
+    m_subSetPos         = m_scanCG[m_subSetId].idx;
+    m_subSetPosY        = m_subSetPos >> m_log2WidthInGroups;
+    m_subSetPosX        = m_subSetPos - ( m_subSetPosY << m_log2WidthInGroups );
+    m_minSubPos         = m_subSetId << m_log2CGSize;
+    m_maxSubPos         = m_minSubPos + ( 1 << m_log2CGSize ) - 1;
+    const unsigned sigRight = unsigned( ( m_subSetPosX + 1 ) < int( m_widthInGroups  ) ? m_sigCoeffGroupFlag[m_subSetPos + 1               ] : false );
+    const unsigned sigLower = unsigned( ( m_subSetPosY + 1 ) < int( m_heightInGroups ) ? m_sigCoeffGroupFlag[m_subSetPos + m_widthInGroups ] : false );
+    m_sigGroupCtxId     = Ctx::SigCoeffGroup[m_chType]( sigRight | sigLower );
+    m_sigGroupCtxIdTS   = -1;   // not derived
+  }
 public:
   void  initSubblock    ( int SubsetId, bool sigGroupFlag = false );
 public:
@@ -97,6 +115,7 @@ public:
   unsigned        height          ()                        const { return m_height; }
   unsigned        log2CGWidth     ()                        const { return m_log2CGWidth; }
   unsigned        log2CGHeight    ()                        const { return m_log2CGHeight; }
+  const ScanElement& cgScan      ( int scanPosCG )         const { return m_scanCG[scanPosCG]; }
   unsigned        log2CGSize      ()                        const { return m_log2CGSize; }
   int             maxLog2TrDRange ()                        const { return m_maxLog2TrDynamicRange; }
   unsigned        maxNumCoeff     ()                        const { return m_maxNumCoeff; }
@@ -110,6 +129,7 @@ public:
   bool            signHiding      ()                        const { return m_signHiding; }
   bool            hideSign        ( int       posFirst,
                                     int       posLast   )   const { return ( m_signHiding && ( posLast - posFirst >= SBH_THRESHOLD ) ); }
+  const ScanElement* scan          ()                        const { return m_scan; }
   unsigned        blockPos        ( int scanPos )           const { return m_scan[scanPos].idx; }
   unsigned        posX            ( int scanPos )           const { return m_scan[scanPos].x; }
   unsigned        posY            ( int scanPos )           const { return m_scan[scanPos].y; }
@@ -164,20 +184,23 @@ public:
     return m_sigFlagCtxSet[state]( ctxOfs );
   }
 
-  // sigCtxIdAbsOnly and absVal1stPass run for every coefficient position of residual coding; sigCtxIdAbsWithAcc is for RDOQ2
-  ALWAYS_INLINE unsigned sigCtxIdAbsWithAcc( const int scanPos, const int state )
+  // sigCtxIdAbsOnly and absVal1stPass run for every coefficient position of residual coding
+  // For RDOQ2 (state 0): the sig context and the gtx context offset (as sigCtxIdAbs + ctxOffsetAbs) from one template read. The
+  // offset comes from g_absCtxOfsDiag, which holds what ctxOffsetAbs works out per diagonal (luma 15 / 10 / 5 / 0 from
+  // diagonals 0 / 1 / 3 / 10, chroma 5 / 0 from 0 / 1); sumAbs >= numPos holds, as each significant neighbour adds at least 1.
+  ALWAYS_INLINE unsigned sigCtxIdAndCtxOffset( const int scanPos, int& ctxOffset ) const
   {
-    const auto scanEl       = m_scan[scanPos];
-    const int      diag     = scanEl.x + scanEl.y;
-    const int      tplVal   = m_tplBuf[-int( scanEl.idx )].ctxTpl;
-    const int      sumAbs   = tplVal & 31;
-
-    m_tmplCpDiag = diag;
-    m_tmplCpSum1 = sumAbs - ( tplVal >> 5u );
-    return m_sigFlagCtxSet[state]( g_sigCtxOfsSum[sumAbs] + g_sigCtxOfsDiag[m_chType][diag] );
+    const auto scanEl = m_scan[scanPos];
+    const int  diag   = scanEl.x + scanEl.y;
+    const int  tplVal = m_tplBuf[-int( scanEl.idx )].ctxTpl;
+    const int  sumAbs = tplVal & 31;
+    CHECKD( diag >= 128, "diagonal beyond the context offset tables" );
+    CHECKD( sumAbs < int( tplVal >> 5u ), "template sum below the number of significant neighbours" );
+    ctxOffset = std::min( sumAbs - int( tplVal >> 5u ), 4 ) + 1 + g_absCtxOfsDiag[m_chType][diag];
+    return m_sigFlagCtxSet[0]( g_sigCtxOfsSum[sumAbs] + g_sigCtxOfsDiag[m_chType][diag] );
   }
 
-  // As sigCtxIdAbsWithAcc and ctxOffsetAbs together, for residual_coding_subblock: nothing is stored per position
+  // The sig context alone, for residual_coding_subblock: nothing is stored per position
   ALWAYS_INLINE unsigned sigCtxIdAbsOnly( const int scanPos, const int state ) const
   {
     const auto scanEl       = m_scan[scanPos];
@@ -486,13 +509,13 @@ private:
   int                       m_subSetPosY;
   int                       m_minSubPos;
   int                       m_maxSubPos;
-  unsigned                  m_sigGroupCtxId;
+  int                       m_sigGroupCtxId;
   int                       m_tmplCpSum1;
   int                       m_tmplCpDiag;
   CtxSet                    m_sigFlagCtxSet[4];   // by state
   CtxSet                    m_parFlagCtxSet;
   CtxSet                    m_gtxFlagCtxSet[2];
-  unsigned                  m_sigGroupCtxIdTS;
+  int                       m_sigGroupCtxIdTS;
   CtxSet                    m_tsSigFlagCtxSet;
   CtxSet                    m_tsParFlagCtxSet;
   CtxSet                    m_tsGtxFlagCtxSet;

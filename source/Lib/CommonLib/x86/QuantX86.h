@@ -755,12 +755,100 @@ static void invResDPCMVer_SIMD( const TCoeffSig* coef, const ptrdiff_t coefStrid
   }
 }
 
+// Quant::xFindFirstPos (moved from DepQuant, which keeps using it)
+template<X86_VEXT vext>
+static void findFirstPosSIMD( int& firstTestPos, const TCoeff* tCoeff, const ScanElement* scan, int width, int log2SbbWidth, int log2SbbHeight,
+                   int defaultTh, bool zeroOutForThres, int zeroOutWidth, int zeroOutHeight )
+{
+  if( firstTestPos >= 15 && log2SbbWidth == 2 && log2SbbHeight == 2 )
+  {
+    CHECKD( ( firstTestPos & 15 ) != 15, "xFindFirstPos with 4x4 sub-blocks must start at a sub-block's last position" );
+    const int sbbSize = 16;
+    // move the pointer to the beginning of the current subblock
+    firstTestPos -= ( sbbSize - 1 );
+
+    const __m128i xdfTh = _mm_set1_epi32( defaultTh );
+    // for each position in the coefficient scan of a subblock, the raster position it holds
+    static const uint8_t scanToRasterPos[16] = { 0, 4, 1, 8, 5, 2, 12, 9, 6, 3, 13, 10, 7, 14, 11, 15 };
+    const __m128i scanToRaster = _mm_loadu_si128( ( const __m128i* ) scanToRasterPos );
+#if _DEBUG
+    for( int i = 0; i < sbbSize; i++ )
+    {
+      const int base = scan[firstTestPos].idx;
+      CHECKD( scan[firstTestPos + i].idx != base + ( scanToRasterPos[i] >> 2 ) * width + ( scanToRasterPos[i] & 3 ), "not the scan of a subblock" );
+    }
+#endif
+
+    // for each subblock
+    for( ; firstTestPos >= 0; firstTestPos -= sbbSize )
+    {
+      // skip zeroed out blocks
+      // for 64-point transformation the coding order takes care of that
+      if( zeroOutForThres && ( scan[firstTestPos].x >= zeroOutWidth || scan[firstTestPos].y >= zeroOutHeight ) )
+      {
+        continue;
+      }
+
+      // check each line of the subblock for coefficients larger than the threshold
+      // assumming the subblocks are dense 4x4 blocks in raster scan order with the stride of width
+      int pos = scan[firstTestPos].idx;
+      const __m128i xdf0 = _mm_cmpgt_epi32( _mm_abs_epi32( _mm_loadu_si128( ( const __m128i* ) & tCoeff[pos] ) ), xdfTh );
+      pos += width;
+      const __m128i xdf1 = _mm_cmpgt_epi32( _mm_abs_epi32( _mm_loadu_si128( ( const __m128i* ) & tCoeff[pos] ) ), xdfTh );
+      pos += width;
+      const __m128i xdf2 = _mm_cmpgt_epi32( _mm_abs_epi32( _mm_loadu_si128( ( const __m128i* ) & tCoeff[pos] ) ), xdfTh );
+      pos += width;
+      const __m128i xdf3 = _mm_cmpgt_epi32( _mm_abs_epi32( _mm_loadu_si128( ( const __m128i* ) & tCoeff[pos] ) ), xdfTh );
+
+      // one bit per coefficient, in scan order: the highest one set is the position wanted, with no loop over the subblock
+      const __m128i xdf  = _mm_packs_epi16( _mm_packs_epi32( xdf0, xdf1 ), _mm_packs_epi32( xdf2, xdf3 ) );
+      const int     mask = _mm_movemask_epi8( _mm_shuffle_epi8( xdf, scanToRaster ) );
+      if( mask )
+      {
+        firstTestPos += Log2( mask );
+        return;
+      }
+    }
+    return;
+  }
+
+  for( ; firstTestPos >= 0; firstTestPos-- )
+  {
+    if( zeroOutForThres && ( scan[firstTestPos].x >= zeroOutWidth ||
+                            scan[firstTestPos].y >= zeroOutHeight ) )
+    {
+      continue;
+    }
+    if( abs( tCoeff[scan[firstTestPos].idx] ) > defaultTh )
+    {
+      break;
+    }
+  }
+}
+
+
+// Quant::xAllZeroLevels4x4: one compare of the 16 products against zeroLimit - 1
+template<X86_VEXT vext>
+static bool allZeroLevels4x4SIMD( const TCoeff* src, ptrdiff_t stride, int quantScale, int zeroLimit )
+{
+  const __m128i vQs  = _mm_set1_epi32( quantScale );
+  const __m128i vLim = _mm_set1_epi32( zeroLimit - 1 );
+  __m128i       vAny = _mm_setzero_si128();
+  for( int r = 0; r < 4; r++, src += stride )
+  {
+    vAny = _mm_or_si128( vAny, _mm_cmpgt_epi32( _mm_mullo_epi32( _mm_abs_epi32( _mm_loadu_si128( ( const __m128i* ) src ) ), vQs ), vLim ) );
+  }
+  return _mm_testz_si128( vAny, vAny );
+}
+
 template<X86_VEXT vext>
 void Quant::_initQuantX86()
 {
   xDeQuant       = DeQuantCoreSIMD<vext>;
   xQuant         = QuantCoreSIMD  <vext>;
   xNeedRdoq      = NeedRdoqSIMD   <vext>;
+  xFindFirstPos  = findFirstPosSIMD<vext>;
+  xAllZeroLevels4x4 = allZeroLevels4x4SIMD<vext>;
   xFwdResDPCM    = fwdResDPCM_SIMD<vext>;
   xInvResDPCMVer = invResDPCMVer_SIMD<vext>;
 }

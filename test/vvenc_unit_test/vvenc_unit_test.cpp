@@ -1009,11 +1009,13 @@ static bool check_updateStatesEOS( DepQuant* ref, DepQuant* opt, unsigned num_ca
   return passed;
 }
 
+// Quant::xFindFirstPos (DepQuant's first test position and RDOQ2's sub-block skip): the search starts at the last
+// position of the zero-out region (as DepQuant) or at the end of any sub-block below it (as RDOQ2's iScanPos | 15)
 template<typename G>
-static bool check_one_xFindFirstTestPos( DepQuant* ref, DepQuant* opt, bool zeroOutforThres, G input_generator )
+static bool check_one_xFindFirstPos( Quant* ref, Quant* opt, bool zeroOutforThres, G input_generator )
 {
   std::ostringstream sstm;
-  sstm << "DepQuant xFindFirstTestPos" << " zeroOutforThres=" << std::boolalpha << zeroOutforThres;
+  sstm << "Quant xFindFirstPos" << " zeroOutforThres=" << std::boolalpha << zeroOutforThres;
 
   DimensionGenerator rng;
 
@@ -1031,13 +1033,17 @@ static bool check_one_xFindFirstTestPos( DepQuant* ref, DepQuant* opt, bool zero
   const bool zeroOut = rng.get( 0, 1 ) == 1;
   int zeroOutWidth = width == 32 && zeroOut ? 16 : 32;
   int zeroOutHeight = height == 32 && zeroOut ? 16 : 32;
-  int pos_ref = std::min( width, JVET_C0024_ZERO_OUT_TH ) * std::min( height, JVET_C0024_ZERO_OUT_TH ) - 1;
+  const int numPos = std::min( width, JVET_C0024_ZERO_OUT_TH ) * std::min( height, JVET_C0024_ZERO_OUT_TH );
+  int pos_ref = rng.get( 0, 1 ) ? numPos - 1 : ( int( rng.get( 0, numPos / 16 - 1 ) ) << 4 ) | 15;
+  sstm << " width=" << width << " height=" << height << " start=" << pos_ref;
 
-  DQIntern::TUParameters tuPars( rom, width, height, CH_C );
+  DQIntern::TUParameters tuPars( rom, width, height, rng.get( 0, 1 ) ? CH_L : CH_C );
 
   int pos_opt = pos_ref;
-  ref->m_findFirstPos( pos_ref, tCoeff.data(), tuPars, defaultTh, zeroOutforThres, zeroOutWidth, zeroOutHeight );
-  opt->m_findFirstPos( pos_opt, tCoeff.data(), tuPars, defaultTh, zeroOutforThres, zeroOutWidth, zeroOutHeight );
+  ref->xFindFirstPos( pos_ref, tCoeff.data(), tuPars.m_scanId2BlkPos, tuPars.m_width, tuPars.m_log2SbbWidth, tuPars.m_log2SbbHeight,
+                      defaultTh, zeroOutforThres, zeroOutWidth, zeroOutHeight );
+  opt->xFindFirstPos( pos_opt, tCoeff.data(), tuPars.m_scanId2BlkPos, tuPars.m_width, tuPars.m_log2SbbWidth, tuPars.m_log2SbbHeight,
+                      defaultTh, zeroOutforThres, zeroOutWidth, zeroOutHeight );
 
   if( pos_ref < 0 )
   {
@@ -1048,9 +1054,9 @@ static bool check_one_xFindFirstTestPos( DepQuant* ref, DepQuant* opt, bool zero
   return compare_value( sstm.str(), pos_ref, pos_opt );
 }
 
-static bool check_xFindFirstTestPos( DepQuant* ref, DepQuant* opt, unsigned num_cases )
+static bool check_xFindFirstPos( Quant* ref, Quant* opt, unsigned num_cases )
 {
-  printf( "Testing DepQuant::xFindFirstTestPos\n" );
+  printf( "Testing Quant::xFindFirstPos\n" );
 
   InputGenerator<TCoeff> g12{ 12 };
   InputGenerator<TCoeff> g6{ 6 };
@@ -1059,25 +1065,63 @@ static bool check_xFindFirstTestPos( DepQuant* ref, DepQuant* opt, unsigned num_
   {
     for( bool zeroOutforThres : { false, true } )
     {
-      if( !check_one_xFindFirstTestPos( ref, opt, zeroOutforThres, g12 ) )
+      if( !check_one_xFindFirstPos( ref, opt, zeroOutforThres, g12 ) )
       {
         return false;
       }
     }
     // No coefficients found cases from the subblocks.
-    if( !check_one_xFindFirstTestPos( ref, opt, false, g6 ) )
+    if( !check_one_xFindFirstPos( ref, opt, false, g6 ) )
     {
       return false;
     }
     // Sparse coefficients, as after the last significant one: about one in 64 is above every threshold, so the
     // subblock that stops the search mostly has a single one, at any of its 16 positions.
     auto sparse = [] { return ( rand() & 63 ) ? 0 : ( rand() & 1 ? 200 : -200 ); };
-    if( !check_one_xFindFirstTestPos( ref, opt, false, sparse ) )
+    if( !check_one_xFindFirstPos( ref, opt, false, sparse ) )
     {
       return false;
     }
   }
 
+  return true;
+}
+
+// Quant::xAllZeroLevels4x4 (used by RDOQ2's all-zero group test): a 4x4 block in a wider buffer, magnitudes and quantization
+// scales whose products fit 32 bits (as the callers guarantee), and a limit around the largest product so that both answers occur
+static bool check_xAllZeroLevels4x4( Quant* ref, Quant* opt, unsigned num_cases )
+{
+  printf( "Testing Quant::xAllZeroLevels4x4\n" );
+  DimensionGenerator rng;
+  std::vector<TCoeff> buf( 64 * 4 );
+  for( unsigned i = 0; i < num_cases; ++i )
+  {
+    const int stride     = rng.getOneOf<int>( { 4, 8, 16, 32, 64 } );
+    const int maxAbs     = rng.getOneOf<int>( { 1, 4, 64, 1024, 32767 } );
+    const int quantScale = rng.getOneOf<int>( { 16384, 20560, 26214, 11585, 9118 } );
+    int       maxProduct = 0;
+    for( int y = 0; y < 4; y++ )
+    {
+      for( int x = 0; x < stride; x++ )
+      {
+        const int v = int( rng.get( 0, 2 * maxAbs ) ) - maxAbs;
+        buf[y * stride + x] = v;
+        if( x < 4 ) maxProduct = std::max( maxProduct, std::abs( v ) * quantScale );
+      }
+    }
+    // just above, at and below the largest product: all zero, not all zero, not all zero
+    for( const int zeroLimit : { maxProduct + 1, maxProduct, std::max( 1, maxProduct - quantScale ) } )
+    {
+      std::ostringstream sstm;
+      sstm << "Quant xAllZeroLevels4x4 stride=" << stride << " maxAbs=" << maxAbs << " quantScale=" << quantScale << " zeroLimit=" << zeroLimit;
+      const bool r = ref->xAllZeroLevels4x4( buf.data(), stride, quantScale, zeroLimit );
+      const bool o = opt->xAllZeroLevels4x4( buf.data(), stride, quantScale, zeroLimit );
+      if( !compare_value( sstm.str(), int( r ), int( o ) ) || r != ( maxProduct < zeroLimit ) )
+      {
+        return false;
+      }
+    }
+  }
   return true;
 }
 
@@ -1162,7 +1206,6 @@ static bool test_DepQuant()
   passed = check_checkAllRdCostsOdd1( ref.get(), opt.get(), num_cases ) && passed;
   passed = check_updateStates( ref.get(), opt.get(), num_cases ) && passed;
   passed = check_updateStatesEOS( ref.get(), opt.get(), num_cases ) && passed;
-  passed = check_xFindFirstTestPos( ref.get(), opt.get(), num_cases ) && passed;
   passed = check_dequantCoeffs( ref.get(), opt.get(), num_cases ) && passed;
 
   return passed;
@@ -8915,6 +8958,8 @@ static bool test_Quant()
   passed             = check_dequant( &ref, &opt, num_cases ) && passed;
   passed             = check_resDPCM( &ref, &opt, num_cases ) && passed;
   passed             = check_quant( &ref, &opt, num_cases ) && passed;
+  passed             = check_xFindFirstPos( &ref, &opt, num_cases ) && passed;
+  passed             = check_xAllZeroLevels4x4( &ref, &opt, num_cases ) && passed;
   return passed;
 }
 #endif // ENABLE_SIMD_OPT_QUANT

@@ -567,7 +567,6 @@ public:
   void( *m_updateStates )( const DQIntern::ScanInfo& scanInfo, const DQIntern::Decisions& decisions, DQIntern::StateMem& curr );
   DQIntern::DequantCoeffsFunc m_dequantCoeffs;   // the dequantization kernel of the SIMD level in use (m_quant.dequantBlock)
   void( *m_updateStatesEOS )( const DQIntern::ScanInfo& scanInfo, const DQIntern::Decisions& decisions, const DQIntern::StateMem& skip, DQIntern::StateMem& curr, DQIntern::CommonCtx& commonCtx );
-  void( *m_findFirstPos )( int& firstTestPos, const TCoeff* tCoeff, const DQIntern::TUParameters& tuPars, int defaultTh, bool zeroOutForThres, int zeroOutWidth, int zeroOutHeight );
   // xPopulateTrellis with the kernels of the SIMD level in use; without scaling lists the only indirect call of a block's trellis
   void( *m_populateTrellis )( DepQuant& dq, const DQIntern::TUParameters& tuPars, const int firstTestPos, const TCoeff* tCoeff,
                               const bool zeroOut, const int effWidth, const int effHeight, const int quantCoeff );

@@ -56,23 +56,6 @@ namespace vvenc {
 
 namespace DQIntern
 {
-  static void findFirstPos( int& firstTestPos, const TCoeff* tCoeff, const DQIntern::TUParameters& tuPars, int defaultTh,
-                            bool zeroOutForThres, int zeroOutWidth, int zeroOutHeight )
-  {
-    for( ; firstTestPos >= 0; firstTestPos-- )
-    {
-      if( zeroOutForThres && ( tuPars.m_scanId2BlkPos[firstTestPos].x >= zeroOutWidth ||
-                              tuPars.m_scanId2BlkPos[firstTestPos].y >= zeroOutHeight ) )
-      {
-        continue;
-      }
-      if( abs( tCoeff[tuPars.m_scanId2BlkPos[firstTestPos].idx] ) > defaultTh )
-      {
-        break;
-      }
-    }
-  }
-
   void Rom::xInitScanArrays()
   {
     if( m_scansInitialized )
@@ -1247,7 +1230,8 @@ void DepQuant::xQuantDQ( TransformUnit& tu, const CCoeffBuf& srcCoeff, const Com
   }
   else
   {
-    m_findFirstPos( firstTestPos, tCoeff, tuPars, m_quant.m_thresDefault, zeroOutforThres, zeroOutWidth, zeroOutHeight );
+    xFindFirstPos( firstTestPos, tCoeff, tuPars.m_scanId2BlkPos, tuPars.m_width, tuPars.m_log2SbbWidth, tuPars.m_log2SbbHeight,
+                   m_quant.m_thresDefault, zeroOutforThres, zeroOutWidth, zeroOutHeight );
   }
 
   if( firstTestPos < 0 )
@@ -1494,7 +1478,6 @@ DepQuant::DepQuant( const Quant* other, bool enc, bool useScalingLists, bool ena
   m_updateStatesEOS     = DQIntern::updateStatesEOS;
   m_dequantCoeffs       = DQIntern::dequantCoeffs;
   m_updateStates        = DQIntern::updateStates;
-  m_findFirstPos        = DQIntern::findFirstPos;
   m_populateTrellis     = xPopulateTrellis<PointerKernels>;
 
   if( enableOpt )

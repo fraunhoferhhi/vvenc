@@ -302,107 +302,68 @@ void QuantRDOQ2::quant( TransformUnit &tu, const ComponentID compID, const CCoef
 
 inline cost_t QuantRDOQ2::xiGetICost(int iRate ) const
 {
-  return (cost_t)(m_dLambda * iRate);
+  // lambda as an integer in 1 / 2^LAMBDA_FRAC_BITS (m_iLambda, set per call): no conversions to and from double per rate
+  return ( cost_t( iRate ) * m_iLambda ) >> LAMBDA_FRAC_BITS;
 }
+
 
 inline cost_t QuantRDOQ2::xGetIEPRate() const
 {
   return 1 << SCALE_BITS;
 }
 
-/** Calculates the cost for specific absolute transform level
-* \param uiAbsLevel scaled quantized level
-* \param ui16CtxNumOne current ctxInc for coeff_abs_level_greater1 (1st bin of coeff_abs_level_minus1 in AVC)
-* \param ui16CtxNumAbs current ctxInc for coeff_abs_level_greater2 (remaining bins of coeff_abs_level_minus1 in AVC)
-* \param ui16AbsGoRice Rice parameter for coeff_abs_level_minus3
-* \returns cost of given absolute transform level
-*/
-inline cost_t QuantRDOQ2::xiGetICRateCost( const uint32_t     uiAbsLevel,
-                                            const BinFracBits& fracBitsPar,
-                                            const BinFracBits& fracBitsGt1,
-                                            const BinFracBits& fracBitsGt2,
-                                            const int          remRegBins,
-                                            unsigned           goRiceZero,
-                                            const uint16_t     ui16AbsGoRice,
-                                            const int          maxLog2TrDynamicRange ) const
+// The rate cost of a level (sign bit included) as the residual coder spends its bins (regular while remRegBins >= 4, else
+// bypass with the Rice code of goRiceParam), the context bits read from the context states: levels 1..3
+// with regular bins left inline, the rest (levels >= 4, bypass coding) out of line (keeps the inlined copies small)
+inline cost_t QuantRDOQ2::xRateCostLevel( const FracBitsAccess& fracBits, const CtxSet& parSet, const CtxSet& gt1Set, const CtxSet& gt2Set, const int ctxOffset,
+                                          const uint32_t absLevel, const int remRegBins, const unsigned goRiceZero, const uint16_t goRiceParam ) const
 {
-  cost_t iRate = xGetIEPRate();
-  if( remRegBins < 4 )
+  if( remRegBins >= 4 && absLevel < 4 )
   {
-    uint32_t  symbol  = ( uiAbsLevel == 0 ? goRiceZero : uiAbsLevel <= goRiceZero ? uiAbsLevel-1 : uiAbsLevel );
-    uint32_t  length;
-    const int threshold = COEF_REMAIN_BIN_REDUCTION;
-    if( symbol < ( threshold << ui16AbsGoRice ) )
+    if( absLevel == 0 )
     {
-      length = symbol >> ui16AbsGoRice;
-      iRate += ( length + 1 + ui16AbsGoRice ) << SCALE_BITS;
+      return 0;
     }
-    else
+    const BinFracBits gt1 = fracBits.getFracBitsArray( gt1Set( ctxOffset ) );
+    if( absLevel == 1 )
     {
-      length = ui16AbsGoRice;
-      symbol = symbol - ( threshold << ui16AbsGoRice );
-      while( symbol >= ( 1 << length ) )
-      {
-        symbol -= ( 1 << ( length++ ) );
-      }
-      iRate += ( threshold + length + 1 - ui16AbsGoRice + length ) << SCALE_BITS;
+      return xiGetICost( int( xGetIEPRate() + gt1.intBits[0] ) );
     }
+    const BinFracBits par = fracBits.getFracBitsArray( parSet( ctxOffset ) );
+    const BinFracBits gt2 = fracBits.getFracBitsArray( gt2Set( ctxOffset ) );
+    return xiGetICost( int( xGetIEPRate() + gt1.intBits[1] + par.intBits[absLevel - 2] + gt2.intBits[0] ) );
   }
-  else
-  {
-    const uint32_t cthres = 4;
-    if( uiAbsLevel >= cthres )
-    {
-      uint32_t symbol = ( uiAbsLevel - cthres ) >> 1;
-      uint32_t length;
-      const int threshold = COEF_REMAIN_BIN_REDUCTION;
-      if( symbol < ( threshold << ui16AbsGoRice ) )
-      {
-        length = symbol >> ui16AbsGoRice;
-        iRate += ( length + 1 + ui16AbsGoRice ) << SCALE_BITS;
-      }
-      else
-      {
-        length = ui16AbsGoRice;
-        symbol = symbol - ( threshold << ui16AbsGoRice );
-        while( symbol >= ( 1 << length ) )
-        {
-          symbol -= ( 1 << ( length++ ) );
-        }
-        iRate += ( threshold + length + 1 - ui16AbsGoRice + length ) << SCALE_BITS;
-      }
-
-      iRate += fracBitsGt1.intBits[1];
-      iRate += fracBitsPar.intBits[( uiAbsLevel - 2 ) & 1];
-      iRate += fracBitsGt2.intBits[1];
-    }
-    else if( uiAbsLevel == 1 )
-    {
-      iRate += fracBitsGt1.intBits[0];
-    }
-    else if( uiAbsLevel == 2 )
-    {
-      iRate += fracBitsGt1.intBits[1];
-      iRate += fracBitsPar.intBits[0];
-      iRate += fracBitsGt2.intBits[0];
-    }
-    else if( uiAbsLevel == 3 )
-    {
-      iRate += fracBitsGt1.intBits[1];
-      iRate += fracBitsPar.intBits[1];
-      iRate += fracBitsGt2.intBits[0];
-    }
-    else
-    {
-      iRate = 0;
-    }
-  }
-  return xiGetICost( (int)iRate );
+  return xRateCostLevelRare( fracBits, parSet, gt1Set, gt2Set, ctxOffset, absLevel, remRegBins, goRiceZero, goRiceParam );
 }
 
-inline cost_t QuantRDOQ2::xiGetCostSigCoeffGroup( const BinFracBits& fracBitsSigCG, unsigned uiSignificanceCoeffGroup ) const
+cost_t QuantRDOQ2::xRateCostLevelRare( const FracBitsAccess& fracBits, const CtxSet& parSet, const CtxSet& gt1Set, const CtxSet& gt2Set, const int ctxOffset,
+                                       const uint32_t absLevel, const int remRegBins, const unsigned goRiceZero, const uint16_t goRiceParam ) const
 {
-  return xiGetICost( fracBitsSigCG.intBits[uiSignificanceCoeffGroup] );
+  const int threshold = COEF_REMAIN_BIN_REDUCTION;
+  auto riceBits = [&]( uint32_t symbol ) -> cost_t
+  {
+    if( symbol < ( uint32_t( threshold ) << goRiceParam ) )
+    {
+      return cost_t( ( symbol >> goRiceParam ) + 1 + goRiceParam ) << SCALE_BITS;
+    }
+    uint32_t length = goRiceParam;
+    symbol -= threshold << goRiceParam;
+    while( symbol >= ( 1u << length ) )
+    {
+      symbol -= ( 1u << ( length++ ) );
+    }
+    return cost_t( threshold + length + 1 - goRiceParam + length ) << SCALE_BITS;
+  };
+  if( remRegBins >= 4 )
+  {
+    // levels >= 4: the context bins of a level >= 4 plus the Rice code of ( level - 4 ) >> 1
+    const BinFracBits gt1 = fracBits.getFracBitsArray( gt1Set( ctxOffset ) );
+    const BinFracBits par = fracBits.getFracBitsArray( parSet( ctxOffset ) );
+    const BinFracBits gt2 = fracBits.getFracBitsArray( gt2Set( ctxOffset ) );
+    return xiGetICost( int( xGetIEPRate() + riceBits( ( absLevel - 4 ) >> 1 ) + gt1.intBits[1] + par.intBits[( absLevel - 2 ) & 1] + gt2.intBits[1] ) );
+  }
+  const uint32_t symbol = absLevel == 0 ? goRiceZero : absLevel <= goRiceZero ? absLevel - 1 : absLevel;
+  return xiGetICost( int( xGetIEPRate() + riceBits( symbol ) ) );
 }
 
 void QuantRDOQ2::xInitLastPosBitsTab( const CoeffCodingContext& cctx, const uint32_t uiWidth, const uint32_t uiHeight, const ChannelType chType, const FracBitsAccess& fracBits )
@@ -460,11 +421,6 @@ inline cost_t QuantRDOQ2::xiGetCostLast( const uint32_t uiPosX, const uint32_t u
   return xiGetICost( (int)uiCost );
 }
 
-inline cost_t QuantRDOQ2::xiGetCostSigCoef( const BinFracBits& fracBitsSig, unsigned uiSignificance ) const
-{
-  return xiGetICost( fracBitsSig.intBits[uiSignificance] );
-}
-
 static inline cost_t _dist( cost_t iErr, cost_t iErrScale, int64_t iErrScaleShift )
 {
   int64_t iSqrtErrCost = ( iErr*iErrScale ) >> iErrScaleShift;
@@ -472,10 +428,14 @@ static inline cost_t _dist( cost_t iErr, cost_t iErrScale, int64_t iErrScaleShif
   return iDist;
 }
 
+
 template< bool bSBH, bool bUseScalingList >
 int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &compID, const CCoeffBuf &pSrc, TCoeff &uiAbsSum, const QpParam &cQP, const Ctx &ctx )
 {
-  CoeffCodingContext cctx( tu, compID, bSBH, false, m_tplBuf );
+  // the template buffer is cleared once the last position is known (clearTemplates): blocks that quantize to zero skip it.
+  // The constructor would not clear it for transform skip with TS residual coding; quant() sends those to rateDistOptQuantTS.
+  CHECKD( tu.mtsIdx[compID] == MTS_SKIP && !tu.cu->slice->tsResidualCodingDisabled, "RDOQ2's regular path with TS residual coding" );
+  CoeffCodingContext cctx( tu, compID, bSBH, false, m_tplBuf, CoeffCodingContext::DeferTplClear );
   const FracBitsAccess& fracBits = ctx.getFracBitsAcess();
 
   const SPS &sps            = *tu.cs->sps;
@@ -585,9 +545,15 @@ int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &com
   }
 
   const bool scanFirstBlk = !bUseScalingList && log2CGSize == 4 && cctx.log2CGWidth() == 2;
-#if ENABLE_SIMD_OPT_QUANT && defined( TARGET_SIMD_X86 )
-  const bool isSimd       = read_x86_extension_flags() > x86_simd::SCALAR;
-#endif
+
+  // the rate costs: lambda in 1 / 2^LAMBDA_FRAC_BITS (xiGetICost); the products of the costs must fit, m_iLambda must not
+  // round to 0
+  m_iLambda = int64_t( m_dLambda * double( 1 << LAMBDA_FRAC_BITS ) + 0.5 );
+  CHECKD( m_iLambda <= 0, "lambda too small for its integer form" );
+  bool tplCleared = false;   // the template buffer is cleared with the first last position found
+  const CtxSet parSet = Ctx::ParFlag[chType], gt1Set = Ctx::GtxFlag[chType + 2], gt2Set = Ctx::GtxFlag[chType];   // gt1 / gt2 as CoeffCodingContext
+  auto sigCostOf      = [&]( unsigned ctxId, int bin ) -> cost_t { return xiGetICost( fracBits.getFracBitsArray( ctxId ).intBits[bin] ); };
+  auto levelCost      = [&]( int off, uint32_t lvl, int rrb, unsigned grz, uint16_t rice ) -> cost_t { return xRateCostLevel( fracBits, parSet, gt1Set, gt2Set, off, lvl, rrb, grz, rice ); };
 
   int subSetId = iScanPos >> log2CGSize;
   for( ; subSetId >= 0; subSetId-- )
@@ -600,60 +566,19 @@ int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &com
     int iScanPosinCG = iScanPos & ( iCGSize - 1 );
     if( iLastScanPos < 0 )
     {
-#if ENABLE_SIMD_OPT_QUANT && defined( TARGET_SIMD_X86 )
-      // if more than one 4x4 coding subblock is available, use SIMD to find first subblock with coefficient larger than threshold
-      if( scanFirstBlk && iScanPos >= 16 && isSimd )
-      {
-        // move the pointer to the beginning of the current subblock
-        const int firstTestPos  = iScanPos - iScanPosinCG;
-        uint32_t  uiBlkPos      = cctx.blockPos( firstTestPos );
-
-        const __m128i xdfTh = _mm_set1_epi32( useThres );
-
-        // read first line of the subblock and check for coefficients larger than the threshold
-        // assumming the subblocks are dense 4x4 blocks in raster scan order with the stride of tuPars.m_width
-        __m128i xl0 = _mm_abs_epi32( _mm_loadu_si128( ( const __m128i* ) &plSrcCoeff[uiBlkPos] ) );
-        __m128i xdf = _mm_cmpgt_epi32( xl0, xdfTh );
-
-        // same for the next line in the subblock
-        uiBlkPos += uiWidth;
-        xl0 = _mm_abs_epi32( _mm_loadu_si128( ( const __m128i* ) &plSrcCoeff[uiBlkPos] ) );
-        xdf = _mm_or_si128( xdf, _mm_cmpgt_epi32( xl0, xdfTh ) );
-
-        // and the third line
-        uiBlkPos += uiWidth;
-        xl0 = _mm_abs_epi32( _mm_loadu_si128( ( const __m128i* ) &plSrcCoeff[uiBlkPos] ) );
-        xdf = _mm_or_si128( xdf, _mm_cmpgt_epi32( xl0, xdfTh ) );
-
-        // and the last line
-        uiBlkPos += uiWidth;
-        xl0 = _mm_abs_epi32( _mm_loadu_si128( ( const __m128i* ) &plSrcCoeff[uiBlkPos] ) );
-        xdf = _mm_or_si128( xdf, _mm_cmpgt_epi32( xl0, xdfTh ) );
-
-        if( _mm_testz_si128( xdf, xdf ) )
-        {
-          iScanPos    -= iScanPosinCG + 1;
-          iScanPosinCG = -1;
-          continue;
-        }
-      }
-      else
-#endif
+      // Before the last position, the sub-blocks whose coefficients are all at most useThres (levels of at most 1, which
+      // RDOQ would drop at the end of the scan) are skipped: continue in the next one holding a larger coefficient,
+      // searched from the current one's end (its positions above iScanPos are 0). Sub-block 0 is always searched.
       if( scanFirstBlk && iScanPos >= 16 )
       {
-        bool allSmaller = true;
-
-        for( int xScanPosinCG = iScanPosinCG, xScanPos = iScanPos; allSmaller && xScanPosinCG >= 0; xScanPosinCG--, xScanPos-- )
+        int firstPos = iScanPos | iCGSizeM1;
+        xFindFirstPos( firstPos, plSrcCoeff, cctx.scan(), uiWidth, 2, 2, useThres, false, 0, 0 );
+        const int target = firstPos >= 16 ? firstPos >> log2CGSize : 0;
+        if( target != subSetId )
         {
-          const uint32_t uiBlkPos = cctx.blockPos( xScanPos );
-          allSmaller &= std::abs( plSrcCoeff[uiBlkPos] ) <= useThres;
-        }
-
-        if( allSmaller )
-        {
-          iScanPos    -= iScanPosinCG + 1;
-          iScanPosinCG = -1;
-          continue;
+          subSetId     = target;
+          iScanPos     = ( target << log2CGSize ) + iCGSizeM1;
+          iScanPosinCG = iCGSizeM1;
         }
       }
 
@@ -692,7 +617,57 @@ int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &com
     //  Loop over coefficients
     //////////////////////////////////////////////////////////////////////////
 
-    cctx.initSubblock( subSetId );
+    // A coefficient group after the last one's whose levels all quantize to 0 (the main loop would code 0 everywhere, and
+    // the group's coded cost would become its uncoded cost plus the cost of sb_coded_flag 0): only the distortions of level
+    // 0; the bin budget stays (a group coded with sb_coded_flag 0 spends no context bins), goRiceParam is reset as at the
+    // group's first position. Not for group 0, which has no flag, nor with scaling lists.
+    if( !bUseScalingList && iLastScanPos >= 0 && subSetId > 0 && subSetId != lastSubSetId && iScanPosinCG == iCGSizeM1 )
+    {
+      // groups of fewer positions (2x4, 4x2, 1xN up to 8) only occur in blocks of at most two groups, which never get here
+      // (it needs a group after the last one's and before group 0); the cost arrays hold 16 positions
+      CHECKD( iCGSize != 16, "the zero-group path expects groups of 16 positions" );
+      CHECKD( iQBits < 1 || iQBits > 30, "1 << iQBits out of range" );
+      // a level is 0 iff |coeff| * quantScale + iQOffset < 2^iQBits; the products fit 32 bits (as the main loop assumes)
+      const int zeroLimit = ( 1 << iQBits ) - iQOffset;   // levels are 0 below it
+      const int firstPos  = iScanPos - iCGSizeM1;         // the group's first position in scan order
+      bool      allZero   = true;
+      if( scanFirstBlk )
+      {
+        // scanFirstBlk: the group is a 4x4 block in raster order with the block's width (>= 4) as stride
+        allZero = xAllZeroLevels4x4( plSrcCoeff + cctx.blockPos( firstPos ), uiWidth, defaultQuantScale, zeroLimit );
+      }
+      else
+      {
+        // from the low frequencies, where a non-zero level is likeliest
+        for( int k = 0; k < iCGSize && allZero; k++ )
+        {
+          allZero = std::abs( plSrcCoeff[cctx.blockPos( firstPos + k )] ) * defaultQuantScale < zeroLimit;
+        }
+      }
+      if( allZero )
+      {
+        cost_t uncodedCG = 0;
+        for( int k = 0; k < iCGSize; k++ )
+        {
+          uncodedCG += _dist( std::abs( plSrcCoeff[cctx.blockPos( firstPos + k )] ) * defaultQuantScale, defaultErrScale, iErrScaleShift );
+        }
+        cctx.initSubblockRegular( subSetId );
+        goRiceParam = 0;
+        const cost_t  codedCG      = uncodedCG + sigCostOf( cctx.sigGroupCtxId(), 0 );
+        bestTotalCost     += codedCG;
+        iCodedCostBlock   += codedCG;
+        iUncodedCostBlock += uncodedCG;
+        iScanPos          -= iCGSize;
+        continue;
+      }
+    }
+
+    cctx.initSubblockRegular( subSetId );
+    if( !tplCleared && iLastScanPos >= 0 )
+    {
+      cctx.clearTemplates( iLastScanPos );   // the first last position found is the highest
+      tplCleared = true;
+    }
 
     const int remRegBinsStartCG = remRegBins;
 
@@ -714,21 +689,14 @@ int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &com
       const int iAbsLevel    = ( iScaledLevel + iQOffset ) >> iQBits;
 
       //============ Set context models ===============
-      unsigned ctxIdSig = 0;
-
+      // the last position has no sig flag and gtx context offset 0 (as the residual coder: no template before it)
+      unsigned ctxIdSig  = 0;
+      int      ctxOffset = 0;
       if( iScanPos != iLastScanPos )
       {
-        ctxIdSig = cctx.sigCtxIdAbsWithAcc( iScanPos, 0 );
+        ctxIdSig = cctx.sigCtxIdAndCtxOffset( iScanPos, ctxOffset );
       }
-      uint8_t     ctxOffset     = cctx.ctxOffsetAbs();
-      uint32_t    uiParCtx      = cctx.parityCtxIdAbs   ( ctxOffset );
-      uint32_t    uiGt1Ctx      = cctx.greater1CtxIdAbs ( ctxOffset );
-      uint32_t    uiGt2Ctx      = cctx.greater2CtxIdAbs ( ctxOffset );
       uint32_t    goRiceZero    = 0;
-
-      const BinFracBits& fracBitsPar = fracBits.getFracBitsArray( uiParCtx );
-      const BinFracBits& fracBitsGt1 = fracBits.getFracBitsArray( uiGt1Ctx );
-      const BinFracBits& fracBitsGt2 = fracBits.getFracBitsArray( uiGt2Ctx );
 
       if( remRegBins < 4 )
       {
@@ -750,20 +718,19 @@ int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &com
       if( iAbsLevel == 0 )
       {
         // ----------------- ABS LEVEL 0 ----------------
-        const BinFracBits fracBitsSig = fracBits.getFracBitsArray( ctxIdSig );
-        piCostSig  [iScanPosinCG] = xiGetCostSigCoef( fracBitsSig, 0 );
+        const cost_t sigCost[2] = { sigCostOf( ctxIdSig, 0 ), sigCostOf( ctxIdSig, 1 ) };
+        piCostSig  [iScanPosinCG] = sigCost[0];
         piCostCoeff[iScanPosinCG] = piCostCoeff0[iScanPosinCG] + piCostSig[iScanPosinCG];
 
         if( bSBH )
         {
           cost_t iErr1        = iScaledLevel - ( (int64_t)1 << iQBits );
           cost_t iDist1       = _dist( iErr1, iErrScale, iErrScaleShift );
-          cost_t iRate1       = remRegBins < 4 ? 
-                                 xiGetICRateCost( 1, fracBitsPar, fracBitsGt1, fracBitsGt2, remRegBins, goRiceZero, goRiceParam, maxLog2TrDynamicRange ) -
-                                 xiGetICRateCost( 0, fracBitsPar, fracBitsGt1, fracBitsGt2, remRegBins, goRiceZero, goRiceParam, maxLog2TrDynamicRange ):
-                                 fracBitsGt1.intBits[ 0 ];
+          // the cost of level 1 instead of 0 (with remRegBins >= 4 the cost of level 0 is 0); in the cost domain, sign bit included
+          cost_t iRate1       = levelCost( ctxOffset, 1, remRegBins, goRiceZero, goRiceParam ) -
+                                ( remRegBins < 4 ? levelCost( ctxOffset, 0, remRegBins, goRiceZero, goRiceParam ) : 0 );
 
-          cost_t iCost1       = iDist1 + iRate1 + xiGetCostSigCoef( fracBitsSig, 1 );
+          cost_t iCost1       = iDist1 + iRate1 + sigCost[1];
 
           piCostDeltaSBH[iScanPosinCG] = iCost1 - piCostCoeff[iScanPosinCG];
           piAddSBH      [iScanPosinCG] = 1;
@@ -796,13 +763,13 @@ int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &com
             // ----------------- LEVEL > 0  ----------------
             cost_t iErrF       = iScaledLevel - (iFloor << iQBits);
             cost_t iDistF      = _dist( iErrF, iErrScale, iErrScaleShift ); //(iErrF*iErrScale) >> iErrScaleShift;
-            iCurrCostF         = iDistF + xiGetICRateCost( iFloor, fracBitsPar, fracBitsGt1, fracBitsGt2, remRegBins, goRiceZero, goRiceParam, maxLog2TrDynamicRange );
+            iCurrCostF         = iDistF + levelCost( ctxOffset, iFloor, remRegBins, goRiceZero, goRiceParam );
           }
 
           // ----------------- LEVEL + 1 ----------------
           cost_t iErrC         = iScaledLevel - (iCeil << iQBits);
           cost_t iDistC        = _dist( iErrC, iErrScale, iErrScaleShift ); //(iErrC*iErrScale) >> iErrScaleShift;
-          cost_t iCurrCostC    = iDistC + xiGetICRateCost( iCeil, fracBitsPar, fracBitsGt1, fracBitsGt2, remRegBins, goRiceZero, goRiceParam, maxLog2TrDynamicRange );
+          cost_t iCurrCostC    = iDistC + levelCost( ctxOffset, iCeil, remRegBins, goRiceZero, goRiceParam );
 
           if( iCurrCostC < iCurrCostF )
           {
@@ -837,8 +804,8 @@ int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &com
         }
         else
         {
-          const BinFracBits& fracBitsSig = fracBits.getFracBitsArray( ctxIdSig );
-          cost_t iCostSig1 = xiGetCostSigCoef( fracBitsSig, 1 );
+          const cost_t sigCost[2] = { sigCostOf( ctxIdSig, 0 ), sigCostOf( ctxIdSig, 1 ) };
+          cost_t iCostSig1 = sigCost[1];
           if( iCeil < 3 )
           {
             // =======================                 =======================
@@ -846,7 +813,7 @@ int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &com
             // =======================                 =======================
             
             // ----------------- BEST LEVEL = 0 ----------------
-            cost_t iCostSig0    = xiGetCostSigCoef( fracBitsSig, 0 );
+            cost_t iCostSig0    = sigCost[0];
             cost_t iBestCost    = piCostCoeff0[iScanPosinCG] + iCostSig0;
             cost_t iBestCostSig = iCostSig0;
             cost_t iCostF       = iBestCost;
@@ -857,33 +824,21 @@ int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &com
               // ----------------- LEVEL = 1 ----------------
               cost_t iErrF      = iScaledLevel - ( iFloor << iQBits );
               cost_t iDistF     = _dist( iErrF, iErrScale, iErrScaleShift ); //( iErrF*iErrScale ) >> iErrScaleShift;
-              iCostF            = iDistF + iCostSig1 + xiGetICRateCost( iFloor, fracBitsPar, fracBitsGt1, fracBitsGt2, remRegBins, goRiceZero, goRiceParam, maxLog2TrDynamicRange );
+              iCostF            = iDistF + iCostSig1 + levelCost( ctxOffset, iFloor, remRegBins, goRiceZero, goRiceParam );
 
+              // (the sign hiding alternative is set below, for the level chosen there)
               if( iCostF < iBestCost )
               {
                 uiLevel      = iFloor;
                 iBestCost    = iCostF;
                 iBestCostSig = iCostSig1;
-                if( bSBH )
-                {
-                  piCostDeltaSBH[iScanPosinCG] = iBestCost - iCostF;
-                  piAddSBH      [iScanPosinCG] = -1;
-                }
-              }
-              else
-              {
-                if( bSBH )
-                {
-                  piCostDeltaSBH[iScanPosinCG] = iCostF - iBestCost;
-                  piAddSBH      [iScanPosinCG] = 1;
-                }
               }
             }
 
             // ----------------- LEVELS = 1, 2 ----------------
             cost_t iErrC         = iScaledLevel - ( iCeil << iQBits );
             cost_t iDistC        = _dist( iErrC, iErrScale, iErrScaleShift ); //( iErrC*iErrScale ) >> iErrScaleShift;
-            cost_t iCostC        = iDistC + iCostSig1 + xiGetICRateCost( iCeil, fracBitsPar, fracBitsGt1, fracBitsGt2, remRegBins, goRiceZero, goRiceParam, maxLog2TrDynamicRange );
+            cost_t iCostC        = iDistC + iCostSig1 + levelCost( ctxOffset, iCeil, remRegBins, goRiceZero, goRiceParam );
 
             if( iCostC < iBestCost )
             {
@@ -902,7 +857,8 @@ int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &com
               piCostSig[iScanPosinCG] = iBestCostSig;
               if( bSBH )
               {
-                piCostDeltaSBH[iScanPosinCG] = iCostC - iCostF;
+                // one level up: from 0 to the floor 1 when level 0 won against it, else from the floor to the ceiling
+                piCostDeltaSBH[iScanPosinCG] = uiLevel == 0 && iFloor == 1 ? iCostF - iBestCost : iCostC - iCostF;
                 piAddSBH      [iScanPosinCG] = 1;
               }
             }
@@ -912,11 +868,11 @@ int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &com
             // ----------------- LEVEL X, X+1 ----------------
             cost_t iErrF        = iScaledLevel - (iFloor << iQBits);
             cost_t iDistF       = _dist( iErrF, iErrScale, iErrScaleShift ); //(iErrF*iErrScale) >> iErrScaleShift;
-            cost_t iCostF       = iDistF + iCostSig1 + xiGetICRateCost( iFloor, fracBitsPar, fracBitsGt1, fracBitsGt2, remRegBins, goRiceZero, goRiceParam, maxLog2TrDynamicRange );
+            cost_t iCostF       = iDistF + iCostSig1 + levelCost( ctxOffset, iFloor, remRegBins, goRiceZero, goRiceParam );
 
             cost_t iErrC        = iScaledLevel - ( iCeil << iQBits );
             cost_t iDistC       = _dist( iErrC, iErrScale, iErrScaleShift ); //( iErrC*iErrScale ) >> iErrScaleShift;
-            cost_t iCostC       = iDistC + iCostSig1 + xiGetICRateCost( iCeil, fracBitsPar, fracBitsGt1, fracBitsGt2, remRegBins, goRiceZero, goRiceParam, maxLog2TrDynamicRange );
+            cost_t iCostC       = iDistC + iCostSig1 + levelCost( ctxOffset, iCeil, remRegBins, goRiceZero, goRiceParam );
 
             piCostSig[iScanPosinCG] = iCostSig1;
             if( iCostC < iCostF )
@@ -955,13 +911,18 @@ int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &com
       }
 
 
+      // the bins this position spends while the budget lasts (the sig flag except at the last position), as the residual
+      // coder spends them, at a group's first position too; the Rice parameter restarts with each group
+      if( remRegBins >= 4 )
+      {
+        // the sig flag is coded except at the last position, and at a group's first position when it is the group's only
+        // level in a group that is neither group 0 nor the last one's (inferred, as the residual coder's inferSigPos)
+        const bool sigInferred = iScanPosinCG == 0 && subSetId > 0 && subSetId != lastSubSetId && uiLevel && uiAbsSumCG == int( uiLevel );
+        remRegBins -= (uiLevel < 2 ? uiLevel : 3) + (iScanPos != iLastScanPos && !sigInferred);
+      }
       if( ( (iScanPos & iCGSizeM1) == 0 ) && ( iScanPos > 0 ) )
       {
         goRiceParam   = 0;
-      }
-      else if( remRegBins >= 4 )
-      {
-        remRegBins -= (uiLevel < 2 ? uiLevel : 3) + (iScanPos != iLastScanPos);
       }
 
       iUncodedCostCG += piCostCoeff0[iScanPosinCG];
@@ -976,21 +937,22 @@ int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &com
     {
       if( subSetId )
       {
-        const BinFracBits fracBitsSigGroup = fracBits.getFracBitsArray( cctx.sigGroupCtxId() );
-        cost_t iCostCoeffGroupSig0 = xiGetCostSigCoeffGroup( fracBitsSigGroup, 0 );
+        const cost_t sigGroupCost[2] = { sigCostOf( cctx.sigGroupCtxId(), 0 ), sigCostOf( cctx.sigGroupCtxId(), 1 ) };
+        cost_t iCostCoeffGroupSig0 = sigGroupCost[0];
 
         // if no coeff in CG
         if( !cctx.isSigGroup() )
         {
           iCodedCostCG = iUncodedCostCG + iCostCoeffGroupSig0;
           iCostCoeffGroupSig  = iCostCoeffGroupSig0;
+          remRegBins          = remRegBinsStartCG;   // sb_coded_flag 0: the residual coder spends no context bins in the group
         }
         else
         {
           // if not topleft CG
           if( subSetId < lastSubSetId )
           {
-            cost_t iCostCoeffGroupSig1 = xiGetCostSigCoeffGroup( fracBitsSigGroup, 1 );
+            cost_t iCostCoeffGroupSig1 = sigGroupCost[1];
             iCostCoeffGroupSig = iCostCoeffGroupSig1;
 
             // if only one coeff in CG
@@ -1120,7 +1082,7 @@ int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &com
           iLastNZPosInCG = ( iLastScanPos )%iCGSize;
           if( piDstCoeff[ cctx.blockPos( iLastScanPos ) ] == 1 && ( piAddSBH[iLastNZPosInCG] == -1 ) )
           {
-            piCostDeltaSBH[iLastNZPosInCG] -= (4<<SCALE_BITS);
+            piCostDeltaSBH[iLastNZPosInCG] -= xiGetICost( 4 << SCALE_BITS );   // the last position moves down: about 4 bits saved
           }
         }
         else{
@@ -1255,12 +1217,24 @@ int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &com
       }
     }
 
-    for ( int scanPos = 0; scanPos <= iLastScanPos; scanPos++ )
+    // the signs, in raster order over the area the coefficient groups up to the last one's diagonal cover (the levels
+    // outside the scan up to the last position are 0); source and levels have the block's width as stride
     {
-      int blkPos = cctx.blockPos( scanPos );
-      TCoeff level = piDstCoeff[ blkPos ];
-      int iSign = plSrcCoeff[blkPos] >> ( sizeof(TCoeff)*8 - 1 );
-      piDstCoeff[blkPos] = ( iSign^level ) - iSign;
+      CHECKD( iLastScanPos < 0, "a coded block without a last position" );
+      const auto&    lastGroup = cctx.cgScan( iLastScanPos >> log2CGSize );
+      const unsigned diagEnd   = lastGroup.x + lastGroup.y + 1u;
+      const unsigned rows      = std::min<unsigned>( uiHeight, diagEnd << cctx.log2CGHeight() );
+      const unsigned cols      = std::min<unsigned>( uiWidth,  diagEnd << cctx.log2CGWidth() );
+      for( unsigned y = 0; y < rows; y++ )
+      {
+        const TCoeff* src = plSrcCoeff + y * uiWidth;
+        TCoeffSig*    dst = piDstCoeff + y * uiWidth;
+        for( unsigned x = 0; x < cols; x++ )
+        {
+          const TCoeffSig sign = TCoeffSig( src[x] >> ( sizeof( TCoeff ) * 8 - 1 ) );
+          dst[x] = TCoeffSig( ( sign ^ dst[x] ) - sign );
+        }
+      }
     }
     tu.lastPos[compID] = iLastScanPos;
   }
