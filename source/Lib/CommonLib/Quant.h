@@ -109,7 +109,7 @@ public:
   virtual ~Quant();
 
   // initialize class
-  virtual void init( int rdoq = 0, bool useRDOQTS = false, int thrVal = 8 );
+  virtual void init( int rdoq = 0, bool useRDOQTS = false, int thrVal = 8, int sbbSkipThrVal = 64 );
 
 public:
 
@@ -190,6 +190,7 @@ protected:
   double   m_dLambda;
   TCoeffSig m_tmpBdpcm[1 << ( MAX_TB_LOG2_SIZEY << 1 )];
   int      m_thrVal;
+  int      m_sbbSkipThrVal = 64;   // the all-zero sub-block limit of RDOQ2 and DQ in half quantization steps, 6 fractional bits (0: off)
 
 private:
   double   m_lambdas[MAX_NUM_COMP];

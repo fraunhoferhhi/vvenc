@@ -281,7 +281,7 @@ namespace DQIntern
     int64_t           m_QScale;
     TCoeff            m_maxQIdx;
     TCoeff            m_thresLast;
-    TCoeff            m_thresSSbb;
+    TCoeff            m_thresSSbb;      // the trellis skips a sub-block whose |coeff| * qScale are all below it (xPopulateTrellis)
     TCoeff            m_thresDefault;   // the threshold on absolute coefficients without scaling lists
     // distortion normalization
     int               m_DistShift;
@@ -316,7 +316,7 @@ namespace DQIntern
   {
   public:
     Quantizer() {}
-    void   init            ( int dqThrVal ) { m_DqThrVal = dqThrVal; }
+    void   init            ( int dqThrVal, int sbbSkipThrVal ) { m_DqThrVal = dqThrVal; m_SbbSkipThrVal = sbbSkipThrVal; }
     void   initQuantBlock  ( const TransformUnit& tu, const ComponentID compID, const QpParam& cQP, const double lambda, QuantBlockMemo& memo );
     void   dequantBlock    ( const TransformUnit& tu, const ComponentID compID, const QpParam& cQP, CoeffBuf& recCoeff, bool enableScalingLists, int* piDequantCoef, DequantCoeffsFunc dequant ) const;
     void   initQuantBlock  ( const TransformUnit& tu, const ComponentID compID, const QpParam& cQP, const double lambda, int gValue = -1 );
@@ -327,6 +327,7 @@ namespace DQIntern
     int64_t getQScale      () const { return m_QScale; }
 
     int               m_DqThrVal;
+    int               m_SbbSkipThrVal;   // the sub-block skip limit in half quantization steps, 6 fractional bits (0: off)
   };
 
 #define RICEMAX 32
@@ -515,7 +516,7 @@ public:
   virtual void quant  (       TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP, const Ctx& ctx );
   virtual void dequant( const TransformUnit& tu, CoeffBuf& dstCoeff, const ComponentID compID, const QpParam& cQP );
   
-  virtual void init   ( int rdoq = 0, bool useRDOQTS = false, int dqThrVal = 8 );
+  virtual void init   ( int rdoq = 0, bool useRDOQTS = false, int dqThrVal = 8, int sbbSkipThrVal = 64 );
 
 private:
   void    xQuantDQ          ( TransformUnit& tu, const CCoeffBuf& srcCoeff, const ComponentID compID, const QpParam& cQP, const double lambda, const Ctx& ctx, TCoeff& absSum, bool enableScalingLists, int* quantCoeff );

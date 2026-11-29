@@ -617,18 +617,23 @@ int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &com
     //  Loop over coefficients
     //////////////////////////////////////////////////////////////////////////
 
-    // A coefficient group after the last one's whose levels all quantize to 0 (the main loop would code 0 everywhere, and
-    // the group's coded cost would become its uncoded cost plus the cost of sb_coded_flag 0): only the distortions of level
+    // A coefficient group after the last one's whose coefficients all lie below m_sbbSkipThrVal half quantization steps is
+    // decided all zero (its coded cost is its uncoded cost plus the cost of sb_coded_flag 0): only the distortions of level
     // 0; the bin budget stays (a group coded with sb_coded_flag 0 spends no context bins), goRiceParam is reset as at the
-    // group's first position. Not for group 0, which has no flag, nor with scaling lists.
-    if( !bUseScalingList && iLastScanPos >= 0 && subSetId > 0 && subSetId != lastSubSetId && iScanPosinCG == iCGSizeM1 )
+    // group's first position. With the limit 1.0 (the default) these are exactly the groups whose levels all quantize to 0,
+    // where the main loop would code 0 everywhere; a higher limit skips groups where it might code a 1, a lower one fewer
+    // groups. Not for group 0, which has no flag, nor with scaling lists, nor with the limit 0.
+    if( !bUseScalingList && m_sbbSkipThrVal > 0 && iLastScanPos >= 0 && subSetId > 0 && subSetId != lastSubSetId && iScanPosinCG == iCGSizeM1 )
     {
       // groups of fewer positions (2x4, 4x2, 1xN up to 8) only occur in blocks of at most two groups, which never get here
       // (it needs a group after the last one's and before group 0); the cost arrays hold 16 positions
       CHECKD( iCGSize != 16, "the zero-group path expects groups of 16 positions" );
-      CHECKD( iQBits < 1 || iQBits > 30, "1 << iQBits out of range" );
-      // a level is 0 iff |coeff| * quantScale + iQOffset < 2^iQBits; the products fit 32 bits (as the main loop assumes)
-      const int zeroLimit = ( 1 << iQBits ) - iQOffset;   // levels are 0 below it
+      CHECKD( iQBits < 7 || iQBits > 30, "the zero-group limit assumes 7 <= iQBits <= 30" );
+      // a level is 0 iff |coeff| * quantScale + iQOffset < 2^iQBits, i.e. below one half step 2^( iQBits - 1 ) = 2^iQBits -
+      // iQOffset; the limit is m_sbbSkipThrVal / 64 half steps (exact: iQBits - 1 >= 6), clamped to 32 bits, which no
+      // |coeff| * quantScale reaches (the products fit 32 bits, as the main loop assumes)
+      CHECKD( iQOffset != 1 << ( iQBits - 1 ), "the zero-group limit assumes the rounding offset of one half step" );
+      const int zeroLimit = int( std::min<int64_t>( ( int64_t( m_sbbSkipThrVal ) << ( iQBits - 1 ) ) >> 6, std::numeric_limits<int>::max() ) );
       const int firstPos  = iScanPos - iCGSizeM1;         // the group's first position in scan order
       bool      allZero   = true;
       if( scanFirstBlk )

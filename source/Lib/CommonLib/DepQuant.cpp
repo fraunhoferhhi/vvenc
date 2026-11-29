@@ -763,7 +763,12 @@ namespace DQIntern
       m_thresLast               = TCoeff((int64_t(m_DqThrVal) << (m_QShift-1)));
     else
       m_thresLast               = TCoeff((int64_t(m_DqThrVal>>1) << m_QShift));
-    m_thresSSbb                 = TCoeff((int64_t(3) << m_QShift));
+    // the all-zero sub-block limit of the trellis (xPopulateTrellis): |coeff| * qScale below m_SbbSkipThrVal / 64 half
+    // quantization steps (1 << m_QShift each); 0 turns the skip off. m_QShift = QUANT_SHIFT - 1 + qpPer + transformShift is
+    // at least 10 (transformShift >= -3), so the >> 6 drops only zero bits: the limit is exact, no rounding needed. Clamped to
+    // 32 bits, which no |coeff| * qScale reaches.
+    CHECKD( m_QShift < 6 || m_QShift > 40, "the sub-block skip limit assumes 6 <= m_QShift <= 40" );
+    m_thresSSbb                 = TCoeff( std::min<int64_t>( ( int64_t( m_SbbSkipThrVal ) << m_QShift ) >> 6, std::numeric_limits<TCoeff>::max() ) );
     // distortion calculation parameters
     const int64_t qScale        = (gValue==-1) ? m_QScale : gValue;
     const int nomDShift =
@@ -1563,10 +1568,10 @@ void DepQuant::dequant( const TransformUnit& tu, CoeffBuf& dstCoeff, const Compo
   }
 }
 
-void DepQuant::init( int rdoq, bool useRDOQTS, int thrVal )
+void DepQuant::init( int rdoq, bool useRDOQTS, int thrVal, int sbbSkipThrVal )
 {
   QuantRDOQ2::init( rdoq, useRDOQTS, thrVal );
-  m_quant.init( thrVal );
+  m_quant.init( thrVal, sbbSkipThrVal );
   m_quantBlockMemo = DQIntern::QuantBlockMemo();   // the threshold value is part of what it keeps
 }
 

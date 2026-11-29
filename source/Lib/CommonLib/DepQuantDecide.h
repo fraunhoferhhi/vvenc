@@ -457,10 +457,35 @@ template<class Kernels>
 void DepQuant::xPopulateTrellis( DepQuant& dq, const DQIntern::TUParameters& tuPars, const int firstTestPos, const TCoeff* tCoeff,
                                  const bool zeroOut, const int effWidth, const int effHeight, const int quantCoeff )
 {
+  // All-zero sub-blocks (as RDOQ2's zero groups after its last one, QuantRDOQ2::xRateDistOptQuantFast): a sub-block below
+  // the one holding firstTestPos, other than the first one (DC), whose coefficients all lie below m_thresSSbb (|coeff| *
+  // qScale below SbbSkipThr half quantization steps, as RDOQ2 uses it) takes only the skip path, sb_coded_flag 0 for
+  // every state. It is decided like a zero-out sub-block: xDecide at its first position (insidePos 0) only, after the
+  // copy of the states that its last position (SCAN_SOCSBB) makes. The backtracking reaches its other positions only
+  // through that skip decision (prevId 4 | s), which reads their second rows, the constant startDec[1]; their first rows
+  // stay unread. Not exact: a level 1 can still pay off there through the state transitions; with the limit 1.0 the full
+  // trellis zeroes 99.7 to 99.9 % of these sub-blocks (preset fast, 1080p). 0 turns the skip off. SCAN_SOCSBB marks the
+  // last position of every sub-block but the first and the last one; only 4x4 sub-blocks (xAllZeroLevels4x4), so not the
+  // 2x8 / 8x2 ones of narrow chroma blocks.
+  const int  log2Sbb   = tuPars.m_log2SbbSize;
+  const int  firstSbb  = firstTestPos >> log2Sbb;
+  const bool sbb4x4    = tuPars.m_log2SbbWidth == 2 && tuPars.m_log2SbbHeight == 2;
+  const int  zeroLimit = dq.m_quant.m_thresSSbb;
+  CHECKD( sbb4x4 && log2Sbb != 4, "a 4x4 sub-block has 16 positions" );
   for( int scanIdx = firstTestPos; scanIdx >= 0; scanIdx-- )
   {
     const DQIntern::ScanInfo& scanInfo = tuPars.m_scanInfo[scanIdx];
-    dq.xDecideAndUpdate<Kernels>( abs( tCoeff[scanInfo.rasterPos] ), scanInfo, zeroOut && ( scanInfo.posX >= effWidth || scanInfo.posY >= effHeight ), quantCoeff );
+    const bool sbbZeroOut = zeroOut && ( scanInfo.posX >= effWidth || scanInfo.posY >= effHeight );
+    if( zeroLimit > 0 && scanInfo.spt == DQIntern::SCAN_SOCSBB && sbb4x4 && !sbbZeroOut && ( scanIdx >> log2Sbb ) < firstSbb
+        && dq.xAllZeroLevels4x4( tCoeff + ( scanInfo.posY & ~3 ) * tuPars.m_width + ( scanInfo.posX & ~3 ), tuPars.m_width, quantCoeff, zeroLimit ) )
+    {
+      CHECKD( ( scanIdx & 15 ) != 15 || scanIdx < 31, "not the last position of a sub-block above the first" );
+      scanIdx &= ~15;
+      ::memcpy( &dq.m_state_skip, &dq.m_state_curr, DQIntern::StateMemSkipCpySize );
+      dq.xDecideAndUpdate<Kernels>( 0, tuPars.m_scanInfo[scanIdx], true, quantCoeff );
+      continue;
+    }
+    dq.xDecideAndUpdate<Kernels>( abs( tCoeff[scanInfo.rasterPos] ), scanInfo, sbbZeroOut, quantCoeff );
   }
 }
 

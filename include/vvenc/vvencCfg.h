@@ -801,7 +801,11 @@ typedef struct vvenc_config
   uint8_t             m_QPFractionVal;                                                   // fractional part of the QP in constant-QP mode in 1/256 steps (0..255, default: 0), the effective QP is m_QP + m_QPFraction / 256
 #define VVENC_SET_FGA_STRENGTH(s) ((uint8_t)((s)*64+0.5))
   uint8_t             m_fgaStrengthVal;                                                  // Film grain strength as the fraction of the analysed strength, as a fixed point value with 6 fractional bits (default 1.0, 0 disables the grain)
-  int8_t              m_reservedInt8_2[2];
+#define VVENC_SET_SBB_SKIP_THR(t) ((uint8_t)((t)*64+0.5))
+  uint8_t             m_sbbSkipThrVal;                                                   // RDOQ2 and dependent quantization: a sub-block (below the first coded one, not DC) whose |coeff| * qScale all lie below this
+                                                                                         // many half quantization steps is decided all zero without its per-coefficient search, as a fixed point value with 6
+                                                                                         // fractional bits [0...4.0) (default 1.0: in RDOQ2 the levels that round to 0; 0: off)
+  int8_t              m_reservedInt8_1;
   int32_t             m_reservedInt32;
   int8_t              m_fastAMVR;                                                        // 1: no AMVR search where the best mode is skip, where the motion search with quarter-sample MVDs costs more than
                                                                                          // 1.1 times the best mode or its largest MVD is below half a sample, and no 4-sample MVDs where that MVD
