@@ -147,7 +147,7 @@ private:
     bool     mip;
     bool operator==( const LfnstFwdInKey& o ) const { return area == o.area && area.compID == o.area.compID && intraDir == o.intraDir && mip == o.mip; }
   };
-  LfnstFwdInKey m_lfnstFwdInKey;
+  LfnstFwdInKey m_lfnstFwdInKey{};   // a KNOWN before any KEEP fails the check deterministically
 #endif
   TCoeff    m_tempOutMatrix[48];
   TCoeff   *m_mtsCoeffs[NUM_TRAFO_MODES_MTS];

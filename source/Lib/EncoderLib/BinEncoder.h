@@ -141,6 +141,8 @@ public:
   virtual const BinStore* getBinStore       ()                        const = 0;
   virtual BinEncIf*       getTestBinEncoder ()                        const = 0;
 #if DEBUG_EXTRA_CHECKS
+  void                    setCtxResetPending( bool pending )        { m_ctxResetPending = pending; }
+protected:
   bool                    m_ctxResetPending = false;   // the contexts are stale until their user resets them (EncCu)
 #endif
 };

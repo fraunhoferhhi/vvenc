@@ -1288,10 +1288,8 @@ void DMVR::xProcessDMVR( const CodingUnit& cu, PelUnitBuf& pcYuvDst, const ClpRn
   const int numSubCu = ( cu.lumaSize().height / dy ) * ( cu.lumaSize().width / dx );
   Mv        restoredMvd[MAX_NUM_SUBCU_DMVR];
   std::copy_n( cu.mvdL0SubPu, numSubCu, restoredMvd );
-  if( true )
-#else
-  if( !cu.mccNoLuma() )
 #endif
+  if( !cu.mccNoLuma() || DEBUG_EXTRA_CHECKS )
   {
     const int bilinearBufStride = (cu.Y().width + (2 * DMVR_NUM_ITERATION));
     const int padSize = DMVR_NUM_ITERATION << 1;

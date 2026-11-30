@@ -5902,10 +5902,8 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
     // a step read back must be the one the gradient gives: the extra checks compute it anyway
     double knownPara[6];
     std::copy_n( dAffinePara, stepKnown ? affineParaNum : 0, knownPara );
-    if( true )
-#else
-    if( !stepKnown )
 #endif
+    if( !stepKnown || DEBUG_EXTRA_CHECKS )
     {
       if( useResults && !predIsCurrent )
       {
