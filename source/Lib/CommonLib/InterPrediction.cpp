@@ -597,7 +597,7 @@ void InterPrediction::xSubPuMC(CodingUnit& cu, PelUnitBuf& predBuf, const RefPic
       subCu.UnitArea::operator=(UnitArea(cu.chromaFormat, Area(x, y, dx, dy)));
       subCu = curMi;
       PelUnitBuf subPredBuf = predBuf.subBuf(UnitAreaRelative(cu, subCu));
-      subCu.mcControl = (cu.mcControl >> 1) << 1;
+      subCu.mcControl = cu.mcControl & ~CodingUnit::MCC_NO_BDOF;
       subCu.mvRefine = false;
       motionCompensation(subCu, subPredBuf, eRefPicList);
       secDim = later - secStep;
@@ -1283,8 +1283,15 @@ void DMVR::xProcessDMVR( const CodingUnit& cu, PelUnitBuf& pcYuvDst, const ClpRn
   bool bioAppliedType[MAX_NUM_SUBCU_DMVR] = { false, };
 
   // Do refinement search. A chroma-only call comes after a luma call for this CU, whose refinement the caller restored,
-  // and BDOF only touches luma.
+  // and BDOF only touches luma. Debug builds search anyway and check that it is the refinement restored.
+#if defined( _DEBUG )
+  const int numSubCu = ( cu.lumaSize().height / dy ) * ( cu.lumaSize().width / dx );
+  Mv        restoredMvd[MAX_NUM_SUBCU_DMVR];
+  std::copy_n( cu.mvdL0SubPu, numSubCu, restoredMvd );
+  if( true )
+#else
   if( !cu.mccNoLuma() )
+#endif
   {
     const int bilinearBufStride = (cu.Y().width + (2 * DMVR_NUM_ITERATION));
     const int padSize = DMVR_NUM_ITERATION << 1;
@@ -1408,6 +1415,10 @@ void DMVR::xProcessDMVR( const CodingUnit& cu, PelUnitBuf& pcYuvDst, const ClpRn
       }
     }
   }
+#if defined( _DEBUG )
+  CHECK( cu.mccNoLuma() && !std::equal( restoredMvd, restoredMvd + numSubCu, cu.mvdL0SubPu ),
+         "a chroma-only DMVR call needs the refinement of the luma call restored in mvdL0SubPu" );
+#endif
 
   // Final MC
   CodingUnit subCu = cu;

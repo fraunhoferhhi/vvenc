@@ -2960,7 +2960,7 @@ void InterSearch::xPatternSearchFracDIF(
 void InterSearch::xPredOtherListLuma( CodingUnit& cu, PelUnitBuf& pred, const RefPicList list )
 {
   const uint8_t mcControl = cu.mcControl;
-  cu.mcControl = 2;
+  cu.mcControl = CodingUnit::MCC_NO_CHROMA;
   motionCompensation( cu, pred, list );
   cu.mcControl = mcControl;
 }

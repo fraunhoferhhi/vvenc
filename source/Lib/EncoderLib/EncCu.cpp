@@ -2234,10 +2234,8 @@ void EncCu::xCheckRDCostUnifiedMerge( CodingStructure *&tempCS, CodingStructure 
         // the pruning pass predicted only the luma of the regular candidate
         dstPredBuf.copyFrom( mrgPredBufNoCiip[mergeItem->mergeIdx], true, false );
         const uint8_t mcControl = cu->mcControl;
-        cu->mcControl = 4;
-        cu->mvRefine  = true;
-        m_cInterSearch.motionCompensation( *cu, dstPredBuf, REF_PIC_LIST_X );
-        cu->mvRefine  = false;
+        cu->mcControl = CodingUnit::MCC_NO_LUMA;
+        xPredRegularMerge( *cu, dstPredBuf );
         cu->mcControl = mcControl;
       }
       else
@@ -2321,9 +2319,18 @@ void EncCu::generateGeoCandChroma( CodingStructure* tempCS, Partitioner& partiti
   partitioner.setCUData( *cu );
   cu->geo = true;
   gpmMergeCtx.setMergeInfo( *cu, mergeCand );
-  cu->mcControl = 4;
+  cu->mcControl = CodingUnit::MCC_NO_LUMA;
   m_cInterSearch.motionCompensation( *cu, geoBuffer, REF_PIC_LIST_X );
   tempCS->initStructData( encTestMode.qp );
+}
+
+// The prediction of a regular merge candidate, with the DMVR refinement where its conditions are met; for the components
+// cu.mcControl leaves in.
+void EncCu::xPredRegularMerge( CodingUnit& cu, PelUnitBuf& dstBuf )
+{
+  cu.mvRefine = true;
+  m_cInterSearch.motionCompensation( cu, dstBuf, REF_PIC_LIST_X );
+  cu.mvRefine = false;
 }
 
 void EncCu::generateMergePrediction( const UnitArea &unitArea, MergeItem *mergeItem, CodingUnit &pu, bool luma, bool chroma,
@@ -2331,15 +2338,13 @@ void EncCu::generateMergePrediction( const UnitArea &unitArea, MergeItem *mergeI
 {
   CHECK( ( luma && mergeItem->lumaPredReady ) || ( chroma && mergeItem->chromaPredReady ), "Prediction has been avaiable" );
 
-  pu.mcControl = ( !luma ? 4 : 0 ) | ( !chroma ? 2 : 0 );
+  pu.mcControl = ( !luma ? CodingUnit::MCC_NO_LUMA : 0 ) | ( !chroma ? CodingUnit::MCC_NO_CHROMA : 0 );
 
   switch( mergeItem->mergeItemType )
   {
   case MergeItem::MergeItemType::REGULAR:
     // here predBuf1 is predBufNoCiip
-    pu.mvRefine = true;
-    m_cInterSearch.motionCompensation( pu, dstBuf, REF_PIC_LIST_X );
-    pu.mvRefine = false;
+    xPredRegularMerge( pu, dstBuf );
     if( predBuf1 != nullptr )
     {
       predBuf1->copyFrom( dstBuf, luma, chroma );
@@ -2367,7 +2372,7 @@ void EncCu::generateMergePrediction( const UnitArea &unitArea, MergeItem *mergeI
     break;
 
   case MergeItem::MergeItemType::MMVD:
-    pu.mcControl           |= finalRd ? 0 : ( pu.mmvdMergeIdx.pos.step > 2 || m_pcEncCfg->m_MMVD > 1 ) ? 1 : 0;
+    pu.mcControl           |= finalRd ? 0 : ( pu.mmvdMergeIdx.pos.step > 2 || m_pcEncCfg->m_MMVD > 1 ) ? CodingUnit::MCC_NO_BDOF : 0;
     mergeItem->noBdofRefine = pu.mccNoBdof() && pu.cs->sps->BDOF && !pu.cs->picHeader->disBdofFlag;
     m_cInterSearch.motionCompensation( pu, dstBuf, REF_PIC_LIST_X );
     break;
@@ -2913,7 +2918,7 @@ bool EncCu::prepareGpmComboList( const MergeCtx &mergeCtx, const UnitArea &local
     }
 
     mergeCtx.setMergeInfo            ( pu, mergeCand );
-    pu.mcControl = 2;   // chroma waits for the RD pass
+    pu.mcControl = CodingUnit::MCC_NO_CHROMA;   // chroma waits for the RD pass
     m_cInterSearch.motionCompensation( pu, geoBuffer[mergeCand], REF_PIC_LIST_X );
 
     g_pelBufOP.roundGeo( geoBuffer[mergeCand].Y().buf, geoTempBuf[mergeCand].Y().buf, numSamples, rshift, offset, lclpRng );
