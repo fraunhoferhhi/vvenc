@@ -62,8 +62,6 @@ POSSIBILITY OF SUCH DAMAGE.
 
 namespace vvenc {
 
-class EncModeCtrl;
-struct EncTestMode;
 class EncPicture;
 
 // ====================================================================================================================
@@ -296,7 +294,13 @@ private:
   LoopFilter            m_cLoopFilter;
 
   CABACWriter*          m_CABACEstimator;
-  EncModeCtrl           m_modeCtrl;
+  // mode control: the caches and the state of every CU level, which steer the mode decisions (EncModeCtrl.cpp)
+  CacheBlkInfoCtrl      m_blkInfoCache;
+  BestEncInfoCache      m_bestEncCache;
+  static_vector<ComprCUCtx, ( MAX_CU_DEPTH << 2 )>
+                        m_ComprCUCtxList;
+  ComprCUCtx*           m_cuCtx;                             ///< the state of the CU level being compressed, the back of m_ComprCUCtxList
+  unsigned              m_skipThresholdE0023FastEnc;
   TrQuant               m_cTrQuant;                          ///< transform & quantization
   RateCtrl*             m_pcRateCtrl;
 
@@ -372,25 +376,48 @@ private:
   Distortion xGetDistortionDb ( CodingStructure& cs, CPelBuf& org, CPelBuf& reco, const CompArea& compArea, bool beforeDb );
 
   void xCompressCU            ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm );
-  bool xCheckBestMode         ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const EncTestMode& encTestmode, const bool useEDO = false );
+  bool xCheckBestMode         ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const bool useEDO = false );
   void xRestoreStartCtx       ();
   void xSetStartCtx           ();
   void xEndPendingCtx         ();
 
-  void xCheckRDCostIntra      ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const EncTestMode& encTestMode );
-  void xCheckRDCostInter      ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const EncTestMode& encTestMode );
-  void xCheckRDCostInterIMV   ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const EncTestMode& encTestMode );
-  void xCheckRDCostUnifiedMerge
-                              ( CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &pm,       EncTestMode& encTestMode );
-  void xCheckModeSplit        ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const EncTestMode& encTestMode );
-  void xCheckModeSplitInternal( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const EncTestMode& encTestMode, const ModeType modeTypeParent, bool& skipInterPass );
-  void xReuseCachedResult     ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm );
+  // mode control (EncModeCtrl.cpp): which modes and splits are tested, from what the tests of the CU found so far
+  void xInitModeCtrlCTU       ( const Slice& slice );
+  // cuLeft / cuAbove: the restricted left and above neighbours of the CU (DeriveCtx::determineNeighborCus)
+  void xInitCULevel           ( Partitioner& pm, const CodingStructure& cs, CodedCUInfo& relatedCU, const CodingUnit* cuLeft, const CodingUnit* cuAbove );
+  void xFinishCULevel         ();
+  bool xTryInterMeMode        ( const CodingStructure& cs, const Partitioner& pm );
+  bool xTryIntraMode          ( const CodingStructure& cs, Partitioner& pm );
+  bool xTryIbcMode            ( const CodingStructure& cs, Partitioner& pm ) const;
+  bool xTrySplit              ( const PartSplit split, const CodingStructure& cs, Partitioner& pm, const bool splitTested );
+  void xBeforeSplit           ( Partitioner& pm );
+  void xNoteSplitResult       ( const PartSplit split, const CodingStructure& tempCS, const Partitioner& pm );
+  void xNoteInterResult       ( const CodingStructure& tempCS, const bool isMotionSearch );
+  void xCountTriedMode        ( const CodingStructure& cs, const Partitioner& pm ) const;
+  bool xFastInferMergeSkip    ( const CodingStructure* bestCS ) const;
+  // FastAMVR: xNoteMotionSearchMvd keeps the largest MVD of the current node's motion search with equal bi-prediction weights;
+  // xSkipsAmvrSearch and xSkips4PelAmvr say where the AMVR search, or its 4-sample MVDs, cannot pay
+  void xNoteMotionSearchMvd   ( const CodingUnit& cu );
+  bool xSkipsAmvrSearch       ( const CodingStructure& bestCS ) const;
+  bool xSkips4PelAmvr         () const;
 
+  // mode tests: qp is the QP of the CU
+  void xCheckRDCostIntra      ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const int qp );
+  void xCheckRDCostInter      ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const int qp );
+  void xCheckRDCostInterIMV   ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const int qp );
+  void xCheckRDCostUnifiedMerge
+                              ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm,       int qp );
+  void xCheckModeSplit        ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const PartSplit split, const int qp );
+  void xCheckModeSplitInternal( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const PartSplit split, const int qp, const ModeType modeTypeParent, bool& skipInterPass );
+  void xCheckBestSplit        ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const PartSplit split, const bool useEDO = false );
+  void xReuseCachedResult     ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm );
   void xCheckDQP              ( CodingStructure& cs, Partitioner& partitioner, bool bKeepCtx = false);
   void xEncodeDontSplit       ( CodingStructure& cs, Partitioner& partitioner);
 
-  void xEncodeInterResidual   ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const EncTestMode& encTestMode, 
+  // isMotionSearch: the result of the motion search without AMVR (xCheckRDCostInter)
+  void xEncodeInterResidual   ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const int qp, const bool isMotionSearch,
                                 int residualPass = 0, bool* bestHasNonResi = NULL, double* equBcwCost = NULL );
+  void xCheckBestInterMode    ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const bool isMotionSearch );
   
   void xInitLumaDeltaQpLUT    ();
 
@@ -410,14 +437,14 @@ private:
   uint64_t xCalcPuMeBits                 ( const CodingUnit& cu);
   double   xCalcDistortion               ( CodingStructure *&cur_CS, ChannelType chType, int BitDepth, int imv);
   int      xCheckMMVDCand                ( MmvdIdx& mmvdMergeCand, int& bestDir, int tempNum, double& bestCostOffset, double& bestCostMerge, double bestCostList );
-  void     xCheckRDCostIBCMode           ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const EncTestMode& encTestMode );
-  void     xCheckRDCostIBCModeMerge2Nx2N ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& partitioner, const EncTestMode& encTestMode );
+  void     xCheckRDCostIBCMode           ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const int qp );
+  void     xCheckRDCostIBCModeMerge2Nx2N ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& partitioner, const int qp );
 
 
-  CodingUnit* getCuForInterPrediction ( CodingStructure* cs, const EncTestMode& encTestMode );
+  CodingUnit* getCuForInterPrediction ( CodingStructure* cs, const int qp );
   unsigned int updateRdCheckingNum    ( MergeItemList&, double threshold, unsigned int numMergeSatdCand );
 
-  void    generateGeoCandChroma       ( CodingStructure* tempCS, Partitioner& partitioner, const EncTestMode& encTestMode, const MergeCtx& gpmMergeCtx, int mergeCand, PelUnitBuf& geoBuffer );
+  void    generateGeoCandChroma       ( CodingStructure* tempCS, Partitioner& partitioner, const int qp, const MergeCtx& gpmMergeCtx, int mergeCand, PelUnitBuf& geoBuffer );
   void    xPredRegularMerge           ( CodingUnit& cu, PelUnitBuf& dstBuf );
   void    generateMergePrediction     ( const UnitArea& unitArea, MergeItem* mergeItem, CodingUnit& cu, bool luma, bool chroma,
                                         PelUnitBuf& dstBuf, bool finalRd, bool forceNoResidual, PelUnitBuf* predBuf1, PelUnitBuf* predBuf2 );

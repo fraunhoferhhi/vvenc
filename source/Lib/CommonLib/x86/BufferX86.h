@@ -3281,7 +3281,7 @@ void blockStats4x4_SIMD( const Pel* src, const ptrdiff_t stride, const int numBl
 }
 
 // Sums of the absolute differences between neighbouring samples of a block in four directions (the content based
-// split decision of EncModeCtrl::initCULevel), over the ( width - 1 ) x ( height - 1 ) top-left positions:
+// split decision of EncCu::xInitCULevel), over the ( width - 1 ) x ( height - 1 ) top-left positions:
 // sums[0] horizontal, sums[1] vertical, sums[2] down-left diagonal, sums[3] down-right diagonal. For samples in
 // 0 ... 2^15 - 1 the differences fit 16 bits; they are added in 32 bit with madd.
 template<typename V> static inline V _vv_absDiffPairSum( V a, V b );

@@ -40,7 +40,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 ------------------------------------------------------------------------------------------- */
 /** \file     EncModeCtrl.h
-    \brief    Encoder controller for trying out specific modes
+    \brief    Caches and per-CU-level state that steer the mode decisions of EncCu
 */
 
 #pragma once
@@ -50,45 +50,12 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/CodingStructure.h"
 
 #include <memory>
-#include <typeinfo>
 #include <vector>
 
 //! \ingroup EncoderLib
 //! \{
 
 namespace vvenc {
-
-//////////////////////////////////////////////////////////////////////////
-// Encoder modes to try out
-//////////////////////////////////////////////////////////////////////////
-
-
-enum EncTestModeType
-{
-  ETM_MERGE_SKIP,
-  ETM_INTER_ME,
-  ETM_INTER_IMV,
-  ETM_INTRA,
-  ETM_SPLIT_QT,
-  ETM_SPLIT_BT_H,
-  ETM_SPLIT_BT_V,
-  ETM_SPLIT_TT_H,
-  ETM_SPLIT_TT_V,
-  ETM_RECO_CACHED,
-  ETM_IBC,
-  ETM_IBC_MERGE,
-  ETM_INVALID
-};
-
-enum EncTestModeOpts
-{
-  ETO_STANDARD    =  0,                   // empty      (standard option)
-  ETO_FORCE_MERGE =  1<<0,                // bit   0    (indicates forced merge)
-  ETO_IMV_SHIFT   =  1,                   // bits  1-3  (imv parameter starts at bit 1)
-  ETO_IMV         =  7<<ETO_IMV_SHIFT,    // bits  1-3  (imv parameter uses 3 bits)
-  ETO_DUMMY       =  1<<5,                // bit   5    (dummy)
-  ETO_INVALID     = 0xffffffff            // bits 0-31  (invalid option)
-};
 
 static inline void getAreaIdxNew(const Area& area, const PreCalcValues &pcv, unsigned& idx1, unsigned& idx2, unsigned& idx3, unsigned& idx4)
 {
@@ -98,150 +65,63 @@ static inline void getAreaIdxNew(const Area& area, const PreCalcValues &pcv, uns
   idx4 = (area.y & pcv.maxCUSizeMask) >> MIN_CU_LOG2;
 }
 
-struct EncTestMode
-{
-  EncTestMode()
-    : type( ETM_INVALID ), opts( ETO_INVALID  ), qp( -1  ), lossless( false ) {}
-  EncTestMode( EncTestModeType _type )
-    : type( _type       ), opts( ETO_STANDARD ), qp( -1  ), lossless( false ) {}
-  EncTestMode( EncTestModeType _type, int _qp, bool _lossless )
-    : type( _type       ), opts( ETO_STANDARD ), qp( _qp ), lossless( _lossless ) {}
-  EncTestMode( EncTestModeType _type, EncTestModeOpts _opts, int _qp, bool _lossless )
-    : type( _type       ), opts( _opts        ), qp( _qp ), lossless( _lossless ) {}
-
-  EncTestModeType type;
-  EncTestModeOpts opts;
-  int             qp;
-  bool            lossless;
-  double          maxCostAllowed;
-};
-
-
-inline bool isModeSplit( const EncTestMode& encTestmode )
-{
-  switch( encTestmode.type )
-  {
-  case ETM_SPLIT_QT     :
-  case ETM_SPLIT_BT_H   :
-  case ETM_SPLIT_BT_V   :
-  case ETM_SPLIT_TT_H   :
-  case ETM_SPLIT_TT_V   :
-    return true;
-  default:
-    return false;
-  }
-}
-
-inline bool isModeNoSplit( const EncTestMode& encTestmode )
-{
-  return !isModeSplit( encTestmode );
-}
-
-inline bool isModeInter( const EncTestMode& encTestmode ) // perhaps remove
-{
-  return (   encTestmode.type == ETM_INTER_ME
-          || encTestmode.type == ETM_INTER_IMV
-          || encTestmode.type == ETM_MERGE_SKIP
-         );
-}
-
-inline PartSplit getPartSplit( const EncTestMode& encTestmode )
-{
-  switch( encTestmode.type )
-  {
-  case ETM_SPLIT_QT     : return CU_QUAD_SPLIT;
-  case ETM_SPLIT_BT_H   : return CU_HORZ_SPLIT;
-  case ETM_SPLIT_BT_V   : return CU_VERT_SPLIT;
-  case ETM_SPLIT_TT_H   : return CU_TRIH_SPLIT;
-  case ETM_SPLIT_TT_V   : return CU_TRIV_SPLIT;
-  default:                return CU_DONT_SPLIT;
-  }
-}
+struct CodedCUInfo;
 
 //////////////////////////////////////////////////////////////////////////
-// EncModeCtrl controls if specific modes should be tested
+// ComprCUCtx - the state of one CU level of EncCu::xCompressCU: what the tests of the CU found so far,
+//              which steers the tests that follow (EncCu::xTry*Mode, EncCu::xTrySplit)
 //////////////////////////////////////////////////////////////////////////
 
 struct ComprCUCtx
 {
-  ComprCUCtx()
-  {
-  }
+  ComprCUCtx() {}
 
-  ComprCUCtx( const CodingStructure& cs, const uint32_t _minDepth, const uint32_t _maxDepth )
+  ComprCUCtx( const uint32_t _minDepth, const uint32_t _maxDepth, CodedCUInfo* _relatedCU )
     : minDepth      ( _minDepth  )
     , maxDepth      ( _maxDepth  )
-    , bestCS        ( nullptr    )
-    , bestCU        ( nullptr    )
-    , bestTU        ( nullptr    )
-    , bestMode      ()
-    , bestCostBeforeSplit   (MAX_DOUBLE)
-    , bestCostVertSplit     (MAX_DOUBLE)
-    , bestCostHorzSplit     (MAX_DOUBLE)
-    , bestCostNoImv         (MAX_DOUBLE *.5)
-    , grad_horVal           (0)
-    , grad_verVal           (0)
-    , grad_dupVal           (0)
-    , grad_dowVal           (0)
-    , interHad              (MAX_DISTORTION)
-    , maxQtSubDepth         (0)
-    , isReusingCu           (false)
-    , qtBeforeBt            (false)
-    , doTriHorzSplit        (false)
-    , doTriVertSplit        (false)
-    , didQuadSplit          (false)
-    , didHorzSplit          (false)
-    , didVertSplit          (false)
-    , doHorChromaSplit      (false)
-    , doVerChromaSplit      (false)
-    , doQtChromaSplit       (false)
-    , isBestNoSplitSkip     (false)
-    , intraWasTested        (false)
-    , relatedCuIsValid      (false)
-    , isIntra               (false)
-    , nonSkipWasTested      (false)
-    , bestNsPredMode        (EncTestMode())
-    , meCost                (MAX_DOUBLE)
-    , meLargestMvd          (-1)
+    , relatedCU     ( _relatedCU )
   {
   }
 
-  unsigned          minDepth;
-  unsigned          maxDepth;
-  CodingStructure*  bestCS;
-  CodingUnit*       bestCU;
-  TransformUnit*    bestTU;
-  EncTestMode       bestMode;
-  double            bestCostBeforeSplit;
-  double            bestCostVertSplit;
-  double            bestCostHorzSplit;
-  double            bestCostNoImv;
-  double            grad_horVal;
-  double            grad_verVal;
-  double            grad_dupVal;
-  double            grad_dowVal;
-  Distortion        interHad;
-  int               maxQtSubDepth;
-  bool              isReusingCu;
-  bool              qtBeforeBt;
-  bool              doTriHorzSplit;
-  bool              doTriVertSplit;
-  int               doMoreSplits;
-  bool              didQuadSplit;
-  bool              didHorzSplit;
-  bool              didVertSplit;
-  bool              doHorChromaSplit;
-  bool              doVerChromaSplit;
-  bool              doQtChromaSplit;
-  bool              isBestNoSplitSkip;
-  bool              intraWasTested;
-  bool              relatedCuIsValid;
-  bool              isIntra;
-  bool              nonSkipWasTested;
-  EncTestMode       bestNsPredMode;
+  unsigned          minDepth             = 0;
+  unsigned          maxDepth             = 0;
+  CodedCUInfo*      relatedCU            = nullptr;          // the cached info of the CU's area (CacheBlkInfoCtrl)
+  // the best result so far (EncCu::xCheckBestMode)
+  CodingStructure*  bestCS               = nullptr;
+  CodingUnit*       bestCU               = nullptr;
+  TransformUnit*    bestTU               = nullptr;
+  // the non-split modes (EncCu::xBeforeSplit)
+  double            bestCostBeforeSplit  = MAX_DOUBLE;
+  bool              bestNsIsIntra        = false;            // the best non-split mode is intra
+  bool              isBestNoSplitSkip    = false;
+  bool              nonSkipWasTested     = false;            // an inter mode without skip was tested
+  bool              intraWasTested       = false;
+  bool              isReusingCu          = false;
+  bool              qtEnforced           = false;            // the QT split is enforced (min. depth): no other mode is tested
+  Distortion        interHad             = MAX_DISTORTION;
+  double            bestCostNoImv        = MAX_DOUBLE * .5;  // the best motion search result (AMVRspeed)
   // FastAMVR: the motion search with quarter-sample MVDs and equal bi-prediction weights
-  double            meCost;            // its best RD cost, MAX_DOUBLE where it has none
-  int               meLargestMvd;      // the largest MVD component of its result in quarter samples, -1 where it has none
+  double            meCost               = MAX_DOUBLE;       // its best RD cost, MAX_DOUBLE where it has none
+  int               meLargestMvd         = -1;               // the largest MVD component of its result in quarter samples, -1 where it has none
+  // the split modes (EncCu::xNoteSplitResult)
+  double            bestCostVertSplit    = MAX_DOUBLE;
+  double            bestCostHorzSplit    = MAX_DOUBLE;
+  int               maxQtSubDepth        = 0;
+  int               doMoreSplits         = 3;
+  bool              qtBeforeBt           = false;
+  bool              doTriHorzSplit       = true;
+  bool              doTriVertSplit       = true;
+  bool              didQuadSplit         = false;
+  bool              didHorzSplit         = false;
+  bool              didVertSplit         = false;
+  bool              doHorChromaSplit     = true;
+  bool              doVerChromaSplit     = true;
+  bool              doQtChromaSplit      = true;
+  // ContentBasedFastQtbt: the gradients of the CU's luma samples
+  double            grad_horVal          = 0;
+  double            grad_verVal          = 0;
+  double            grad_dupVal          = 0;
+  double            grad_dowVal          = 0;
 };
 
 //////////////////////////////////////////////////////////////////////////
@@ -273,24 +153,23 @@ struct CodedCUInfo
 
 class CacheBlkInfoCtrl
 {
-protected:
+private:
   // x in CTU, y in CTU, width, height
   CodedCUInfo*         m_codedCUInfo[6][6][MAX_CU_SIZE >> MIN_CU_LOG2][MAX_CU_SIZE >> MIN_CU_LOG2];
   CodedCUInfo*         m_codedCUInfoBuf;
   const PreCalcValues* m_pcv;
 
-protected:
+public:
+  CacheBlkInfoCtrl() : m_codedCUInfoBuf( nullptr ) {}
+  ~CacheBlkInfoCtrl () { destroy(); }
 
   void create   ( int ctuSize );
   void destroy  ();
   void init     ( const Slice &slice );
 
-public:
-  CacheBlkInfoCtrl() : m_codedCUInfoBuf( nullptr ) {}
-  ~CacheBlkInfoCtrl () {}
-
   CodedCUInfo& getBlkInfo   ( const UnitArea& area );
-  void         initBlk      ( const UnitArea& area, int poc );
+  // resets the info of the area where it is from another CTU or picture
+  CodedCUInfo& initBlk      ( const UnitArea& area, int poc );
 
   uint8_t      findBestSbt  ( const UnitArea& area, const uint32_t curPuSse );
   bool         saveBestSbt  ( const UnitArea& area, const uint32_t curPuSse, const uint8_t curPuSbt );
@@ -300,7 +179,6 @@ struct BestEncodingInfo
 { 
   CodingUnit      cu;
   TransformUnit   tu;
-  EncTestMode     testMode;
   int             poc;
   Distortion      dist;
   double          costEDO;
@@ -356,60 +234,18 @@ private:
 
   BestEncodingInfo*    xNewEntry( const int wIdx, const int hIdx );
 
-protected:
   bool                 m_reuseCuResults;
-  void create   ( const bool reuseCuResults, const ChromaFormat chFmt, int ctuSize );
-  void destroy  ();
 
 public:
-  BestEncInfoCache() : m_pcv( nullptr ), m_chFmt( CHROMA_420 ), m_dummyCS( m_dummyCache, nullptr ) {}
-  ~BestEncInfoCache() {}
+  BestEncInfoCache() : m_pcv( nullptr ), m_chFmt( CHROMA_420 ), m_dummyCS( m_dummyCache, nullptr ), m_reuseCuResults( false ) {}
+  ~BestEncInfoCache() { destroy(); }
 
+  void create           ( const bool reuseCuResults, const ChromaFormat chFmt, int ctuSize );
+  void destroy          ();
   void init             ( const Slice &slice );
-  bool setCsFrom        (       CodingStructure& cs,       EncTestMode& testMode, const Partitioner& partitioner ) const;
-  bool setFromCs        ( const CodingStructure& cs, const EncTestMode& testMode, const Partitioner& partitioner );
+  bool setCsFrom        (       CodingStructure& cs, const Partitioner& partitioner ) const;
+  bool setFromCs        ( const CodingStructure& cs, const Partitioner& partitioner );
   bool isReusingCuValid ( const CodingStructure &cs, const Partitioner &partitioner, int qp );
-};
-
-//////////////////////////////////////////////////////////////////////////
-// EncModeCtrl - allows and controls modes introduced by QTBT (inkl. multi-type-tree)
-//                    - only 2Nx2N, no RQT, additional binary/triary CU splits
-//////////////////////////////////////////////////////////////////////////
-
-class EncModeCtrl: public CacheBlkInfoCtrl, public BestEncInfoCache
-{
-protected:
-
-  const VVEncCfg*       m_pcEncCfg;
-        RdCost*         m_pcRdCost;
-  static_vector<ComprCUCtx, ( MAX_CU_DEPTH << 2 )> m_ComprCUCtxList;
-  unsigned              m_skipThresholdE0023FastEnc;
-
-  void     xNoteMotionSearchCost  ( const EncTestMode& encTestmode, const CodingStructure& tempCS );
-
-public:
-  ComprCUCtx*           comprCUCtx;
-
-  ~EncModeCtrl    () { destroy(); }
-
-  void init               ( const VVEncCfg& encCfg, RdCost *pRdCost );
-  void destroy            ();
-  void initCTUEncoding    ( const Slice &slice );
-  // cuLeft / cuAbove: the restricted left and above neighbours of the CU (DeriveCtx::determineNeighborCus)
-  void initCULevel        ( Partitioner &partitioner, const CodingStructure& cs, int  MergeSimpleFlag, const CodingUnit* cuLeft, const CodingUnit* cuAbove );
-  void finishCULevel      ( Partitioner &partitioner );
-
-  bool tryMode            ( const EncTestMode& encTestmode, const CodingStructure &cs, Partitioner& partitioner );
-  bool trySplit           ( const EncTestMode& encTestmode, const CodingStructure &cs, Partitioner& partitioner, const EncTestMode& lastTestmode );
-  bool useModeResult      ( const EncTestMode& encTestmode, CodingStructure*& tempCS,  Partitioner& partitioner, const bool useEDO );
-
-  void beforeSplit        ( Partitioner& partitioner );
-
-  // FastAMVR: noteMotionSearchMvd keeps the largest MVD of the current node's motion search with equal bi-prediction weights;
-  // skipsAmvrSearch and skips4PelAmvr say where the AMVR search, or its 4-sample MVDs, cannot pay
-  void     noteMotionSearchMvd  ( const CodingUnit& cu );
-  bool     skipsAmvrSearch      ( const CodingStructure& bestCS ) const;
-  bool     skips4PelAmvr        () const;
 };
 
 } // namespace vvenc

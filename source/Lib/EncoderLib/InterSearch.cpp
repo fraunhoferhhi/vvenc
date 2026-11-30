@@ -187,7 +187,7 @@ static const bool s_doInterpQ[ 42 ][ 14 ] =
 const int BlkUniMvInfoBuffer::m_uniMvListMaxSize;
 
 InterSearch::InterSearch()
-  : m_modeCtrl                    (nullptr)
+  : m_blkInfoCache                (nullptr)
   , m_defaultCachedBvs            (nullptr)
   , m_pcEncCfg                    (nullptr)
   , m_pcTrQuant                   (nullptr)
@@ -224,14 +224,14 @@ static void copyResidualCtx( Ctx& dst, const Ctx& src, const ChannelType chType 
   }
 }
 
-void InterSearch::init( const VVEncCfg& encCfg, TrQuant* pTrQuant, RdCost* pRdCost, EncModeCtrl* pModeCtrl, CodingStructure **pSaveCS )
+void InterSearch::init( const VVEncCfg& encCfg, TrQuant* pTrQuant, RdCost* pRdCost, CacheBlkInfoCtrl* pBlkInfoCache, CodingStructure **pSaveCS )
 {
   InterPrediction::init( pRdCost, encCfg.m_internChromaFormat, encCfg.m_CTUSize, encCfg.m_ifpLines );
   m_numBVs                       = 0;
   m_pcEncCfg                     = &encCfg;
   m_pcTrQuant                    = pTrQuant;
   m_pcRdCost                     = pRdCost;
-  m_modeCtrl                     = pModeCtrl;
+  m_blkInfoCache                 = pBlkInfoCache;
   m_pSaveCS                      = pSaveCS;
 
   m_iSearchRange                    = encCfg.m_SearchRange;
@@ -410,7 +410,7 @@ void InterSearch::getBestSbt( CodingStructure* tempCS, CodingUnit* cu, uint8_t& 
     {
       int  slShift = 4 + std::min( Log2( cu->lwidth() * cu->lheight() ), 9 );
       assert( curPuSse != MAX_DISTORTION );
-      histBestSbt = m_modeCtrl->findBestSbt( cu->cs->area, (uint32_t)( curPuSse >> slShift ) );
+      histBestSbt = m_blkInfoCache->findBestSbt( cu->cs->area, (uint32_t)( curPuSse >> slShift ) );
       if( m_skipSbtAll && CU::isSbtMode( histBestSbt ) ) //special case, skip SBT when loading SBT
       {
         histBestSbt = 0; //try DCT2
@@ -1134,7 +1134,7 @@ Distortion InterSearch::xPatternRefinement( const CPelBuf* pcPatternKey,
 }
 
 //! search of the best candidate for inter prediction
-bool InterSearch::predInterSearch(CodingUnit& cu, Partitioner& partitioner, double& bestCostInter)
+bool InterSearch::predInterSearch(CodingUnit& cu, Partitioner& partitioner, double& bestCostInter, const CodingUnit* bestCU)
 {
   PROFILER_SCOPE_AND_STAGE_EXT( 1, _TPROF, P_INTER_MVD_SEARCH, cu.cs, partitioner.chType );
   CodingStructure& cs = *cu.cs;
@@ -1785,7 +1785,7 @@ bool InterSearch::predInterSearch(CodingUnit& cu, Partitioner& partitioner, doub
       {
         if( m_pcEncCfg->m_Affine >= 4 && cu.slice->TLayer >= 2 )
         {
-          checkAffine = m_modeCtrl->comprCUCtx->bestCU ? (checkAffine && m_modeCtrl->comprCUCtx->bestCU->affine) : checkAffine;
+          checkAffine = bestCU ? (checkAffine && bestCU->affine) : checkAffine;
         }
       }
     }
@@ -2218,7 +2218,7 @@ void InterSearch::xMotionEstimation(CodingUnit& cu, CPelUnitBuf& origBuf, RefPic
   cStruct.uiBestSad     = MAX_DISTORTION;
 
 
-  CodedCUInfo &relatedCU = m_modeCtrl->getBlkInfo( cu );
+  CodedCUInfo &relatedCU = m_blkInfoCache->getBlkInfo( cu );
 
   bool bQTBTMV = false;
   Mv cIntMv;

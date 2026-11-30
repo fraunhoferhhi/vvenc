@@ -239,6 +239,8 @@ EncCu::EncCu()
   , m_globalCtuQpVector ( nullptr )
   , m_wppMutex          ( nullptr )
   , m_CABACEstimator    ( nullptr )
+  , m_cuCtx             ( nullptr )
+  , m_skipThresholdE0023FastEnc( SKIP_DEPTH )
   , m_syncPicCtx        ( nullptr )
   , m_boundPicId        ( 0 )
 {
@@ -367,9 +369,10 @@ void EncCu::init( const VVEncCfg& encCfg, const SPS& sps, std::vector<int>* cons
     xInitLumaDeltaQpLUT();
   }
 
-  m_modeCtrl.init     ( encCfg, &m_cRdCost );
+  m_blkInfoCache.create( encCfg.m_CTUSize );
+  m_bestEncCache.create( encCfg.m_reuseCuResults, encCfg.m_internChromaFormat, encCfg.m_CTUSize );
   m_cIntraSearch.init ( encCfg, &m_cTrQuant, &m_cRdCost, &m_SortedPelUnitBufs, m_unitCache );
-  m_cInterSearch.init ( encCfg, &m_cTrQuant, &m_cRdCost, &m_modeCtrl, m_cIntraSearch.getSaveCSBuf() );
+  m_cInterSearch.init ( encCfg, &m_cTrQuant, &m_cRdCost, &m_blkInfoCache, m_cIntraSearch.getSaveCSBuf() );
   m_cTrQuant.init     ( otherTrQuant ? otherTrQuant->getQuant() : nullptr, encCfg.m_RDOQ, encCfg.m_useRDOQTS, false, true, encCfg.m_quantThresholdVal, encCfg.m_sbbSkipThrVal );
 
   m_pcRateCtrl = pRateCtrl;
@@ -560,7 +563,7 @@ void EncCu::xCompressCtu( CodingStructure& cs, const UnitArea& area, const unsig
 {
   m_tileIdx = cs.pps->getTileIdx( area.lumaPos() );
 
-  m_modeCtrl.initCTUEncoding( *cs.slice );
+  xInitModeCtrlCTU( *cs.slice );
 
   // init the partitioning manager
   Partitioner *partitioner = &m_partitioner;
@@ -643,7 +646,9 @@ void EncCu::xCompressCtu( CodingStructure& cs, const UnitArea& area, const unsig
 
 
 
-bool EncCu::xCheckBestMode( CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, const EncTestMode& encTestMode, const bool useEDO )
+// Compares the result tempCS of a test with the best result of the CU, and makes it the best one (swaps the two) where it
+// costs less. What a result shows beyond its cost is noted before (xNoteSplitResult, xNoteInterResult).
+bool EncCu::xCheckBestMode( CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, const bool useEDO )
 {
   CHECKD( m_startCtxPending, "a mode was coded without resetting the contexts (no xRestoreStartCtx since the last mode)" );
 
@@ -659,8 +664,15 @@ bool EncCu::xCheckBestMode( CodingStructure *&tempCS, CodingStructure *&bestCS, 
 
     DTRACE_BEST_MODE( tempCS, bestCS, m_cRdCost.getLambda(true), useEDO );
 
-    if( m_modeCtrl.useModeResult( encTestMode, tempCS, partitioner, useEDO ) )
+    ComprCUCtx& cuECtx = *m_cuCtx;
+
+    // choose tempCS if bestCS is not yet coded
+    if( tempCS->cost != MAX_DOUBLE && ( !cuECtx.bestCS || ( ( tempCS->cost + ( useEDO ? tempCS->costDbOffset : 0 ) ) < ( cuECtx.bestCS->cost + ( useEDO ? cuECtx.bestCS->costDbOffset : 0 ) ) ) ) )
     {
+      cuECtx.bestCS = tempCS;
+      cuECtx.bestCU = tempCS->cus[0];
+      cuECtx.bestTU = cuECtx.bestCU->firstTU;
+
       std::swap( tempCS, bestCS );
       // store temp best CI for next CU coding (swapped, not copied: the reset below overwrites the estimator's contexts)
       m_CurrCtx->best.swap( m_CABACEstimator->getCtx() );
@@ -810,7 +822,7 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
   const uint32_t uiTPelY  = tempCS->area.Y().lumaPos().y;
   const bool isBimEnabled = (m_pcEncCfg->hasBlockQpOffsets() && !bestCS->picture->m_picShared->m_ctuBimQpOffset.empty());
 
-  m_modeCtrl.initBlk( tempCS->area, slice.pic->poc );
+  CodedCUInfo& relatedCU = m_blkInfoCache.initBlk( tempCS->area, slice.pic->poc );
   m_CABACEstimator->determineNeighborCus( *tempCS, partitioner.currArea(), partitioner.chType, partitioner.treeType );
 
   if ((m_pcEncCfg->m_usePerceptQPA || isBimEnabled || m_pcEncCfg->m_lumaLevelToDeltaQPEnabled == 1) && ( pps.useDQP || m_pcEncCfg->m_maxDeltaQP == 0 ) && isLuma (partitioner.chType) && partitioner.currQgEnable())
@@ -1007,7 +1019,7 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
   }
   // the neighbours determineNeighborCus looked up at the start of this CU
   const DeriveCtx& deriveCtx = m_CABACEstimator->getDeriveCtx();
-  m_modeCtrl.initCULevel( partitioner, *tempCS, m_MergeSimpleFlag, deriveCtx.cuRestrictedLeft[partitioner.chType], deriveCtx.cuRestrictedAbove[partitioner.chType] );
+  xInitCULevel( partitioner, *tempCS, relatedCU, deriveCtx.cuRestrictedLeft[partitioner.chType], deriveCtx.cuRestrictedAbove[partitioner.chType] );
   m_sbtCostSave[0] = m_sbtCostSave[1] = MAX_DOUBLE;
 
   CHECKD( m_startCtxPending, "a context reset of the parent CU is still pending" );
@@ -1038,11 +1050,10 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
 
   m_cInterSearch.resetSavedAffineMotion();
   {
-    const ComprCUCtx &cuECtx      = *m_modeCtrl.comprCUCtx;
+    ComprCUCtx &cuECtx            = *m_cuCtx;
     const CodingStructure& cs     = *tempCS;
     const PartSplit implicitSplit = partitioner.getImplicitSplit( cs );
     const bool isBoundary         = implicitSplit != CU_DONT_SPLIT;
-    const bool lossless           = false;
     int qp                        = cs.baseQP;
 
 #if ENABLE_MEASURE_SEARCH_SPACE
@@ -1054,6 +1065,9 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
 #endif
     if( ! isBoundary )
     {
+      // a minimum depth that is not reached yet enforces the QT split: no other mode is tested (except a cached result)
+      cuECtx.qtEnforced = cuECtx.minDepth > partitioner.currQtDepth && partitioner.canSplit( CU_QUAD_SPLIT, cs );
+
       if (pps.useDQP && partitioner.isSepTree (*tempCS) && isChroma (partitioner.chType))
       {
         const ChromaFormat chromaFm = tempCS->area.chromaFormat;
@@ -1066,8 +1080,8 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
 
       m_cIntraSearch.reset();
 
-      // initCULevel already checked this at the CU's base QP, and nothing it reads has changed since
-      bool isReuseCU = qp == cs.baseQP ? cuECtx.isReusingCu : m_modeCtrl.isReusingCuValid( cs, partitioner, qp );
+      // xInitCULevel already checked this at the CU's base QP, and nothing it reads has changed since
+      bool isReuseCU = qp == cs.baseQP ? cuECtx.isReusingCu : m_bestEncCache.isReusingCuValid( cs, partitioner, qp );
 
       bool checkIbc = m_pcEncCfg->m_IBCMode && bestCS->picture->useIBC && (partitioner.chType == CH_L);
       if ((m_pcEncCfg->m_IBCFastMethod>3) && (cs.area.lwidth() * cs.area.lheight()) > (16 * 16))
@@ -1078,55 +1092,41 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
       {
         xReuseCachedResult( tempCS, bestCS, partitioner );
       }
-      else
+      else if( !cuECtx.qtEnforced )
       {
         // add first pass modes
         if ( !slice.isIntra() && !slice.isIRAP() && !( cs.area.lwidth() == 4 && cs.area.lheight() == 4 ) && !partitioner.isConsIntra() )
         {
           // add inter modes
-          EncTestMode encTestModeSkip = { ETM_MERGE_SKIP, ETO_STANDARD, qp, lossless };
-          if (m_modeCtrl.tryMode(encTestModeSkip, cs, partitioner))
-          {
-            xCheckRDCostUnifiedMerge(tempCS, bestCS, partitioner, encTestModeSkip);
+          xCountTriedMode( cs, partitioner );
+          xCheckRDCostUnifiedMerge( tempCS, bestCS, partitioner, qp );
 
-            CodingUnit* cu = bestCS->getCU(partitioner.chType, partitioner.treeType);
-            if (cu)
-              cu->mmvdSkip = cu->skip == false ? false : cu->mmvdSkip;
-          }
-          EncTestMode encTestMode = { ETM_INTER_ME, ETO_STANDARD, qp, lossless };
-          if (m_modeCtrl.tryMode(encTestMode, cs, partitioner))
+          CodingUnit* cu = bestCS->getCU( partitioner.chType, partitioner.treeType );
+          if( cu )
+            cu->mmvdSkip = cu->skip == false ? false : cu->mmvdSkip;
+
+          if( xTryInterMeMode( cs, partitioner ) )
           {
-            xCheckRDCostInter(tempCS, bestCS, partitioner, encTestMode);
+            xCheckRDCostInter( tempCS, bestCS, partitioner, qp );
           }
 
-          if (m_pcEncCfg->m_AMVRspeed && !m_modeCtrl.skipsAmvrSearch( *bestCS ))
+          if( m_pcEncCfg->m_AMVRspeed && !xSkipsAmvrSearch( *bestCS ) )
           {
-            double bestIntPelCost = MAX_DOUBLE;
-
-            EncTestMode encTestMode = {ETM_INTER_IMV, ETO_STANDARD, qp, lossless};
-            if( m_modeCtrl.tryMode( encTestMode, cs, partitioner ) )
-            {
-              const bool skipAltHpelIF = ( int( ( encTestMode.opts & ETO_IMV ) >> ETO_IMV_SHIFT ) == 4 ) && ( bestIntPelCost > 1.25 * bestCS->cost );
-              if (!skipAltHpelIF)
-              {
-                xCheckRDCostInterIMV(tempCS, bestCS, partitioner, encTestMode );
-              }
-            }
+            xCountTriedMode( cs, partitioner );
+            xCheckRDCostInterIMV( tempCS, bestCS, partitioner, qp );
           }
         }
 
         if (checkIbc && !partitioner.isConsInter())
         {
-          EncTestMode encTestModeIBCMerge = { ETM_IBC_MERGE, ETO_STANDARD, qp, lossless };
-          if ((m_pcEncCfg->m_IBCFastMethod < 4) && (partitioner.chType == CH_L) && m_modeCtrl.tryMode(encTestModeIBCMerge, cs, partitioner))
+          if( ( m_pcEncCfg->m_IBCFastMethod < 4 ) && ( partitioner.chType == CH_L ) && xTryIbcMode( cs, partitioner ) )
           {
-            xCheckRDCostIBCModeMerge2Nx2N(tempCS, bestCS, partitioner, encTestModeIBCMerge);
+            xCheckRDCostIBCModeMerge2Nx2N( tempCS, bestCS, partitioner, qp );
           }
 
-          EncTestMode encTestModeIBC = { ETM_IBC, ETO_STANDARD, qp, lossless };
-          if (m_modeCtrl.tryMode(encTestModeIBC, cs, partitioner))
+          if( xTryIbcMode( cs, partitioner ) )
           {
-            xCheckRDCostIBCMode(tempCS, bestCS, partitioner, encTestModeIBC);
+            xCheckRDCostIBCMode( tempCS, bestCS, partitioner, qp );
           }
         }
         if( m_EDO && bestCS->cost != MAX_DOUBLE )
@@ -1135,14 +1135,13 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
         }
 
         // add intra modes
-        EncTestMode encTestMode( {ETM_INTRA, ETO_STANDARD, qp, lossless} );
-        if( !partitioner.isConsInter() && m_modeCtrl.tryMode( encTestMode, cs, partitioner ) )
+        if( !partitioner.isConsInter() && xTryIntraMode( cs, partitioner ) )
         {
-          xCheckRDCostIntra( tempCS, bestCS, partitioner, encTestMode );
+          xCheckRDCostIntra( tempCS, bestCS, partitioner, qp );
         }
       } // reusing cu
 
-      m_modeCtrl.beforeSplit( partitioner );
+      xBeforeSplit( partitioner );
 
       if (cuECtx.bestCS && ((cuECtx.bestCostNoImv == (MAX_DOUBLE * .5) || cuECtx.isReusingCu) && !slice.isIntra()) )
       {
@@ -1166,73 +1165,24 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
 
     if( ( m_pcEncCfg->m_IntraPeriod == 1 ) && ( partitioner.chType == CH_C ) )
     {
-      xCheckFastCuChromaSplitting( tempCS, bestCS, partitioner, *m_modeCtrl.comprCUCtx );
+      xCheckFastCuChromaSplitting( tempCS, bestCS, partitioner, cuECtx );
     }
     //////////////////////////////////////////////////////////////////////////
-    // split modes
-    EncTestMode lastTestMode;
+    // split modes: QT first or last, BT and TT where the partitioner allows them
+    bool splitTested = false;
 
-    if( cuECtx.qtBeforeBt )
+    const PartSplit splitOrder[] = { CU_QUAD_SPLIT, CU_HORZ_SPLIT, CU_VERT_SPLIT, CU_TRIH_SPLIT, CU_TRIV_SPLIT, CU_QUAD_SPLIT };
+    for( int i = cuECtx.qtBeforeBt ? 0 : 1; i < ( cuECtx.qtBeforeBt ? 5 : 6 ); i++ )
     {
-      EncTestMode encTestMode( { ETM_SPLIT_QT, ETO_STANDARD, qp, false } );
-      if( m_modeCtrl.trySplit( encTestMode, cs, partitioner, lastTestMode ) )
+      const PartSplit split = splitOrder[i];
+      if( split != CU_QUAD_SPLIT && !partitioner.canSplit( split, cs ) )
       {
-        lastTestMode = encTestMode;
-        xCheckModeSplit( tempCS, bestCS, partitioner, encTestMode );
+        continue;
       }
-    }
-
-    if( partitioner.canSplit( CU_HORZ_SPLIT, cs ) )
-    {
-      // add split modes
-      EncTestMode encTestMode( { ETM_SPLIT_BT_H, ETO_STANDARD, qp, false } );
-      if( m_modeCtrl.trySplit( encTestMode, cs, partitioner, lastTestMode ) )
+      if( xTrySplit( split, cs, partitioner, splitTested ) )
       {
-        lastTestMode = encTestMode;
-        xCheckModeSplit( tempCS, bestCS, partitioner, encTestMode );
-      }
-    }
-
-    if( partitioner.canSplit( CU_VERT_SPLIT, cs ) )
-    {
-      // add split modes
-      EncTestMode encTestMode( { ETM_SPLIT_BT_V, ETO_STANDARD, qp, false } );
-      if( m_modeCtrl.trySplit( encTestMode, cs, partitioner, lastTestMode ) )
-      {
-        lastTestMode = encTestMode;
-        xCheckModeSplit( tempCS, bestCS, partitioner, encTestMode );
-      }
-    }
-
-    if( partitioner.canSplit( CU_TRIH_SPLIT, cs ) )
-    {
-      // add split modes
-      EncTestMode encTestMode( { ETM_SPLIT_TT_H, ETO_STANDARD, qp, false } );
-      if( m_modeCtrl.trySplit( encTestMode, cs, partitioner, lastTestMode ) )
-      {
-        lastTestMode = encTestMode;
-        xCheckModeSplit( tempCS, bestCS, partitioner, encTestMode );
-      }
-    }
-
-    if( partitioner.canSplit( CU_TRIV_SPLIT, cs ) )
-    {
-      // add split modes
-      EncTestMode encTestMode( { ETM_SPLIT_TT_V, ETO_STANDARD, qp, false } );
-      if( m_modeCtrl.trySplit( encTestMode, cs, partitioner, lastTestMode ) )
-      {
-        lastTestMode = encTestMode;
-        xCheckModeSplit( tempCS, bestCS, partitioner, encTestMode );
-      }
-    }
-
-    if( !cuECtx.qtBeforeBt )
-    {
-      EncTestMode encTestMode( { ETM_SPLIT_QT, ETO_STANDARD, qp, false } );
-      if( m_modeCtrl.trySplit( encTestMode, cs, partitioner, lastTestMode ) )
-      {
-        lastTestMode = encTestMode;
-        xCheckModeSplit( tempCS, bestCS, partitioner, encTestMode );
+        splitTested = true;
+        xCheckModeSplit( tempCS, bestCS, partitioner, split, qp );
       }
     }
   }
@@ -1240,7 +1190,7 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
   if( bestCS->cus.empty() )
   {
     xRestoreStartCtx();   // the caller continues on another CU level
-    m_modeCtrl.finishCULevel( partitioner );
+    xFinishCULevel();
     return;
   }
 
@@ -1278,7 +1228,7 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
     }
   }
 
-  m_modeCtrl.finishCULevel( partitioner );
+  xFinishCULevel();
   if( m_cIntraSearch.getSaveCuCostInSCIPU() && bestCS->cus.size() == 1 )
   {
     m_cIntraSearch.saveCuAreaCostInSCIPU( Area( partitioner.currArea().lumaPos(), partitioner.currArea().lumaSize() ), bestCS->cost );
@@ -1292,13 +1242,13 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
 }
 
 
-void EncCu::xCheckModeSplit(CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, const EncTestMode& encTestMode )
+void EncCu::xCheckModeSplit(CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, const PartSplit split, const int qp )
 {
   const ModeType modeTypeParent  = partitioner.modeType;
   const TreeType treeTypeParent  = partitioner.treeType;
   const ChannelType chTypeParent = partitioner.chType;
 
-  int signalModeConsVal = CS::signalModeCons( *tempCS, partitioner.currArea(), getPartSplit(encTestMode), modeTypeParent);
+  int signalModeConsVal = CS::signalModeCons( *tempCS, partitioner.currArea(), split, modeTypeParent);
   int numRoundRdo = signalModeConsVal == LDT_MODE_TYPE_SIGNAL ? 2 : 1;
   bool skipInterPass = false;
   for( int i = 0; i < numRoundRdo; i++ )
@@ -1335,7 +1285,7 @@ void EncCu::xCheckModeSplit(CodingStructure *&tempCS, CodingStructure *&bestCS, 
       }
     }
 
-    xCheckModeSplitInternal( tempCS, bestCS, partitioner, encTestMode, modeTypeParent, skipInterPass );
+    xCheckModeSplitInternal( tempCS, bestCS, partitioner, split, qp, modeTypeParent, skipInterPass );
     //recover cons modes
     partitioner.modeType = modeTypeParent;
     partitioner.treeType = treeTypeParent;
@@ -1355,13 +1305,21 @@ void EncCu::xCheckModeSplit(CodingStructure *&tempCS, CodingStructure *&bestCS, 
   }
 }
 
-void EncCu::xCheckModeSplitInternal(CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, const EncTestMode& encTestMode, const ModeType modeTypeParent, bool& skipInterPass )
+// Notes what the split result tempCS shows for the remaining splits (where it has CUs) and compares it with the best result
+void EncCu::xCheckBestSplit( CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, const PartSplit split, const bool useEDO )
 {
-  const int qp                     = encTestMode.qp;
+  if( !tempCS->cus.empty() )
+  {
+    xNoteSplitResult( split, *tempCS, partitioner );
+  }
+  xCheckBestMode( tempCS, bestCS, partitioner, useEDO );
+}
+
+void EncCu::xCheckModeSplitInternal(CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, const PartSplit split, const int qp, const ModeType modeTypeParent, bool& skipInterPass )
+{
   const int oldPrevQp              = tempCS->prevQP[partitioner.chType];
   const auto oldMotionLut          = tempCS->motionLut;
                                    
-  const PartSplit split            = getPartSplit( encTestMode );
   const ModeType  modeTypeChild    = partitioner.modeType;
 
   CHECK( !( split == CU_QUAD_SPLIT || split == CU_HORZ_SPLIT || split == CU_VERT_SPLIT
@@ -1396,7 +1354,7 @@ void EncCu::xCheckModeSplitInternal(CodingStructure *&tempCS, CodingStructure *&
 
     if( contextCond )
     {
-      uint8_t nsPredInd = m_modeCtrl.comprCUCtx->bestNsPredMode.type == ETM_INTRA;
+      uint8_t nsPredInd = m_cuCtx->bestNsIsIntra;
       uint8_t szInd     = getLog2( w ) - 3;
       uint8_t splitInd  = split == CU_QUAD_SPLIT ? 1 : 0;
       if ( m_pcEncCfg->m_splitCostThrParamId <= 1 )
@@ -1414,7 +1372,7 @@ void EncCu::xCheckModeSplitInternal(CodingStructure *&tempCS, CodingStructure *&
 
     if( a > -1 && b > -1 )
     {
-      const double bestNsCost    = m_modeCtrl.comprCUCtx->bestCostBeforeSplit == MAX_DOUBLE ? -1 : m_modeCtrl.comprCUCtx->bestCostBeforeSplit;
+      const double bestNsCost    = m_cuCtx->bestCostBeforeSplit == MAX_DOUBLE ? -1 : m_cuCtx->bestCostBeforeSplit;
       const double factor        = 1.0 + b * exp( a * qp );
       const double predSplitCost = bestNsCost / factor + splitBits;
       skipSplitTest              = bestNsCost >= 0 && predSplitCost >= bestNsCost;
@@ -1440,7 +1398,7 @@ void EncCu::xCheckModeSplitInternal(CodingStructure *&tempCS, CodingStructure *&
   if( skipSplitTest )
   {
     m_CABACEstimator->getCtx() = SubCtx( CtxSet( Ctx::SplitFlag(), split_ctx_size ), ctxSplitFlags );
-    xCheckBestMode( tempCS, bestCS, partitioner, encTestMode );
+    xCheckBestSplit( tempCS, bestCS, partitioner, split );
     return;
   }
 
@@ -1503,7 +1461,7 @@ void EncCu::xCheckModeSplitInternal(CodingStructure *&tempCS, CodingStructure *&
         tempCS->costDbOffset = 0;
         m_CurrCtx--;
         partitioner.exitCurrSplit();
-        xCheckBestMode( tempCS, bestCS, partitioner, encTestMode );
+        xCheckBestSplit( tempCS, bestCS, partitioner, split );
         if( partitioner.chType == CH_L )
         {
           tempCS->motionLut = oldMotionLut;
@@ -1687,7 +1645,7 @@ void EncCu::xCheckModeSplitInternal(CodingStructure *&tempCS, CodingStructure *&
   }
 
   // RD check for sub partitioned coding structure.
-  xCheckBestMode( tempCS, bestCS, partitioner, encTestMode, m_EDO );
+  xCheckBestSplit( tempCS, bestCS, partitioner, split, m_EDO );
 
   if( isAffMVInfoSaved )
   {
@@ -1705,12 +1663,12 @@ void EncCu::xCheckModeSplitInternal(CodingStructure *&tempCS, CodingStructure *&
 }
 
 
-void EncCu::xCheckRDCostIntra( CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, const EncTestMode& encTestMode )
+void EncCu::xCheckRDCostIntra( CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, const int qp )
 {
   PROFILER_SCOPE_AND_STAGE_EXT( 1, _TPROF, P_INTRA, tempCS, partitioner.chType );
 
   xRestoreStartCtx();
-  tempCS->initStructData( encTestMode.qp, false ); // clear motion buffer
+  tempCS->initStructData( qp, false ); // clear motion buffer
 
   CodingUnit &cu      = tempCS->addCU( CS::getArea( *tempCS, tempCS->area, partitioner.chType, partitioner.treeType ), partitioner.chType );
 
@@ -1721,15 +1679,15 @@ void EncCu::xCheckRDCostIntra( CodingStructure *&tempCS, CodingStructure *&bestC
   cu.mmvdSkip         = false;
   cu.predMode         = MODE_INTRA;
   cu.chromaQpAdj      = m_cuChromaQpOffsetIdxPlus1;
-  cu.qp               = encTestMode.qp;
+  cu.qp               = qp;
   cu.ispMode          = NOT_INTRA_SUBPARTITIONS;
   cu.initPuData();
 
   m_cIntraSearch.m_ispTestedModes[0].init(0, 0, 1);
   if (m_pcEncCfg->m_FastIntraTools)
   {
-    m_modeCtrl.comprCUCtx->intraWasTested = false;
-    m_cIntraSearch.m_ispTestedModes[0].relatedCuIsValid = m_modeCtrl.comprCUCtx->relatedCuIsValid;
+    m_cuCtx->intraWasTested = false;
+    m_cIntraSearch.m_ispTestedModes[0].relatedCuIsValid = m_cuCtx->relatedCU->relatedCuIsValid;
     if (!bestCS->cus.empty())
     {
       if ((bestCS->cus[0]->mergeFlag || bestCS->cus[0]->imv || bestCS->cus[0]->affine) && (!bestCS->cus[0]->ciip))
@@ -1756,7 +1714,7 @@ void EncCu::xCheckRDCostIntra( CodingStructure *&tempCS, CodingStructure *&bestC
     }
   }
 
-  tempCS->interHad    = m_modeCtrl.comprCUCtx->interHad;
+  tempCS->interHad    = m_cuCtx->interHad;
   double maxCostAllowedForChroma = MAX_DOUBLE;
   if( isLuma( partitioner.chType ) )
   {
@@ -1772,7 +1730,7 @@ void EncCu::xCheckRDCostIntra( CodingStructure *&tempCS, CodingStructure *&bestC
     {
       if (m_cIntraSearch.m_ispTestedModes[0].intraWasTested)
       {
-        m_modeCtrl.comprCUCtx->intraWasTested = m_cIntraSearch.m_ispTestedModes[0].intraWasTested;
+        m_cuCtx->intraWasTested = m_cIntraSearch.m_ispTestedModes[0].intraWasTested;
       }
     }
 
@@ -1781,7 +1739,7 @@ void EncCu::xCheckRDCostIntra( CodingStructure *&tempCS, CodingStructure *&bestC
       tempCS->lumaCost = m_cRdCost.calcRdCost( tempCS->fracBits, tempCS->dist );
       // Without EDO the luma cost is a lower bound of the final cost (chroma and the CU's remaining bits only add to
       // it): a test whose luma cost already reaches the best cost cannot win, so its chroma and tail are skipped.
-      // With EDO the winner test adds both CUs' deblocking offsets (EncModeCtrl::useModeResult), which still lets
+      // With EDO the winner test adds both CUs' deblocking offsets (EncCu::xCheckBestMode), which still lets
       // some of these tests win, so the full test stays there.
       if( !m_EDO && bestCS && bestCS->cost < MAX_DOUBLE && tempCS->lumaCost >= bestCS->cost )
       {
@@ -1792,7 +1750,7 @@ void EncCu::xCheckRDCostIntra( CodingStructure *&tempCS, CodingStructure *&bestC
     if (m_pcEncCfg->m_usePbIntraFast && tempCS->dist == MAX_DISTORTION && tempCS->interHad == 0)
     {
       // JEM assumes only perfect reconstructions can from now on beat the inter mode
-      m_modeCtrl.comprCUCtx->interHad = 0;
+      m_cuCtx->interHad = 0;
       return;
     }
   }
@@ -1855,7 +1813,7 @@ void EncCu::xCheckRDCostIntra( CodingStructure *&tempCS, CodingStructure *&bestC
   }
 
   DTRACE_MODE_COST(*tempCS, m_cRdCost.getLambda(true));
-  xCheckBestMode(tempCS, bestCS, partitioner, encTestMode, m_EDO);
+  xCheckBestMode(tempCS, bestCS, partitioner, m_EDO);
 
   STAT_COUNT_CU_MODES( partitioner.chType == CH_L, g_cuCounters1D[CU_MODES_TESTED][0][!tempCS->slice->isIntra() + tempCS->slice->depth] );
   STAT_COUNT_CU_MODES( partitioner.chType == CH_L && !tempCS->slice->isIntra(), g_cuCounters2D[CU_MODES_TESTED][Log2( tempCS->area.lheight() )][Log2( tempCS->area.lwidth() )] );
@@ -1932,7 +1890,7 @@ void EncCu::xCheckDQP( CodingStructure& cs, Partitioner& partitioner, bool bKeep
   }
 }
 
-CodingUnit *EncCu::getCuForInterPrediction( CodingStructure *cs, const EncTestMode& encTestMode )
+CodingUnit *EncCu::getCuForInterPrediction( CodingStructure *cs, const int qp )
 {
   CodingUnit *cu = cs->getCU( CH_L, TREE_D );
 
@@ -1951,7 +1909,7 @@ CodingUnit *EncCu::getCuForInterPrediction( CodingStructure *cs, const EncTestMo
   cu->geo         = false;
   cu->predMode    = MODE_INTER;
   cu->chromaQpAdj = m_cuChromaQpOffsetIdxPlus1;
-  cu->qp          = encTestMode.qp;
+  cu->qp          = qp;
   cu->affine      = false;
   cu->multiRefIdx = 0;
   cu->mipFlag     = false;
@@ -1967,13 +1925,13 @@ int getDmvrMvdNum( const CodingUnit &cu )
   return dx * dy;
 }
 
-void EncCu::xCheckRDCostUnifiedMerge( CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, EncTestMode &encTestMode )
+void EncCu::xCheckRDCostUnifiedMerge( CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, int qp )
 {
   const Slice &slice = *tempCS->slice;
 
   CHECK( slice.sliceType == VVENC_I_SLICE, "Merge modes not available for I-slices" );
 
-  tempCS->initStructData( encTestMode.qp );
+  tempCS->initStructData( qp );
 
   MergeCtx          mergeCtx, gpmMergeCtx;
   AffineMergeCtx    affineMergeCtx;
@@ -1988,7 +1946,7 @@ void EncCu::xCheckRDCostUnifiedMerge( CodingStructure *&tempCS, CodingStructure 
 
   m_mergeBestSATDCost = MAX_DOUBLE;
 
-  CodingUnit *cu = getCuForInterPrediction( tempCS, encTestMode );
+  CodingUnit *cu = getCuForInterPrediction( tempCS, qp );
   partitioner.setCUData            ( *cu );
   CU::getInterMergeCandidates      ( *cu, mergeCtx, 0 );
   if( sps.MMVD )
@@ -2023,7 +1981,7 @@ void EncCu::xCheckRDCostUnifiedMerge( CodingStructure *&tempCS, CodingStructure 
   int numMergeSatdCand = std::min( bestCS->area.lumaSize().area() >= 64 ? m_pcEncCfg->m_mergeRdCandQuotaRegular : m_pcEncCfg->m_mergeRdCandQuotaRegularSmallBlk, mergeCtx.numValidMergeCand );
 
   bool isCiipEnabled  = sps.CIIP && bestCS->area.lumaSize().area() >= 64 && bestCS->area.lumaSize().maxDim() < MAX_CU_SIZE;
-       isCiipEnabled &= m_pcEncCfg->m_CIIP <= 1 || !m_modeCtrl.getBlkInfo( tempCS->area ).isSkip; //5
+       isCiipEnabled &= m_pcEncCfg->m_CIIP <= 1 || !m_cuCtx->relatedCU->isSkip; //5
 
   if( isCiipEnabled )
   {
@@ -2059,7 +2017,7 @@ void EncCu::xCheckRDCostUnifiedMerge( CodingStructure *&tempCS, CodingStructure 
   // until the RD pass below, only xCalcPuMeBits codes, and only merge contexts: save and restore those, not the store
   xRestoreStartCtx();
   const TempCtx ctxStart   ( m_CtxCache, SubCtx( Ctx::MergeData, m_CABACEstimator->getCtx() ) );
-  const DFunc   dfunc      = encTestMode.lossless ? DF_SAD : ( m_pcEncCfg->m_fastHad ? DF_HAD_fast : DF_HAD );
+  const DFunc   dfunc      = m_pcEncCfg->m_fastHad ? DF_HAD_fast : DF_HAD;
   DistParam     distParam  = m_cRdCost.setDistParam( tempCS->getOrgBuf().Y(), tempCS->getOrgBuf().Y(), sps.bitDepths[CH_L], dfunc );
   m_uiSadBestForQPA        = MAX_DISTORTION;
 
@@ -2076,7 +2034,7 @@ void EncCu::xCheckRDCostUnifiedMerge( CodingStructure *&tempCS, CodingStructure 
     // With MMVD 1 most MMVD candidates are dropped: their SATD may stop once the cost reaches the drop threshold. Not with
     // fast MMVD (MMVD > 1), which costs mostly the candidates near the best offset's cost, so almost none could stop; not the
     // lossless SAD; not below 512 samples, where the HAD has too few rows of tiles to pay for the check.
-    const bool useStop = m_pcEncCfg->m_MMVD == 1 && !encTestMode.lossless && cu->lwidth() * cu->lheight() >= 512;
+    const bool useStop = m_pcEncCfg->m_MMVD == 1 && cu->lwidth() * cu->lheight() >= 512;
     DistParam  stopDistParam;
     if( useStop )
     {
@@ -2123,7 +2081,7 @@ void EncCu::xCheckRDCostUnifiedMerge( CodingStructure *&tempCS, CodingStructure 
     if( pumpReducQP != 0 ) // subtract QP offset, reduces Intra-period pumping or overcoding
     {
       const int minQP = BitAllocation::getMinAdaptedQP( &slice, m_pcEncCfg );
-      encTestMode.qp = Clip3( minQP, MAX_QP, encTestMode.qp - pumpReducQP );
+      qp = Clip3( minQP, MAX_QP, qp - pumpReducQP );
       tempCS->currQP[partitioner.chType] = tempCS->baseQP =
       bestCS->currQP[partitioner.chType] = bestCS->baseQP = Clip3( minQP, MAX_QP, tempCS->baseQP - pumpReducQP );
 
@@ -2145,7 +2103,7 @@ void EncCu::xCheckRDCostUnifiedMerge( CodingStructure *&tempCS, CodingStructure 
   }
 
   // 2. Pass: RD checking 
-  tempCS->initStructData( encTestMode.qp );
+  tempCS->initStructData( qp );
   m_CABACEstimator->getCtx() = SubCtx( Ctx::MergeData, ctxStart );
 
   double bestEndCost                            =   MAX_DOUBLE;
@@ -2199,13 +2157,13 @@ void EncCu::xCheckRDCostUnifiedMerge( CodingStructure *&tempCS, CodingStructure 
         {
           if( !geoChromaReady[mergeCand] )
           {
-            generateGeoCandChroma( tempCS, partitioner, encTestMode, gpmMergeCtx, mergeCand, geoBuffer[mergeCand] );
+            generateGeoCandChroma( tempCS, partitioner, qp, gpmMergeCtx, mergeCand, geoBuffer[mergeCand] );
             geoChromaReady[mergeCand] = true;
           }
         }
       }
 
-      cu = getCuForInterPrediction( tempCS, encTestMode );
+      cu = getCuForInterPrediction( tempCS, qp );
       partitioner.setCUData( *cu );
       const bool resetCiip2Regular = mergeItem->exportMergeInfo( *cu, forceNoResidual, gpmMergeCtx );
 
@@ -2268,7 +2226,7 @@ void EncCu::xCheckRDCostUnifiedMerge( CodingStructure *&tempCS, CodingStructure 
         isRegularTestedAsSkip[mergeItem->mergeIdx] = true;
       }
 
-      xEncodeInterResidual( tempCS, bestCS, partitioner, encTestMode, noResidualPass, noResidualPass == 0 ? &mergeItem->noResidual : nullptr );
+      xEncodeInterResidual( tempCS, bestCS, partitioner, qp, false, noResidualPass, noResidualPass == 0 ? &mergeItem->noResidual : nullptr );
 
       if( m_pcEncCfg->m_useFastMrg >= 2 )
       {
@@ -2293,7 +2251,7 @@ void EncCu::xCheckRDCostUnifiedMerge( CodingStructure *&tempCS, CodingStructure 
         bestIsSkip = !bestCS->cus.empty() && bestCS->getCU( partitioner.chType, partitioner.treeType )->rootCbf == 0;
       }
 
-      tempCS->initStructData( encTestMode.qp );
+      tempCS->initStructData( qp );
     }   // end loop mrgHadIdx
   }
 }
@@ -2313,15 +2271,15 @@ unsigned int EncCu::updateRdCheckingNum( MergeItemList &mergeItemList, double th
 }
 
 // The CU used here has the state the RD loop's own CU starts from, which clearing the structure brings back.
-void EncCu::generateGeoCandChroma( CodingStructure* tempCS, Partitioner& partitioner, const EncTestMode& encTestMode, const MergeCtx& gpmMergeCtx, int mergeCand, PelUnitBuf& geoBuffer )
+void EncCu::generateGeoCandChroma( CodingStructure* tempCS, Partitioner& partitioner, const int qp, const MergeCtx& gpmMergeCtx, int mergeCand, PelUnitBuf& geoBuffer )
 {
-  CodingUnit* cu = getCuForInterPrediction( tempCS, encTestMode );
+  CodingUnit* cu = getCuForInterPrediction( tempCS, qp );
   partitioner.setCUData( *cu );
   cu->geo = true;
   gpmMergeCtx.setMergeInfo( *cu, mergeCand );
   cu->mcControl = CodingUnit::MCC_NO_LUMA;
   m_cInterSearch.motionCompensation( *cu, geoBuffer, REF_PIC_LIST_X );
-  tempCS->initStructData( encTestMode.qp );
+  tempCS->initStructData( qp );
 }
 
 // The prediction of a regular merge candidate, with the DMVR refinement where its conditions are met; for the components
@@ -3126,7 +3084,7 @@ double EncCu::calcLumaCost4MergePrediction( const TempCtx &ctxStart, const PelUn
 
 //////////////////////////////////////////////////////////////////////////////////////////////
 // ibc merge/skip mode check
-void EncCu::xCheckRDCostIBCModeMerge2Nx2N(CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& partitioner, const EncTestMode& encTestMode)
+void EncCu::xCheckRDCostIBCModeMerge2Nx2N(CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& partitioner, const int qp)
 {
   assert(partitioner.chType != CH_C); // chroma IBC is derived
   if (tempCS->area.lwidth() == 128 || tempCS->area.lheight() == 128) // disable IBC mode larger than 64x64
@@ -3144,7 +3102,7 @@ void EncCu::xCheckRDCostIBCModeMerge2Nx2N(CodingStructure*& tempCS, CodingStruct
 
   const SPS& sps = *tempCS->sps;
 
-  tempCS->initStructData(encTestMode.qp);
+  tempCS->initStructData(qp);
   MergeCtx mergeCtx;
 
   {
@@ -3189,7 +3147,7 @@ void EncCu::xCheckRDCostIBCModeMerge2Nx2N(CodingStructure*& tempCS, CodingStruct
     cu.skip = false;
     cu.predMode = MODE_IBC;
     cu.chromaQpAdj = m_cuChromaQpOffsetIdxPlus1;
-    cu.qp = encTestMode.qp;
+    cu.qp = qp;
     cu.mmvdSkip = false;
     cu.geo = false;
     DistParam distParam;
@@ -3259,11 +3217,11 @@ void EncCu::xCheckRDCostIBCModeMerge2Nx2N(CodingStructure*& tempCS, CodingStruct
       tempCS->fracBits = 0;
       tempCS->cost = MAX_DOUBLE;
       tempCS->costDbOffset = 0;
-      tempCS->initStructData(encTestMode.qp);
+      tempCS->initStructData(qp);
       return;
     }
 
-    tempCS->initStructData(encTestMode.qp);
+    tempCS->initStructData(qp);
   }
   //}
 
@@ -3291,7 +3249,7 @@ void EncCu::xCheckRDCostIBCModeMerge2Nx2N(CodingStructure*& tempCS, CodingStruct
             cu.skip = false;
             cu.predMode = MODE_IBC;
             cu.chromaQpAdj = m_cuChromaQpOffsetIdxPlus1;
-            cu.qp = encTestMode.qp;
+            cu.qp = qp;
             cu.sbtInfo = 0;
             cu.initPuData();
             cu.intraDir[0] = DC_IDX; // set intra pred for ibc block
@@ -3314,9 +3272,9 @@ void EncCu::xCheckRDCostIBCModeMerge2Nx2N(CodingStructure*& tempCS, CodingStruct
             cu.mcControl = 0;
             xEncodeDontSplit(*tempCS, partitioner);
             xCheckDQP(*tempCS, partitioner);
-            xCheckBestMode(tempCS, bestCS, partitioner, encTestMode);
+            xCheckBestMode(tempCS, bestCS, partitioner);
 
-            tempCS->initStructData(encTestMode.qp);
+            tempCS->initStructData(qp);
           }
 
           if (m_pcEncCfg->m_useFastDecisionForMerge && !bestIsSkip)
@@ -3333,7 +3291,7 @@ void EncCu::xCheckRDCostIBCModeMerge2Nx2N(CodingStructure*& tempCS, CodingStruct
 }
 
 void EncCu::xCheckRDCostIBCMode(CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& partitioner,
-  const EncTestMode& encTestMode)
+  const int qp)
 {
   if (tempCS->area.lwidth() == 128 || tempCS->area.lheight() == 128)   // disable IBC mode larger than 64x64
   {
@@ -3347,7 +3305,7 @@ void EncCu::xCheckRDCostIBCMode(CodingStructure*& tempCS, CodingStructure*& best
     }
   }
 
-  tempCS->initStructData(encTestMode.qp);
+  tempCS->initStructData(qp);
 
   CodingUnit& cu = tempCS->addCU(CS::getArea(*tempCS, tempCS->area, partitioner.chType, partitioner.treeType), partitioner.chType);
 
@@ -3357,7 +3315,7 @@ void EncCu::xCheckRDCostIBCMode(CodingStructure*& tempCS, CodingStructure*& best
   cu.skip = false;
   cu.predMode = MODE_IBC;
   cu.chromaQpAdj = m_cuChromaQpOffsetIdxPlus1;
-  cu.qp = encTestMode.qp;
+  cu.qp = qp;
   cu.initPuData();
   cu.imv = IMV_OFF;
   cu.sbtInfo = 0;
@@ -3385,7 +3343,7 @@ void EncCu::xCheckRDCostIBCMode(CodingStructure*& tempCS, CodingStructure*& best
 
     xEncodeDontSplit(*tempCS, partitioner);
     xCheckDQP(*tempCS, partitioner);
-    xCheckBestMode(tempCS, bestCS, partitioner, encTestMode);
+    xCheckBestMode(tempCS, bestCS, partitioner);
   } // bValid
   else
   {
@@ -3396,10 +3354,10 @@ void EncCu::xCheckRDCostIBCMode(CodingStructure*& tempCS, CodingStructure*& best
   }
 }
 
-void EncCu::xCheckRDCostInter( CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, const EncTestMode& encTestMode )
+void EncCu::xCheckRDCostInter( CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, const int qp )
 {
   PROFILER_SCOPE_AND_STAGE_EXT( 1, _TPROF, P_INTER_MVD, tempCS, partitioner.chType );
-  tempCS->initStructData( encTestMode.qp );
+  tempCS->initStructData( qp );
 
   m_cInterSearch.setAffineModeSelected( false );
 
@@ -3419,8 +3377,8 @@ void EncCu::xCheckRDCostInter( CodingStructure *&tempCS, CodingStructure *&bestC
   {
     if( m_pcEncCfg->m_BCW == 2 )
     {
-      bool isBestInter   = m_modeCtrl.getBlkInfo( bestCS->area ).isInter;
-      uint8_t bestBcwIdx = m_modeCtrl.getBlkInfo( bestCS->area).BcwIdx;
+      bool isBestInter   = m_cuCtx->relatedCU->isInter;
+      uint8_t bestBcwIdx = m_cuCtx->relatedCU->BcwIdx;
 
       if( isBestInter && g_BcwSearchOrder[bcwLoopIdx] != BCW_DEFAULT && g_BcwSearchOrder[bcwLoopIdx] != bestBcwIdx )
       {
@@ -3445,7 +3403,7 @@ void EncCu::xCheckRDCostInter( CodingStructure *&tempCS, CodingStructure *&bestC
     cu.mmvdSkip         = false;
     cu.predMode         = MODE_INTER;
     cu.chromaQpAdj      = m_cuChromaQpOffsetIdxPlus1;
-    cu.qp               = encTestMode.qp;
+    cu.qp               = qp;
     cu.initPuData();
 
     cu.BcwIdx = g_BcwSearchOrder[bcwLoopIdx];
@@ -3456,7 +3414,7 @@ void EncCu::xCheckRDCostInter( CodingStructure *&tempCS, CodingStructure *&bestC
     StopInterRes &= bestCS->slice->TLayer > (m_pcEncCfg->m_maxTLayer - (m_pcEncCfg->m_FastInferMerge & 7));
     double bestCostInter = StopInterRes ? m_mergeBestSATDCost : MAX_DOUBLE;
 
-    bool stopTest = m_cInterSearch.predInterSearch(cu, partitioner, bestCostInter);
+    bool stopTest = m_cInterSearch.predInterSearch(cu, partitioner, bestCostInter, m_cuCtx->bestCU);
 
     if (StopInterRes && (bestCostInter != m_mergeBestSATDCost))
     {
@@ -3475,24 +3433,24 @@ void EncCu::xCheckRDCostInter( CodingStructure *&tempCS, CodingStructure *&bestC
     
     if( stopTest )
     {
-      tempCS->initStructData(encTestMode.qp);
+      tempCS->initStructData(qp);
       continue;
     }
 
     CHECK(!(testBcw || (!testBcw && bcwIdx == BCW_DEFAULT)), " !( bTestBcw || (!bTestBcw && bcwIdx == BCW_DEFAULT ) )");
     if( !testBcw )
     {
-      m_modeCtrl.noteMotionSearchMvd( cu );   // FastAMVR: the MVDs found with equal weights
+      xNoteMotionSearchMvd( cu );   // FastAMVR: the MVDs found with equal weights
     }
         
-    xEncodeInterResidual(tempCS, bestCS, partitioner, encTestMode, 0, 0, &equBcwCost);
+    xEncodeInterResidual(tempCS, bestCS, partitioner, qp, true, 0, 0, &equBcwCost);
     
     if( bcwIdx == BCW_DEFAULT )
     {
       m_cInterSearch.setAffineModeSelected( bestCS->cus.front()->affine && !bestCS->cus.front()->mergeFlag );
     }
 
-    tempCS->initStructData(encTestMode.qp);
+    tempCS->initStructData(qp);
   
     double skipTH = MAX_DOUBLE;
     skipTH = (m_pcEncCfg->m_BCW == 2 ? 1.05 : MAX_DOUBLE);
@@ -3514,7 +3472,7 @@ void EncCu::xCheckRDCostInter( CodingStructure *&tempCS, CodingStructure *&bestC
   STAT_COUNT_CU_MODES( partitioner.chType == CH_L && !tempCS->slice->isIntra(), g_cuCounters2D[CU_MODES_TESTED][Log2( tempCS->area.lheight() )][Log2( tempCS->area.lwidth() )] );
 }
 
-void EncCu::xCheckRDCostInterIMV(CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, const EncTestMode& encTestMode)
+void EncCu::xCheckRDCostInterIMV(CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, const int qp)
 {
   PROFILER_SCOPE_AND_STAGE_EXT( 1, _TPROF, P_INTER_MVD_IMV, tempCS, partitioner.chType );
   bool Test_AMVR = m_pcEncCfg->m_AMVRspeed ? true: false;
@@ -3532,7 +3490,7 @@ void EncCu::xCheckRDCostInterIMV(CodingStructure *&tempCS, CodingStructure *&bes
   if( Test_AMVR )
   {
     double Fpel_cost    = m_pcEncCfg->m_AMVRspeed == 1 ? MAX_DOUBLE*0.5 : MAX_DOUBLE;
-    double costCurStart = m_pcEncCfg->m_AMVRspeed == 1 ? m_modeCtrl.comprCUCtx->bestCostNoImv : bestCS->cost;
+    double costCurStart = m_pcEncCfg->m_AMVRspeed == 1 ? m_cuCtx->bestCostNoImv : bestCS->cost;
     double costCur      = MAX_DOUBLE;
     double bestCostIMV  = MAX_DOUBLE;
 
@@ -3566,8 +3524,8 @@ void EncCu::xCheckRDCostInterIMV(CodingStructure *&tempCS, CodingStructure *&bes
       {
         if( m_pcEncCfg->m_BCW == 2 )
         {
-          bool isBestInter   = m_modeCtrl.getBlkInfo( bestCS->area ).isInter;
-          uint8_t bestBcwIdx = m_modeCtrl.getBlkInfo( bestCS->area).BcwIdx;
+          bool isBestInter   = m_cuCtx->relatedCU->isInter;
+          uint8_t bestBcwIdx = m_cuCtx->relatedCU->BcwIdx;
 
           if( isBestInter && g_BcwSearchOrder[bcwLoopIdx] != BCW_DEFAULT && g_BcwSearchOrder[bcwLoopIdx] != bestBcwIdx )
           {
@@ -3610,7 +3568,7 @@ void EncCu::xCheckRDCostInterIMV(CodingStructure *&tempCS, CodingStructure *&bes
           {
             continue;
           }
-          if( i == IMV_4PEL && m_modeCtrl.skips4PelAmvr() )   // FastAMVR: MVDs too small for 4-sample precision
+          if( i == IMV_4PEL && xSkips4PelAmvr() )   // FastAMVR: MVDs too small for 4-sample precision
           {
             continue;
           }
@@ -3638,7 +3596,7 @@ void EncCu::xCheckRDCostInterIMV(CodingStructure *&tempCS, CodingStructure *&bes
             Do_Search = true;
           }
         }
-        tempCS->initStructData(encTestMode.qp);
+        tempCS->initStructData(qp);
 
         if (!Do_Search)
         {
@@ -3657,7 +3615,7 @@ void EncCu::xCheckRDCostInterIMV(CodingStructure *&tempCS, CodingStructure *&bes
           cu.mmvdSkip = false;
           cu.predMode = MODE_INTER;
           cu.chromaQpAdj = m_cuChromaQpOffsetIdxPlus1;
-          cu.qp = encTestMode.qp;
+          cu.qp = qp;
 
           cu.initPuData();
 
@@ -3670,7 +3628,7 @@ void EncCu::xCheckRDCostInterIMV(CodingStructure *&tempCS, CodingStructure *&bes
           cu.interDir = 10;
           
           double bestCostInter = MAX_DOUBLE;
-          m_cInterSearch.predInterSearch(cu, partitioner, bestCostInter);
+          m_cInterSearch.predInterSearch(cu, partitioner, bestCostInter, m_cuCtx->bestCU);
           
           if ( cu.interDir <= 3 )
           {
@@ -3736,7 +3694,7 @@ void EncCu::xCheckRDCostInterIMV(CodingStructure *&tempCS, CodingStructure *&bes
         }
         else
         {
-          xEncodeInterResidual(tempCS, bestCS, partitioner, encTestMode, 0, 0, &equBcwCost);
+          xEncodeInterResidual(tempCS, bestCS, partitioner, qp, false, 0, 0, &equBcwCost);
           costCur = tempCS->cost;
 
           if (i > IMV_FPEL)
@@ -3781,10 +3739,10 @@ void EncCu::xCheckRDCostInterIMV(CodingStructure *&tempCS, CodingStructure *&bes
       tempCS->fracBits = 0;
       tempCS->cost = MAX_DOUBLE;
 
-      xEncodeInterResidual(tempCS, bestCS, partitioner, encTestMode, 0, 0, NULL);
+      xEncodeInterResidual(tempCS, bestCS, partitioner, qp, false, 0, 0, NULL);
     }
 
-    tempCS->initStructData(encTestMode.qp);
+    tempCS->initStructData(qp);
   }
   STAT_COUNT_CU_MODES( partitioner.chType == CH_L, g_cuCounters1D[CU_MODES_TESTED][0][!tempCS->slice->isIntra() + tempCS->slice->depth] );
   STAT_COUNT_CU_MODES( partitioner.chType == CH_L && !tempCS->slice->isIntra(), g_cuCounters2D[CU_MODES_TESTED][Log2( tempCS->area.lheight() )][Log2( tempCS->area.lwidth() )] );
@@ -4034,13 +3992,18 @@ bool checkValidMvs( const CodingUnit& cu)
 }
 
 
-void EncCu::xEncodeInterResidual( CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, const EncTestMode& encTestMode, int residualPass, bool* bestHasNonResi, double* equBcwCost )
+// Notes what the inter result tempCS shows for the remaining modes and compares it with the best result
+void EncCu::xCheckBestInterMode( CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, const bool isMotionSearch )
 {
-  if( residualPass == 1 && encTestMode.lossless )
+  if( !tempCS->cus.empty() )
   {
-    return;
+    xNoteInterResult( *tempCS, isMotionSearch );
   }
+  xCheckBestMode( tempCS, bestCS, partitioner );
+}
 
+void EncCu::xEncodeInterResidual( CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, const int qp, const bool isMotionSearch, int residualPass, bool* bestHasNonResi, double* equBcwCost )
+{
   CodingUnit*            cu        = tempCS->getCU( partitioner.chType, partitioner.treeType );
   double   bestCostInternal        = MAX_DOUBLE;
 
@@ -4110,7 +4073,7 @@ void EncCu::xEncodeInterResidual( CodingStructure *&tempCS, CodingStructure *&be
     }
 
     DTRACE_MODE_COST( *tempCS, m_cRdCost.getLambda( true ) );
-    xCheckBestMode( tempCS, bestCS, partitioner, encTestMode );
+    xCheckBestInterMode( tempCS, bestCS, partitioner, isMotionSearch );
 
     STAT_COUNT_CU_MODES( partitioner.chType == CH_L, g_cuCounters1D[CU_RD_TESTS][0][!tempCS->slice->isIntra() + tempCS->slice->depth] );
     STAT_COUNT_CU_MODES( partitioner.chType == CH_L && !tempCS->slice->isIntra(), g_cuCounters2D[CU_RD_TESTS][Log2( tempCS->area.lheight() )][Log2( tempCS->area.lwidth() )] );
@@ -4197,7 +4160,7 @@ void EncCu::xEncodeInterResidual( CodingStructure *&tempCS, CodingStructure *&be
       }
       else if( !swapped )
       {
-        tempCS->initStructData( encTestMode.qp );
+        tempCS->initStructData( qp );
         tempCS->copyStructure( *bestCS, partitioner.chType, partitioner.treeType );
         tempCS->getPredBuf().copyFrom( bestCS->getPredBuf() );
         bestCost = bestCS->cost;
@@ -4247,7 +4210,7 @@ void EncCu::xEncodeInterResidual( CodingStructure *&tempCS, CodingStructure *&be
       }
 
       DTRACE_MODE_COST( *tempCS, m_cRdCost.getLambda( true ) );
-      xCheckBestMode( tempCS, bestCS, partitioner, encTestMode );
+      xCheckBestInterMode( tempCS, bestCS, partitioner, isMotionSearch );
       STAT_COUNT_CU_MODES( partitioner.chType == CH_L, g_cuCounters1D[CU_RD_TESTS][0][!tempCS->slice->isIntra() + tempCS->slice->depth] );
       STAT_COUNT_CU_MODES( partitioner.chType == CH_L && !tempCS->slice->isIntra(), g_cuCounters2D[CU_RD_TESTS][Log2( tempCS->area.lheight() )][Log2( tempCS->area.lwidth() )] );
     }
@@ -4260,12 +4223,12 @@ void EncCu::xEncodeInterResidual( CodingStructure *&tempCS, CodingStructure *&be
 
     if( histBestSbt == MAX_UCHAR && doPreAnalyzeResi && numRDOTried > 1 )
     {
-      auto& slsSbt = static_cast<CacheBlkInfoCtrl&>( m_modeCtrl );
+      auto& slsSbt = m_blkInfoCache;
       int slShift = 4 + std::min( Log2( cu->lwidth() ) + Log2( cu->lheight() ), 9 );
       slsSbt.saveBestSbt( cu->cs->area, (uint32_t)( curPuSse >> slShift ), currBestSbt );
     }
     
-    if( ETM_INTER_ME == encTestMode.type )
+    if( isMotionSearch )
     {
       if( equBcwCost != NULL )
       {
@@ -4313,9 +4276,7 @@ void EncCu::xEncodeDontSplit( CodingStructure &cs, Partitioner &partitioner )
 
 void EncCu::xReuseCachedResult( CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner )
 {
-  EncTestMode cachedMode;
-
-  if( ! m_modeCtrl.setCsFrom( *tempCS, cachedMode, partitioner ) )
+  if( ! m_bestEncCache.setCsFrom( *tempCS, partitioner ) )
   {
     THROW( "Should never happen!" );
   }
@@ -4350,7 +4311,11 @@ void EncCu::xReuseCachedResult( CodingStructure *&tempCS, CodingStructure *&best
 
   xEncodeDontSplit( *tempCS,         partitioner );
   xCheckDQP       ( *tempCS,         partitioner );
-  xCheckBestMode  (  tempCS, bestCS, partitioner, cachedMode, m_EDO );
+  if( CU::isInter( cu ) && tempCS->cus.size() == 1 )
+  {
+    m_cuCtx->nonSkipWasTested |= !cu.skip;   // as xNoteInterResult does for the inter mode that found the cached result
+  }
+  xCheckBestMode  (  tempCS, bestCS, partitioner, m_EDO );
 }
 
 uint64_t EncCu::xCalcPuMeBits( const CodingUnit &cu )
