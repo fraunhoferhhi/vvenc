@@ -215,29 +215,17 @@ InterSearch::~InterSearch()
   destroy();
 }
 
-// residual_coding, outside transform skip, changes only these contexts of its channel type and its transform skip flag. They lie back to
-// back (checked in InterSearch::init in debug builds).
-static CtxSet coeffCtxSpan()
+// copies the contexts a TU's residual of the channel type codes
+static void copyResidualCtx( Ctx& dst, const Ctx& src, const ChannelType chType )
 {
-  return CtxSet( Ctx::SigCoeffGroup[0].Offset, Ctx::LastY[1].Offset + Ctx::LastY[1].Size - Ctx::SigCoeffGroup[0].Offset );
-}
-
-static void saveCoeffCtx( Ctx& dst, const Ctx& src )
-{
-  dst = SubCtx( coeffCtxSpan(), src );
-  dst = SubCtx( Ctx::TransformSkipFlag, src );
+  for( const CtxSet& set : Ctx::residualCodingSets( chType ) )
+  {
+    dst = SubCtx( set, src );
+  }
 }
 
 void InterSearch::init( const VVEncCfg& encCfg, TrQuant* pTrQuant, RdCost* pRdCost, EncModeCtrl* pModeCtrl, CodingStructure **pSaveCS )
 {
-#if _DEBUG
-  for( const CtxSet* set : { &Ctx::SigCoeffGroup[1], &Ctx::SigFlag[0], &Ctx::SigFlag[1], &Ctx::SigFlag[2], &Ctx::SigFlag[3], &Ctx::SigFlag[4], &Ctx::SigFlag[5],
-                             &Ctx::ParFlag[0], &Ctx::ParFlag[1], &Ctx::GtxFlag[0], &Ctx::GtxFlag[1], &Ctx::GtxFlag[2], &Ctx::GtxFlag[3], &Ctx::LastX[0], &Ctx::LastX[1], &Ctx::LastY[0] } )
-  {
-    CHECKD( set->Offset < coeffCtxSpan().Offset || set->Offset + set->Size > coeffCtxSpan().Offset + coeffCtxSpan().Size, "a coefficient context lies outside the span" );
-  }
-#endif
-
   InterPrediction::init( pRdCost, encCfg.m_internChromaFormat, encCfg.m_CTUSize, encCfg.m_ifpLines );
   m_numBVs                       = 0;
   m_pcEncCfg                     = &encCfg;
@@ -4067,7 +4055,7 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
             bestLumaResiBits = resiBits;
             if( currDepth == 0 && !cu.sbtInfo && currAbsSum > 0 )
             {
-              saveCoeffCtx( m_tuLumaCtx, m_CABACEstimator->getCtx() );
+              copyResidualCtx( m_tuLumaCtx, m_CABACEstimator->getCtx(), CH_L );
             }
           }
           if (transformMode != (nNumTransformCands - 1))
@@ -4347,7 +4335,7 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
     m_tuResiBitsValid = reuseLumaBits;
     if( reuseLumaBits )
     {
-      saveCoeffCtx( m_tuChromaCtx, m_CABACEstimator->getCtx() );
+      copyResidualCtx( m_tuChromaCtx, m_CABACEstimator->getCtx(), CH_C );
     }
 
     csFull->fracBits += m_CABACEstimator->getEstFracBits();
@@ -4604,17 +4592,11 @@ void InterSearch::encodeResAndCalcRdInterCU(CodingStructure &cs, Partitioner &pa
       Ctx& ctx = m_CABACEstimator->getCtx();
       if( chromaCbf )
       {
-        ctx = SubCtx( coeffCtxSpan(), m_tuChromaCtx );
-        ctx = SubCtx( CtxSet( Ctx::TransformSkipFlag.Offset + 1, 1 ), m_tuChromaCtx );
+        copyResidualCtx( ctx, m_tuChromaCtx, CH_C );
       }
       if( TU::getCbf( firstTU, COMP_Y ) )
       {
-        // luma's sets: SigFlag and GtxFlag take turns between the channel types (luma at the even indices), the others are [ ChannelType ]
-        for( const CtxSet* set : { &Ctx::SigCoeffGroup[0], &Ctx::SigFlag[0], &Ctx::SigFlag[2], &Ctx::SigFlag[4], &Ctx::ParFlag[0], &Ctx::GtxFlag[0], &Ctx::GtxFlag[2], &Ctx::LastX[0], &Ctx::LastY[0] } )
-        {
-          ctx = SubCtx( *set, m_tuLumaCtx );
-        }
-        ctx = SubCtx( CtxSet( Ctx::TransformSkipFlag.Offset, 1 ), m_tuLumaCtx );
+        copyResidualCtx( ctx, m_tuLumaCtx, CH_L );
       }
     }
     else

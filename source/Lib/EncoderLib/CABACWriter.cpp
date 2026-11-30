@@ -2265,6 +2265,9 @@ void CABACWriter::residual_coding( const TransformUnit& tu, ComponentID compID, 
     return;
   }
 
+#if defined( _DEBUG )
+  const Ctx ctxBefore( getCtx() );
+#endif
   ts_flag            ( tu, compID );
 
   if( tu.mtsIdx[compID] == MTS_SKIP && !tu.cs->slice->tsResidualCodingDisabled )
@@ -2376,6 +2379,23 @@ void CABACWriter::residual_coding( const TransformUnit& tu, ComponentID compID, 
       cuCtx->violatesMtsCoeffConstraint = true;
     }
   }
+
+#if defined( _DEBUG )
+  {
+    // the encoder copies a residual's contexts as Ctx::residualCodingSets
+    Ctx expected( ctxBefore );
+    for( const CtxSet& set : Ctx::residualCodingSets( toChannelType( compID ) ) )
+    {
+      expected = SubCtx( set, getCtx() );
+    }
+    const CtxStore& exp = static_cast<const CtxStore&>( expected );
+    const CtxStore& cur = static_cast<const CtxStore&>( getCtx() );
+    for( unsigned i = 0; i < ContextSetCfg::NumberOfContexts; i++ )
+    {
+      CHECK( memcmp( &exp[i], &cur[i], sizeof( BinProbModel ) ), "residual_coding changed a context outside Ctx::residualCodingSets" );
+    }
+  }
+#endif
 }
 
 

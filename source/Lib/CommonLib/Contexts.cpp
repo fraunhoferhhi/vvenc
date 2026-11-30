@@ -955,6 +955,19 @@ Ctx::Ctx( const Ctx& ctx )
 {
 }
 
+const std::vector<CtxSet>& Ctx::residualCodingSets( const ChannelType chType )
+{
+  // SigFlag and GtxFlag take turns between the channel types (luma at the even indices), the others are [ ChannelType ]
+  static const std::vector<CtxSet> sets[MAX_NUM_CH] =
+  {
+    { SigCoeffGroup[CH_L], LastX[CH_L], LastY[CH_L], SigFlag[CH_L], SigFlag[CH_L + 2], SigFlag[CH_L + 4], ParFlag[CH_L],
+      GtxFlag[CH_L], GtxFlag[CH_L + 2], CtxSet( TransformSkipFlag.Offset + CH_L, 1 ) },
+    { SigCoeffGroup[CH_C], LastX[CH_C], LastY[CH_C], SigFlag[CH_C], SigFlag[CH_C + 2], SigFlag[CH_C + 4], ParFlag[CH_C],
+      GtxFlag[CH_C], GtxFlag[CH_C + 2], CtxSet( TransformSkipFlag.Offset + CH_C, 1 ) },
+  };
+  return sets[chType];
+}
+
 } // namespace vvenc
 
 //! \}
