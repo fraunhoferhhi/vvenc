@@ -4343,7 +4343,7 @@ double EncCu::xCalcDistortion(CodingStructure *&cur_CS, ChannelType chType, int 
   {
     if( cu.interDir & ( 1 << l ) )
     {
-      uiMvBits += RdCost::xGetExpGolombNumberOfBits( cu.mvd[l][0].hor >> mvdShift ) + RdCost::xGetExpGolombNumberOfBits( cu.mvd[l][0].ver >> mvdShift );
+      uiMvBits += RdCost::getMvdBits( cu.mvd[l][0], mvdShift );
     }
   }
   return (double(currDist1) + (double)m_cRdCost.getCost(uiMvBits));
