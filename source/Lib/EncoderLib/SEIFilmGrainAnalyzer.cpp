@@ -433,7 +433,7 @@ struct BlockStats
 };
 
 // Mean and standard deviation of a 16x16 block.
-BlockStats meanStdDev( const FgaRowKernels& k, const Plane& p, int x0, int y0 )
+BlockStats meanStdDev( const Plane& p, int x0, int y0 )
 {
   int64_t sum = 0, sumSq = 0;
   g_pelBufOP.sumAndSumSquares( p.row( y0 ) + x0, p.width, 16, 16, sum, sumSq );
@@ -451,14 +451,13 @@ static bool isFlatBlock( const FgaRowKernels& k, const Plane& mask, const Plane&
   {
     return false;
   }
-  stats = meanStdDev( k, denoised, x, y );
+  stats = meanStdDev( denoised, x, y );
   return 2 * stats.stddev < ( maxStrength >> 1 );
 }
 
 // The 16x16 blocks of a luma picture (whole blocks only, raster order, `columns` per row): per block its value when its
 // 256 samples are equal (256 * sumSq == sum^2), else -1; per 8-bit mean the number of blocks.
-static std::vector<int> constantBlockValues( const FgaRowKernels& k, const CPelBuf& luma, int bitDepth, int& columns,
-                                             std::vector<int>& blocksAtLevel )
+static std::vector<int> constantBlockValues( const CPelBuf& luma, int bitDepth, int& columns, std::vector<int>& blocksAtLevel )
 {
   constexpr int N = 16;
   columns = (int) luma.width / N;
@@ -481,11 +480,11 @@ static std::vector<int> constantBlockValues( const FgaRowKernels& k, const CPelB
 
 // The grain-free plateaus of a luma picture (see PLATEAU_MIN_BLOCKS): the qualifying values, at most MAX_PLATEAUS, most
 // constant blocks first (ties: the lower value).
-static std::vector<int> findPlateaus( const FgaRowKernels& k, const CPelBuf& luma, int bitDepth )
+static std::vector<int> findPlateaus( const CPelBuf& luma, int bitDepth )
 {
   int columns = 0;
   std::vector<int> blocksAtLevel;
-  const std::vector<int> values = constantBlockValues( k, luma, bitDepth, columns, blocksAtLevel );
+  const std::vector<int> values = constantBlockValues( luma, bitDepth, columns, blocksAtLevel );
   const int numBlocks = (int) values.size(), shift = bitDepth - BIT_DEPTH_8;
 
   // per value: its constant blocks, and those of them with a constant block of the same value beside, above or below
@@ -536,7 +535,7 @@ static std::vector<int> findPlateaus( const FgaRowKernels& k, const CPelBuf& lum
 }
 
 // Energy of the high frequencies (REPEATED_GRAIN_MIN_FREQ) of the 16x16 DCT of a block.
-static double highFrequencyEnergy( const FgaRowKernels& k, const Pel* src, int stride, int bitDepth )
+static double highFrequencyEnergy( const Pel* src, int stride, int bitDepth )
 {
   constexpr int N = 16;   // fgaSquaredDct16's block size
   double spectrum[ N * N ] = {};
@@ -1267,7 +1266,7 @@ void FGAnalyzer::estimateGrainParameters( const CPelUnitBuf& orig, const CPelUni
   m_plateaus.clear();
   if( m_improved && m_doAnalysis[ COMP_Y ] )   // --fga 1 stays the VTM analysis
   {
-    m_plateaus = findPlateaus( m_kernels, orig.get( COMP_Y ), m_bitDepths[ CH_L ] );
+    m_plateaus = findPlateaus( orig.get( COMP_Y ), m_bitDepths[ CH_L ] );
   }
   for( int c = 0; c < numComp; c++ )
   {
@@ -1356,8 +1355,8 @@ bool FGAnalyzer::markMotionFailures( ComponentID compId )
       {
         continue;
       }
-      const double temporal = meanStdDev( m_kernels, m_grain[ compId ], x, y ).stddev;
-      const double spatial  = std::max( meanStdDev( m_kernels, m_scratch.spatial, x, y ).stddev, minSpatial );
+      const double temporal = meanStdDev( m_grain[ compId ], x, y ).stddev;
+      const double spatial  = std::max( meanStdDev( m_scratch.spatial, x, y ).stddev, minSpatial );
       numFlat++;
       if( temporal * temporal > MOTION_FAILURE_RATIO * m_grainWeight * spatial * spatial )
       {
@@ -1399,7 +1398,7 @@ void FGAnalyzer::measureFineDetail( ComponentID compId, const Plane& spatialGrai
           original[ j * BLOCK_SIZE + i ] = (Pel) ( rd[ i ] - rs[ i ] );
         }
       }
-      energy[ ( y / BLOCK_SIZE ) * blocksX + x / BLOCK_SIZE ] = highFrequencyEnergy( m_kernels, original, BLOCK_SIZE, bitDepth );
+      energy[ ( y / BLOCK_SIZE ) * blocksX + x / BLOCK_SIZE ] = highFrequencyEnergy( original, BLOCK_SIZE, bitDepth );
     }
   }
 }
@@ -1461,7 +1460,7 @@ void FGAnalyzer::addSmoothBlockPoints( ComponentID compId, std::vector<int>& mea
   {
     for( int x = 0; x + BLOCK_SIZE <= denoised.width; x += BLOCK_SIZE )
     {
-      const int mean = meanStdDev( m_kernels, denoised, x, y ).mean;
+      const int mean = meanStdDev( denoised, x, y ).mean;
       blockMeans   [ mean >> binShift ].push_back( mean );
       blockEnergies[ mean >> binShift ].push_back( m_fineEnergy[ compId ][ ( y / BLOCK_SIZE ) * blocksX + x / BLOCK_SIZE ] );
     }
@@ -1551,7 +1550,7 @@ void FGAnalyzer::measureRepeatedGrain( ComponentID compId )
       {
         continue;
       }
-      const double residualEnergy = highFrequencyEnergy( m_kernels, residual.row( y ) + x, residual.width, bitDepth );
+      const double residualEnergy = highFrequencyEnergy( residual.row( y ) + x, residual.width, bitDepth );
       if( residualEnergy > 0.0 )
       {
         const double originalEnergy = m_fineEnergy[ compId ][ ( y / BLOCK_SIZE ) * blocksX + x / BLOCK_SIZE ];
@@ -1666,7 +1665,7 @@ void FGAnalyzer::estimateComponent( ComponentID compId )
       // the residual's weight, less the grain it misses because it repeats (measureRepeatedGrain)
       const int    bin    = picStats.mean >> ( bitDepth - REPEATED_GRAIN_BIN_BITS );
       const double weight = m_grainWeight / m_repeatedGrainRatio[ compId ][ bin ];
-      blocks.push_back( { x, y, picStats.mean, meanStdDev( m_kernels, grain, x, y ).stddev / std::sqrt( weight ), weight } );
+      blocks.push_back( { x, y, picStats.mean, meanStdDev( grain, x, y ).stddev / std::sqrt( weight ), weight } );
     }
   }
 
