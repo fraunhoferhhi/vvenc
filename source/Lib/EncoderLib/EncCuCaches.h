@@ -39,7 +39,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 
 ------------------------------------------------------------------------------------------- */
-/** \file     EncModeCtrl.h
+/** \file     EncCuCaches.h
     \brief    Caches and per-CU-level state that steer the mode decisions of EncCu
 */
 

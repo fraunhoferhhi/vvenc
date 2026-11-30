@@ -49,7 +49,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CABACWriter.h"
 #include "IntraSearch.h"
 #include "InterSearch.h"
-#include "EncModeCtrl.h"
+#include "EncCuCaches.h"
 #include "RateCtrl.h"
 #include "CommonLib/CommonDef.h"
 #include "CommonLib/Unit.h"
@@ -294,7 +294,7 @@ private:
   LoopFilter            m_cLoopFilter;
 
   CABACWriter*          m_CABACEstimator;
-  // mode control: the caches and the state of every CU level, which steer the mode decisions (EncModeCtrl.cpp)
+  // mode control: the caches and the state of every CU level, which steer the mode decisions (EncCuCaches.h)
   CacheBlkInfoCtrl      m_blkInfoCache;
   BestEncInfoCache      m_bestEncCache;
   static_vector<ComprCUCtx, ( MAX_CU_DEPTH << 2 )>
@@ -381,7 +381,7 @@ private:
   void xSetStartCtx           ();
   void xEndPendingCtx         ();
 
-  // mode control (EncModeCtrl.cpp): which modes and splits are tested, from what the tests of the CU found so far
+  // mode control (EncCuCaches.h): which modes and splits are tested, from what the tests of the CU found so far
   void xInitModeCtrlCTU       ( const Slice& slice );
   // cuLeft / cuAbove: the restricted left and above neighbours of the CU (DeriveCtx::determineNeighborCus)
   void xInitCULevel           ( Partitioner& pm, const CodingStructure& cs, CodedCUInfo& relatedCU, const CodingUnit* cuLeft, const CodingUnit* cuAbove );

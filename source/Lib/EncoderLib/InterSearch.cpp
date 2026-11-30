@@ -46,7 +46,7 @@ POSSIBILITY OF SUCH DAMAGE.
  */
 
 #include "InterSearch.h"
-#include "EncModeCtrl.h"
+#include "EncCuCaches.h"
 #include "EncLib.h"
 #include "CommonLib/CommonDef.h"
 #include "CommonLib/Rom.h"

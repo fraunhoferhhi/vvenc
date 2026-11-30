@@ -49,7 +49,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "EncLib.h"
 #include "Analyze.h"
 #include "EncPicture.h"
-#include "EncModeCtrl.h"
+#include "EncCuCaches.h"
 #include "BitAllocation.h"
 #include "EncStage.h"
 
@@ -736,6 +736,704 @@ void EncCu::xCheckPendingCtxUnused() const
   }
 }
 #endif
+
+//////////////////////////////////////////////////////////////////////////
+// EncCu - mode control: the per-CU-level state (ComprCUCtx) and the decisions which modes and splits are tested
+//////////////////////////////////////////////////////////////////////////
+
+// FastAMVR: where the motion search with quarter-sample MVDs and equal weights shows that AMVR cannot pay
+static constexpr double   AMVR_ME_BEHIND_RATIO  = 1.1;   // it costs more than this times the best mode: a merge mode or intra is far ahead of any searched motion
+static constexpr int      AMVR_MIN_MVD          = 2;     // its largest MVD component (quarter samples) is below this: every MVD is 0 or 1/4, no MVD bits to save
+static constexpr int      AMVR_4PEL_MIN_MVD     = 16;    // ... below this (4 samples): no 4-sample MVDs, which round every MVD to 4 samples
+
+void EncCu::xInitModeCtrlCTU( const Slice &slice )
+{
+  m_blkInfoCache.init( slice );
+  m_bestEncCache.init( slice );
+
+  CHECK( !m_ComprCUCtxList.empty(), "Mode list is not empty at the beginning of a CTU" );
+
+  if( m_pcEncCfg->m_fastQtBtEnc )
+  {
+    m_skipThresholdE0023FastEnc = ((slice.getMinPictureDistance() <= PICTURE_DISTANCE_TH) ? FAST_SKIP_DEPTH : SKIP_DEPTH);
+  }
+  else
+  {
+    m_skipThresholdE0023FastEnc = SKIP_DEPTH;
+  }
+}
+
+void EncCu::xInitCULevel( Partitioner &partitioner, const CodingStructure& cs, CodedCUInfo& relatedCU, const CodingUnit* cuLeft, const CodingUnit* cuAbove )
+{
+  CHECKD( cs.area.Y() != partitioner.currArea().Y(), "the CU's area differs from the partitioner's" );
+
+  // Min/max depth
+  unsigned minDepth = 0;
+  unsigned maxDepth = cs.pcv->getMaxDepth( cs.slice->sliceType, partitioner.chType );
+  if( m_pcEncCfg->m_useFastLCTU )
+  {
+    partitioner.setMaxMinDepth( minDepth, maxDepth, cs, cs.picture->useQtbttSpeedUpMode, m_MergeSimpleFlag, cuLeft, cuAbove );
+  }
+
+  minDepth = std::max<unsigned>( minDepth, cs.pcv->getMinDepth( cs.slice->sliceType, partitioner.chType ) );
+  maxDepth = std::min<unsigned>( maxDepth, cs.pcv->getMaxDepth( cs.slice->sliceType, partitioner.chType ) );
+
+  m_ComprCUCtxList.push_back( ComprCUCtx( minDepth, maxDepth, &relatedCU ) );
+  m_cuCtx = &m_ComprCUCtxList.back();
+
+  const bool qtBeforeBt = ( (  cuLeft  &&  cuAbove  && cuLeft ->qtDepth > partitioner.currQtDepth && cuAbove->qtDepth > partitioner.currQtDepth )
+                         || (  cuLeft  && !cuAbove  && cuLeft ->qtDepth > partitioner.currQtDepth )
+                         || ( !cuLeft  &&  cuAbove  && cuAbove->qtDepth > partitioner.currQtDepth )
+                         || ( !cuAbove && !cuLeft   && cs.area.lwidth() >= ( 32 << cs.slice->TLayer ) )
+                         || ( m_pcEncCfg->m_qtbttSpeedUp > 1 && partitioner.maxBTD < ( ( cs.slice->isIntra() && !cs.sps->IBC ) ? 3 : 2 ) ) )
+                         && ( cs.area.lwidth() > ( cs.pcv->getMinQtSize( *cs.slice, partitioner.chType ) << 1 ) );
+
+  // set features
+  ComprCUCtx &cuECtx    = *m_cuCtx;
+  cuECtx.qtBeforeBt     = qtBeforeBt;
+  cuECtx.isReusingCu    = m_bestEncCache.isReusingCuValid( cs, partitioner, cs.baseQP );
+  cuECtx.didHorzSplit   = partitioner.canSplit( CU_HORZ_SPLIT, cs );
+  cuECtx.didVertSplit   = partitioner.canSplit( CU_VERT_SPLIT, cs );
+
+  if( m_pcEncCfg->m_contentBasedFastQtbt && cs.pcv->getMaxMTTDepth(*cs.slice, partitioner.chType))
+  {
+    const CompArea& currArea = partitioner.currArea().Y();
+    int cuHeight  = currArea.height;
+    int cuWidth   = currArea.width;
+
+    const bool condIntraInter = m_pcEncCfg->m_IntraPeriod == 1 ? ( partitioner.currBtDepth == 0 ) : ( cuHeight > 32 && cuWidth > 32 );
+
+    if( cuWidth == cuHeight && condIntraInter )
+    {
+      const CPelBuf bufCurrArea = cs.getOrgBuf( partitioner.currArea().block( COMP_Y ) );
+
+      int grad[4];
+      g_pelBufOP.absGradientSums( bufCurrArea.buf, bufCurrArea.stride, cuWidth, cuHeight, grad );
+
+      cuECtx.grad_horVal = (double)grad[0];
+      cuECtx.grad_verVal = (double)grad[1];
+      cuECtx.grad_dowVal = (double)grad[2];
+      cuECtx.grad_dupVal = (double)grad[3];
+    }
+  }
+}
+
+void EncCu::xFinishCULevel()
+{
+  m_ComprCUCtxList.pop_back();
+  m_cuCtx = m_ComprCUCtxList.size() ? &m_ComprCUCtxList.back() : nullptr;
+}
+
+bool EncCu::xTrySplit( const PartSplit split, const CodingStructure &cs, Partitioner& partitioner, const bool splitTested )
+{
+  ComprCUCtx& cuECtx = *m_cuCtx;
+
+  const PartSplit implicitSplit = partitioner.getImplicitSplit( cs );
+  const bool isBoundary         = implicitSplit != CU_DONT_SPLIT;
+
+  if( ( m_pcEncCfg->m_IntraPeriod == 1 ) && ( partitioner.chType == CH_C ) && ( !cuECtx.doQtChromaSplit ) )
+  {
+    cuECtx.maxDepth         = partitioner.currDepth;
+  }
+
+  if( isBoundary )
+  {
+    if( split != CU_QUAD_SPLIT )
+    {
+      return split == implicitSplit;
+    }
+    else
+    {
+      return partitioner.canSplit( CU_QUAD_SPLIT, cs );
+    }
+  }
+
+  const Slice&           slice       = *cs.slice;
+  const uint32_t         width       = partitioner.currArea().lumaSize().width;
+  const CodingStructure *bestCS      = cuECtx.bestCS;
+  const CodingUnit      *bestCU      = cuECtx.bestCU;
+
+  if( cuECtx.qtEnforced )
+  {
+    // enforce QT
+    return split == CU_QUAD_SPLIT;
+  }
+  else if( split == CU_QUAD_SPLIT && cuECtx.maxDepth <= partitioner.currQtDepth )
+  {
+    // don't check this QT depth
+    return false;
+  }
+
+  //////////////////////////////////////////////////////////////////////////
+  // skip-history rule - don't split further if at least for three past levels
+  //                     in the split tree it was found that skip is the best mode
+  //////////////////////////////////////////////////////////////////////////
+  int skipScore = 0;
+
+  if ((!slice.isIntra() || slice.sps->IBC) && cuECtx.isBestNoSplitSkip )
+  {
+    for( int i = 2; i <= m_ComprCUCtxList.size(); i++ )
+    {
+      if( ( m_ComprCUCtxList.end() - i )->isBestNoSplitSkip )
+      {
+        skipScore += 1;
+      }
+      else
+      {
+        break;
+      }
+    }
+  }
+
+  if( !partitioner.canSplit( split, cs ) || skipScore >= 2 || ( skipScore == 1 && m_ComprCUCtxList.size() == 2 ) )
+  {
+    if( split == CU_HORZ_SPLIT ) cuECtx.didHorzSplit = false;
+    if( split == CU_VERT_SPLIT ) cuECtx.didVertSplit = false;
+    if( split == CU_QUAD_SPLIT ) cuECtx.didQuadSplit = false;
+    return false;
+  }
+
+  if( isChroma( partitioner.chType ) && !cuECtx.doHorChromaSplit && ( split == CU_HORZ_SPLIT || split == CU_TRIH_SPLIT ) )
+  {
+    if( split == CU_HORZ_SPLIT )
+    {
+      cuECtx.didHorzSplit = false;
+    }
+
+    return false;
+  }
+
+  if( isChroma( partitioner.chType ) && !cuECtx.doVerChromaSplit && ( split == CU_VERT_SPLIT || split == CU_TRIV_SPLIT ) )
+  {
+    if( split == CU_VERT_SPLIT )
+    {
+      cuECtx.didVertSplit = false;
+    }
+
+    return false;
+  }
+
+  if( m_pcEncCfg->m_contentBasedFastQtbt )
+  {
+    const CompArea& currArea = partitioner.currArea().Y();
+    int cuHeight  = currArea.height;
+    int cuWidth   = currArea.width;
+
+    const bool condIntraInter = m_pcEncCfg->m_IntraPeriod == 1 ? ( partitioner.currBtDepth == 0 ) : ( cuHeight > 32 && cuWidth > 32 );
+
+    if( cuWidth == cuHeight && condIntraInter && split != CU_QUAD_SPLIT )
+    {
+      const double th1 = m_pcEncCfg->m_IntraPeriod == 1 ?  1.2              :  1.0;
+      const double th2 = m_pcEncCfg->m_IntraPeriod == 1 ? (1.2 / sqrt( 2 )) : (1.0 / sqrt( 2 ));
+
+      if( cuECtx.grad_horVal > th1 * cuECtx.grad_verVal && cuECtx.grad_horVal > th2 * cuECtx.grad_dowVal && cuECtx.grad_horVal > th2 * cuECtx.grad_dupVal && ( split == CU_HORZ_SPLIT || split == CU_TRIH_SPLIT ) )
+      {
+        return false;
+      }
+      if( th2 * cuECtx.grad_dupVal < cuECtx.grad_verVal && th2 * cuECtx.grad_dowVal < cuECtx.grad_verVal && th1 * cuECtx.grad_horVal < cuECtx.grad_verVal && ( split == CU_VERT_SPLIT || split == CU_TRIV_SPLIT ) )
+      {
+        return false;
+      }
+    }
+
+    if( m_pcEncCfg->m_IntraPeriod == 1 && cuWidth <= 32 && cuHeight <= 32 && bestCS && bestCS->tus.size() == 1 && bestCU && bestCU->depth == partitioner.currDepth && partitioner.currBtDepth > 1 && isLuma( partitioner.chType ) )
+    {
+      if( !bestCU->rootCbf )
+      {
+        return false;
+      }
+    }
+  }
+
+  if( m_pcEncCfg->m_qtbttSpeedUp > 1 )
+  {
+    const int availDepth = cs.pcv->getMaxMTTDepth( slice, partitioner.chType ) - partitioner.currMtDepth;
+    if( bestCU && bestCU->skip && availDepth <= ( 3 - m_skipThresholdE0023FastEnc ) && !splitTested && split != CU_QUAD_SPLIT )
+    {
+      return false;
+    }
+  }
+  if( bestCU && bestCU->skip && bestCU->mtDepth >= m_skipThresholdE0023FastEnc && !splitTested )
+  {
+    return false;
+  }
+
+  bool resetFeature = false;
+
+  switch( split )
+  {
+    case CU_QUAD_SPLIT:
+      {
+        if( !cuECtx.qtBeforeBt && bestCU )
+        {
+          unsigned maxBTD        = cs.pcv->getMaxMTTDepth( slice, partitioner.chType );
+          const CodingUnit *cuBR = bestCS->cus.back();
+          unsigned height        = partitioner.currArea().lumaSize().height;
+
+          if(((bestCU->btDepth == 0 && maxBTD >= ((slice.isIntra() && !slice.sps->IBC) ? 3 : 2))
+            || (bestCU->btDepth == 1 && cuBR && cuBR->btDepth == 1 && maxBTD >= ((slice.isIntra() && !slice.sps->IBC) ? 4 : 3)))
+            && (width <= MAX_TB_SIZEY && height <= MAX_TB_SIZEY)
+            && cuECtx.didHorzSplit && cuECtx.didVertSplit )
+          {
+            return false;
+          }
+        }
+        if( bestCS )
+        {
+          if( m_pcEncCfg->m_useEarlyCU == 2 && bestCS->cost != MAX_DOUBLE && bestCU && bestCU->skip && cuECtx.nonSkipWasTested && bestCS->cus.size() == 1 )
+          {
+            return false;
+          }
+
+          int stopSplit = (m_pcEncCfg->m_FastInferMerge >> 4) && (bestCS->slice->TLayer > 4);
+          int limitBLsize = stopSplit ? 2048 : 1024;
+          if((m_pcEncCfg->m_useEarlyCU == 1 || stopSplit) && bestCS->cost != MAX_DOUBLE && bestCU && bestCU->skip && partitioner.currArea().lumaSize().area() < limitBLsize )
+          {
+            return false;
+          }
+        }
+      }
+      break;
+    case CU_HORZ_SPLIT:
+    case CU_VERT_SPLIT:
+      resetFeature = true;
+      break;
+    case CU_TRIH_SPLIT:
+      if( cuECtx.didHorzSplit && bestCU && bestCU->btDepth == partitioner.currBtDepth && !bestCU->rootCbf )
+      {
+        return false;
+      }
+
+      if( m_pcEncCfg->m_qtbttSpeedUp > 1 )
+      {
+        if( cuECtx.didHorzSplit && cuECtx.didVertSplit && cuECtx.bestCostHorzSplit > cuECtx.bestCostVertSplit )
+        {
+          return false;
+        }
+      }
+
+      if( !cuECtx.doTriHorzSplit )
+      {
+        return false;
+      }
+
+      if (m_pcEncCfg->m_fastTTSplit && cuECtx.bestCostHorzSplit < MAX_DOUBLE)
+      {
+        if (cuECtx.bestCostBeforeSplit < MAX_DOUBLE && (cuECtx.bestCostHorzSplit > m_pcEncCfg->m_fastTT_th * cuECtx.bestCostBeforeSplit))
+        {
+          return false;
+        }
+        if (cuECtx.bestCostVertSplit < MAX_DOUBLE && (cuECtx.bestCostHorzSplit > m_pcEncCfg->m_fastTT_th * cuECtx.bestCostVertSplit))
+        {
+          return false;
+        }
+      }
+      break;
+    case CU_TRIV_SPLIT:
+      if( cuECtx.didVertSplit && bestCU && bestCU->btDepth == partitioner.currBtDepth && !bestCU->rootCbf )
+      {
+        return false;
+      }
+
+      if( m_pcEncCfg->m_qtbttSpeedUp > 1 )
+      {
+        if( cuECtx.didHorzSplit && cuECtx.didVertSplit && cuECtx.bestCostHorzSplit < cuECtx.bestCostVertSplit )
+        {
+          return false;
+        }
+      }
+
+      if( !cuECtx.doTriVertSplit )
+      {
+        return false;
+      }
+
+      if (m_pcEncCfg->m_fastTTSplit && cuECtx.bestCostVertSplit < MAX_DOUBLE)
+      {
+        if (cuECtx.bestCostBeforeSplit < MAX_DOUBLE && (cuECtx.bestCostVertSplit > m_pcEncCfg->m_fastTT_th * cuECtx.bestCostBeforeSplit))
+        {
+          return false;
+        }
+        if (cuECtx.bestCostHorzSplit < MAX_DOUBLE && (cuECtx.bestCostVertSplit > m_pcEncCfg->m_fastTT_th * cuECtx.bestCostHorzSplit))
+        {
+          return false;
+        }
+      }
+      break;
+    default:
+      THROW( "Only CU split modes are governed by xTrySplit" );
+      return false;
+      break;
+  }
+
+  switch( split )
+  {
+    case CU_HORZ_SPLIT:
+    case CU_TRIH_SPLIT:
+      if( cuECtx.qtBeforeBt && cuECtx.didQuadSplit )
+      {
+        if( cuECtx.maxQtSubDepth > partitioner.currQtDepth + 1 )
+        {
+          if( resetFeature ) cuECtx.didHorzSplit = false;
+          return false;
+        }
+      }
+      break;
+    case CU_VERT_SPLIT:
+    case CU_TRIV_SPLIT:
+      if( cuECtx.qtBeforeBt && cuECtx.didQuadSplit )
+      {
+        if( cuECtx.maxQtSubDepth > partitioner.currQtDepth + 1 )
+        {
+          if( resetFeature ) cuECtx.didVertSplit = false;
+          return false;
+        }
+      }
+      break;
+    default:
+      break;
+  }
+
+  if( split == CU_QUAD_SPLIT )
+  {
+    cuECtx.didQuadSplit = m_pcEncCfg->m_qtbttSpeedUp <= 1 || !!cuECtx.doMoreSplits;
+  }
+
+  return m_pcEncCfg->m_qtbttSpeedUp <= 1 || !!cuECtx.doMoreSplits;
+}
+
+// Counts a non-split mode as tried (statistics only)
+void EncCu::xCountTriedMode( const CodingStructure &cs, const Partitioner& partitioner ) const
+{
+  STAT_COUNT_CU_MODES( partitioner.chType == CH_L, g_cuCounters1D[CU_MODES_TRIED][0][!cs.slice->isIntra() + cs.slice->depth] );
+  STAT_COUNT_CU_MODES( partitioner.chType == CH_L && !cs.slice->isIntra(), g_cuCounters2D[CU_MODES_TRIED][Log2( cs.area.lheight() )][Log2( cs.area.lwidth() )] );
+}
+
+// The best parent CU is skip in a high temporal layer (FastInferMerge): neither motion search nor intra is tried
+bool EncCu::xFastInferMergeSkip( const CodingStructure* bestCS ) const
+{
+  return bestCS && ( bestCS->slice->TLayer > ( m_pcEncCfg->m_maxTLayer - ( m_pcEncCfg->m_FastInferMerge & 7 ) ) )
+      && ( bestCS->bestParent != nullptr ) && bestCS->bestParent->cus.size() && ( bestCS->bestParent->cus[0]->skip );
+}
+
+bool EncCu::xTryInterMeMode( const CodingStructure &cs, const Partitioner& partitioner )
+{
+  CHECKD( cs.slice->isIntra(), "Inter-mode should not be tried in an I-Slice!" );
+
+  // --- Check if we can quit current mode using SAVE/LOAD coding history
+  if( m_pcEncCfg->m_FastInferMerge && xFastInferMergeSkip( m_cuCtx->bestCS ) )
+  {
+    return false;
+  }
+  if( m_cuCtx->relatedCU->isSkip || m_cuCtx->relatedCU->isIntra )
+  {
+    return false;
+  }
+
+  xCountTriedMode( cs, partitioner );
+  return true;
+}
+
+bool EncCu::xTryIntraMode( const CodingStructure &cs, Partitioner& partitioner )
+{
+  ComprCUCtx&            cuECtx       = *m_cuCtx;
+  const Slice&           slice        = *cs.slice;
+  const uint32_t         numComp      = getNumberValidComponents( slice.sps->chromaFormatIdc );
+  const CodedCUInfo      &relatedCU   = *cuECtx.relatedCU;
+  const Area             &lumaArea    = partitioner.currArea().Y();
+  const CodingUnit*      bestCU       = cuECtx.bestCU;
+
+  // if this is removed, the IntraSearch::xIntraCodingLumaQT needs to be adapted to support Intra TU split
+  // also isXXAvailable in IntraPrediction.cpp need to be fixed to check availability within the same CU without isDecomp
+  if (m_pcEncCfg->m_FastInferMerge && !slice.isIntra() && !slice.isIRAP() && !(cs.area.lwidth() == 4 && cs.area.lheight() == 4) && !partitioner.isConsIntra())
+  {
+    if( xFastInferMergeSkip( cuECtx.bestCS ) )
+    {
+      return false;
+    }
+  }
+
+  if( lumaArea.width > cs.sps->getMaxTbSize() || lumaArea.height > cs.sps->getMaxTbSize() )
+  {
+    return false;
+  }
+
+  if (m_pcEncCfg->m_usePbIntraFast && (!cs.slice->isIntra() || cs.slice->sps->IBC) && cuECtx.interHad == 0 && bestCU && !CU::isIntra(*bestCU))
+  {
+    return false;
+  }
+
+  // INTRA MODES
+  if (cs.sps->IBC && !cuECtx.bestTU)
+  {
+  }
+  else if( partitioner.isConsIntra() && !cuECtx.bestTU )
+  {
+  }
+  else if ( lumaArea.width == 4 && lumaArea.height == 4 && !slice.isIntra() && !cuECtx.bestTU )
+  {
+  }
+  else if (!(slice.isIRAP() || ( bestCU && CU::isIntra( *bestCU ) ) || !cuECtx.bestTU ||
+    ((!m_pcEncCfg->m_bDisableIntraCUsInInterSlices) && (!relatedCU.isInter || !relatedCU.isIBC) && (
+                                  ( cuECtx.bestTU->cbf[0] != 0 ) ||
+         ( ( numComp > COMP_Cb ) && cuECtx.bestTU->cbf[1] != 0 ) ||
+         ( ( numComp > COMP_Cr ) && cuECtx.bestTU->cbf[2] != 0 )  // avoid very complex intra if it is unlikely
+       ) ) ) )
+  {
+    return false;
+  }
+  else if( cuECtx.bestCS && bestCU && cuECtx.interHad )
+  {
+    // Get SATD threshold from best Inter-CU
+    if( !cs.slice->isIRAP() && m_pcEncCfg->m_usePbIntraFast )
+    {
+      const DFunc dfunc = DF_HAD;
+      DistParam distParam = m_cRdCost.setDistParam( cs.getOrgBuf( COMP_Y ), cuECtx.bestCS->getPredBuf( COMP_Y ), cs.sps->bitDepths[ CH_L ], dfunc );
+      cuECtx.interHad = distParam.distFunc( distParam );
+    }
+  }
+  if ((m_pcEncCfg->m_IBCFastMethod > 1) && !cs.slice->isIntra()//IBC_FAST_METHOD_NOINTRA_IBCCBF0
+    && bestCU && CU::isIBC( *bestCU )
+    && (!bestCU->Y().valid() || cuECtx.bestTU->cbf[0] == 0)
+    && (!bestCU->Cb().valid() || cuECtx.bestTU->cbf[1] == 0)
+    && (!bestCU->Cr().valid() || cuECtx.bestTU->cbf[2] == 0))
+  {
+    return false;
+  }
+
+  xCountTriedMode( cs, partitioner );
+  return true;
+}
+
+bool EncCu::xTryIbcMode( const CodingStructure &cs, Partitioner& partitioner ) const
+{
+  const ComprCUCtx&      cuECtx       = *m_cuCtx;
+  const Slice&           slice        = *cs.slice;
+  const uint32_t         numComp      = getNumberValidComponents( slice.sps->chromaFormatIdc );
+  const CodedCUInfo      &relatedCU   = *cuECtx.relatedCU;
+  const Area             &lumaArea    = partitioner.currArea().Y();
+
+  if ((m_pcEncCfg->m_IBCFastMethod > 1) && !(slice.isIRAP() || ( cuECtx.bestCU && CU::isIntra( *cuECtx.bestCU ) ) || !cuECtx.bestTU ||
+    ((!m_pcEncCfg->m_bDisableIntraCUsInInterSlices) && (!relatedCU.isInter || !relatedCU.isIBC) && (
+      (cuECtx.bestTU->cbf[0] != 0) ||
+      ((numComp > COMP_Cb) && cuECtx.bestTU->cbf[1] != 0) ||
+      ((numComp > COMP_Cr) && cuECtx.bestTU->cbf[2] != 0)  // avoid very complex intra if it is unlikely
+      ))))
+  {
+    return false;
+  }
+  if ((m_pcEncCfg->m_IBCFastMethod > 3) &&(lumaArea.width == 4 && lumaArea.height == 4 && !slice.isIntra()))
+  {
+    return false;
+  }
+  return slice.sps->IBC && (lumaArea.width < 128 && lumaArea.height < 128);
+}
+
+void EncCu::xBeforeSplit( Partitioner& partitioner )
+{
+  ComprCUCtx&           cuECtx  = *m_cuCtx;
+
+  if( ! cuECtx.bestCS )
+    return;
+
+  CodedCUInfo    &relatedCU   = *cuECtx.relatedCU;
+  const CodingUnit&  bestCU   = *cuECtx.bestCU;
+
+  cuECtx.bestNsIsIntra        = CU::isIntra( bestCU );
+  cuECtx.bestCostBeforeSplit  = cuECtx.bestCS->cost;
+
+  m_bestEncCache.setFromCs( *cuECtx.bestCS, partitioner );
+
+  if( bestCU.skip )
+  {
+    cuECtx.doMoreSplits--;
+  }
+
+  if( partitioner.modeType == MODE_TYPE_INTRA && partitioner.chType == CH_L )
+  {
+    return; //not set best coding mode for intra coding pass
+  }
+
+  // assume the non-split modes are done and set the marks for the best found mode
+  if( CU::isInter( bestCU ) )
+  {
+    relatedCU.isInter     = true;
+    relatedCU.isSkip     |= bestCU.skip;
+    relatedCU.isMMVDSkip |= bestCU.mmvdSkip;
+    relatedCU.BcwIdx      = bestCU.BcwIdx;
+  }
+  else if (CU::isIBC(bestCU))
+  {
+    relatedCU.isIBC = true;
+    relatedCU.isSkip |= bestCU.skip;
+  }
+  else if( CU::isIntra( bestCU ) )
+  {
+    relatedCU.isIntra     = true;
+    if (m_pcEncCfg->m_FastIntraTools)
+    {
+      if ( cuECtx.intraWasTested && (!relatedCU.relatedCuIsValid || cuECtx.bestCS->cost < relatedCU.bestCost))
+      {
+        relatedCU.bestCost = cuECtx.bestCS->cost;
+        relatedCU.relatedCuIsValid = true;
+      }
+    }
+  }
+  cuECtx.isBestNoSplitSkip = bestCU.skip;
+}
+
+// Notes what a split result shows for the remaining splits of the CU, before it is compared (xCheckBestMode)
+void EncCu::xNoteSplitResult( const PartSplit split, const CodingStructure& tempCS, const Partitioner& partitioner )
+{
+  ComprCUCtx& cuECtx = *m_cuCtx;
+
+  if(      split == CU_HORZ_SPLIT )
+  {
+    cuECtx.bestCostHorzSplit = tempCS.cost;
+  }
+  else if( split == CU_VERT_SPLIT )
+  {
+    cuECtx.bestCostVertSplit = tempCS.cost;
+  }
+
+  if( split == CU_QUAD_SPLIT )
+  {
+    int maxQtD = 0;
+    for( const auto& cu : tempCS.cus )
+    {
+      maxQtD = std::max<int>( maxQtD, cu->qtDepth );
+    }
+    cuECtx.maxQtSubDepth = maxQtD;
+  }
+
+  int maxMtD = tempCS.pcv->getMaxMTTDepth( *tempCS.slice, partitioner.chType ) + partitioner.currImplicitBtDepth;
+
+  if( split == CU_HORZ_SPLIT )
+  {
+    if( tempCS.cus.size() > 2 )
+    {
+      int h_2   = tempCS.area.blocks[partitioner.chType].height / 2;
+      int cu1_h = tempCS.cus.front()->blocks[partitioner.chType].height;
+      int cu2_h = tempCS.cus.back() ->blocks[partitioner.chType].height;
+
+      cuECtx.doTriHorzSplit = cu1_h < h_2 || cu2_h < h_2 || partitioner.currMtDepth + 1 == maxMtD;
+    }
+  }
+  else if( split == CU_VERT_SPLIT )
+  {
+    if( tempCS.cus.size() > 2 )
+    {
+      int w_2   = tempCS.area.blocks[partitioner.chType].width / 2;
+      int cu1_w = tempCS.cus.front()->blocks[partitioner.chType].width;
+      int cu2_w = tempCS.cus.back() ->blocks[partitioner.chType].width;
+
+      cuECtx.doTriVertSplit = cu1_w < w_2 || cu2_w < w_2 || partitioner.currMtDepth + 1 == maxMtD;
+    }
+  }
+
+  if( split == CU_VERT_SPLIT || split == CU_HORZ_SPLIT || split == CU_QUAD_SPLIT )
+  {
+    bool isAllSkip = true;
+
+    for( const auto& cu : tempCS.cus )
+    {
+      isAllSkip &= cu->skip;
+    }
+
+    if( isAllSkip ) cuECtx.doMoreSplits--;
+    if( isAllSkip && split == CU_QUAD_SPLIT )
+                    cuECtx.doMoreSplits--;
+  }
+}
+
+// Notes what an inter result (merge, motion search with or without AMVR) shows for the remaining modes of the CU, before it
+// is compared (xCheckBestMode). isMotionSearch: the result of the motion search without AMVR (xCheckRDCostInter).
+void EncCu::xNoteInterResult( const CodingStructure& tempCS, const bool isMotionSearch )
+{
+  ComprCUCtx& cuECtx = *m_cuCtx;
+
+  if( tempCS.cus.size() == 1 )
+  {
+    cuECtx.nonSkipWasTested |= !tempCS.cus.front()->skip;
+  }
+
+  if( !isMotionSearch )
+  {
+    return;
+  }
+
+  // FastAMVR: the best RD cost with quarter-sample MVDs and equal weights; without the deblocking cost offset of EDO, as
+  // xSkipsAmvrSearch compares it with the best mode's RD cost
+  if( m_pcEncCfg->m_fastAMVR && tempCS.cost != MAX_DOUBLE )
+  {
+    const CodingUnit& cu = *tempCS.cus.front();
+    if( cu.imv == IMV_OFF && cu.BcwIdx == BCW_DEFAULT && tempCS.cost < cuECtx.meCost )
+    {
+      cuECtx.meCost = tempCS.cost;
+    }
+  }
+
+  if( m_pcEncCfg->m_AMVRspeed && tempCS.cost < cuECtx.bestCostNoImv )
+  {
+    cuECtx.bestCostNoImv = tempCS.cost;
+  }
+}
+
+//////////////////////////////////////////////////////////////////////////
+// FastAMVR: AMVR (MVDs in whole, 4 or half samples) pays where coding the MVD coarsely saves bits, or where the
+// half-sample filter predicts better, and only where a searched motion vector is near the node's best mode at all.
+// The motion search with quarter-sample MVDs and equal bi-prediction weights, made before it, shows where it cannot.
+//////////////////////////////////////////////////////////////////////////
+
+// The largest MVD component in quarter samples that a CU found by motion search codes: per list in use and per control
+// point (one unless affine). The MVDs of the second list of an SMVD CU are not coded.
+static int largestMvdInQuarterSamples( const CodingUnit& cu )
+{
+  static constexpr int QUARTER_SHIFT = MV_FRACTIONAL_BITS_INTERNAL - 2;   // MVDs are kept in 1/16 samples
+  const int controlPoints = !cu.affine ? 1 : cu.affineType == AFFINEMODEL_6PARAM ? 3 : 2;
+  int largest = 0;
+  for( int list = 0; list < NUM_REF_PIC_LIST_01; list++ )
+  {
+    if( !( cu.interDir >> list & 1 ) || ( list == REF_PIC_LIST_1 && cu.smvdMode ) )
+    {
+      continue;
+    }
+    for( int point = 0; point < controlPoints; point++ )
+    {
+      largest = std::max( { largest, abs( cu.mvd[list][point].hor ) >> QUARTER_SHIFT, abs( cu.mvd[list][point].ver ) >> QUARTER_SHIFT } );
+    }
+  }
+  return largest;
+}
+
+void EncCu::xNoteMotionSearchMvd( const CodingUnit& cu )
+{
+  if( m_pcEncCfg->m_fastAMVR )
+  {
+    m_cuCtx->meLargestMvd = largestMvdInQuarterSamples( cu );
+  }
+}
+
+// True where the AMVR search of the current node is not made: its best mode bestCS is skip (as AMVR speeds 3 and 4
+// do), or the motion search is far behind it or found MVDs too small to save bits on. The last two need a result of
+// the motion search.
+bool EncCu::xSkipsAmvrSearch( const CodingStructure& bestCS ) const
+{
+  if( !m_pcEncCfg->m_fastAMVR || bestCS.cus.empty() )
+  {
+    return false;
+  }
+  const ComprCUCtx& cuECtx      = *m_cuCtx;
+  const bool        hasMeResult = cuECtx.meLargestMvd >= 0 && cuECtx.meCost != MAX_DOUBLE;
+  return bestCS.cus.front()->skip
+      || ( hasMeResult && ( cuECtx.meCost > AMVR_ME_BEHIND_RATIO * bestCS.cost || cuECtx.meLargestMvd < AMVR_MIN_MVD ) );
+}
+
+// True where the AMVR search of the current node leaves out 4-sample MVDs
+bool EncCu::xSkips4PelAmvr() const
+{
+  return m_pcEncCfg->m_fastAMVR && m_cuCtx->meLargestMvd >= 0 && m_cuCtx->meLargestMvd < AMVR_4PEL_MIN_MVD;
+}
 
 void xCheckFastCuChromaSplitting( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner&  partitioner, ComprCUCtx& cuECtx )
 {
