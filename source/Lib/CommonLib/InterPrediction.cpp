@@ -1772,6 +1772,11 @@ void InterPredInterpolation::xPredAffineBlk(const ComponentID compID, const Codi
     return;
   }
 
+#if defined( _DEBUG )
+  bool checkCuCall = false;
+  std::vector<Pel> cuPred;
+  std::vector<Mv>  cuStoredMv;
+#endif
   if (compID == COMP_Y && xFpAffineLumaCU[enablePROF][bi])
   {
     // the whole luma loop below in one SIMD call, which saves two calls and their argument set-up per sub-block (the
@@ -1802,17 +1807,18 @@ void InterPredInterpolation::xPredAffineBlk(const ComponentID compID, const Codi
     luma.clpRng          = clpRng;
     xFpAffineLumaCU[enablePROF][bi](luma);
 #if defined( _DEBUG )
-    // the FPP MV restriction check of the sub-block loop below, on the MVs the CU call stored
-    for (int h = 0; h < cxHeight; h += blockHeight)
+    // The CU call does the sub-block loop below: debug builds run the loop as well and check that both give the same
+    // prediction and stored MVs (the loop also checks the FPP MV restriction).
+    cuPred.resize( cxWidth * cxHeight );
+    for (int h = 0; h < cxHeight; h++)
     {
-      for (int w = 0; w < cxWidth; w += blockWidth)
-      {
-        const int mvVer = std::min<int>(iVerMax, std::max<int>(iVerMin, m_storedMv[h / AFFINE_MIN_BLOCK_SIZE * MVBUFFER_SIZE + w / AFFINE_MIN_BLOCK_SIZE].ver));
-        CHECKD( m_ifpLines && !CU::isMvInRangeFPP( puY + h, blockHeight, mvVer, m_ifpLines, *pps.pcv, iScaleY ), "xPredAffineBlk: FPP MV restriction failed!\n" );
-      }
+      std::copy_n( dstBuf.bufAt(0, h), cxWidth, cuPred.data() + h * cxWidth );
     }
-#endif
+    cuStoredMv.assign( m_storedMv, m_storedMv + MVBUFFER_SIZE * MVBUFFER_SIZE );
+    checkCuCall = true;
+#else
     return;
+#endif
   }
 
   for (int h = 0; h < cxHeight; h += blockHeight)
@@ -1957,6 +1963,16 @@ void InterPredInterpolation::xPredAffineBlk(const ComponentID compID, const Codi
       }
     }
   }
+#if defined( _DEBUG )
+  if( checkCuCall )
+  {
+    for (int h = 0; h < cxHeight; h++)
+    {
+      CHECK( !std::equal( cuPred.data() + h * cxWidth, cuPred.data() + ( h + 1 ) * cxWidth, dstBuf.bufAt(0, h) ), "the affine luma CU call's prediction differs from the sub-block loop's" );
+    }
+    CHECK( !std::equal( cuStoredMv.begin(), cuStoredMv.end(), m_storedMv ), "the affine luma CU call's stored MVs differ from the sub-block loop's" );
+  }
+#endif
 }
 
 bool InterPredInterpolation::xIsAffineMvInRangeFPP( const CodingUnit &cu, const Mv* _mv, const int ifpLines, const int mvPrecShift )
