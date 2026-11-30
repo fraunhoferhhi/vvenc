@@ -845,6 +845,8 @@ void PelBufferOps::initPelBufOps( bool enableOpt )
 #  endif
 #endif   // ENABLE_SIMD_OPT_BUFFER
   }
+  // geoRunSads reads the prefix sums in the layout of its own geoPrefixSums
+  CHECK( ( geoPrefixSums == geoPrefixSumsCore ) != ( geoRunSads == geoRunSadsCore ), "geoPrefixSums and geoRunSads of different implementations" );
 }
 
 PelBufferOps g_pelBufOP = PelBufferOps();
