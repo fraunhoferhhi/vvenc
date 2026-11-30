@@ -103,6 +103,14 @@ jobs:
             run_unit_test: true
             cxx_flags: "-fsanitize=address"
 
+          # the debug checks (CHECKD) and the extra consistency checks of TypeDef.h (DEBUG_EXTRA_CHECKS), which
+          # normal builds leave out, in an optimized build
+          - name: "ubuntu-24.04 with debug and extra checks"
+            os: ubuntu-24.04
+            compiler: [gcc-13, g++-13]
+            run_unit_test: true
+            cxx_flags: "-D_DEBUG -DDEBUG_EXTRA_CHECKS=1"
+
           - os: ubuntu-22.04
             compiler: [clang-13, clang++-13]
 
