@@ -3790,13 +3790,40 @@ void EncAdaptiveLoopFilter::getPreBlkStats(AlfCovariance* alfCovariance, const A
       // bins are left (two or three equal neighbours); with three distinct bins the run bookkeeping costs more than the
       // dot products it saves, so those blocks keep the full kernel.
       static_assert( AlfNumClippingValues == 4, "equalBinsMask has one bit per neighbouring pair of 4 bins" );
-      const bool checkEqualBins  = numBins == AlfNumClippingValues && m_getPreBlkStatsAccumEqualBins;
+      const bool checkEqualBins  = numBins == AlfNumClippingValues;
       const int  equalBinsMask   = checkEqualBins ? getEqualBinsMask( ELocal, shape.numCoeff ) : 0;
       const int  numEqualPairs   = ( equalBinsMask & 1 ) + ( ( equalBinsMask >> 1 ) & 1 ) + ( ( equalBinsMask >> 2 ) & 1 );
       const int  numDistinctBins = AlfNumClippingValues - numEqualPairs;
       if( numDistinctBins <= 2 )
       {
         m_getPreBlkStatsAccumEqualBins( alfCovariance[classIdx], shape, ELocal, yLocal, equalBinsMask );
+#if defined( _DEBUG )
+        // the equal-bin kernel adds what getPreBlkStatsAccum does; checked on every 64th block of a thread (a check
+        // accumulates two whole covariances)
+        static thread_local unsigned numBlocks = 0;
+        if( ( numBlocks++ & 63 ) == 0 )
+        {
+          AlfCovariance runs, full;
+          runs.create( shape.numCoeff, numBins );
+          full.create( shape.numCoeff, numBins );
+          runs.reset();
+          full.reset();
+          m_getPreBlkStatsAccumEqualBins( runs, shape, ELocal, yLocal, equalBinsMask );
+          m_getPreBlkStatsAccum( full, shape, ELocal, yLocal, numBins );
+          bool same = runs.pixAcc == full.pixAcc;
+          for( int b0 = 0; b0 < numBins; b0++ )
+          {
+            same = same && !std::memcmp( runs.y[b0], full.y[b0], sizeof( AlfCovariance::Ty ) );
+            for( int b1 = 0; b1 < numBins; b1++ )
+            {
+              same = same && !std::memcmp( runs.E[b0][b1], full.E[b0][b1], sizeof( AlfCovariance::TE ) );
+            }
+          }
+          runs.destroy();
+          full.destroy();
+          CHECK( !same, "the equal-bin ALF statistics differ from getPreBlkStatsAccum's" );
+        }
+#endif
       }
       else
       {
