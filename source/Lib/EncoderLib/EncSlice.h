@@ -95,6 +95,7 @@ enum TaskType {
 using ProcessCtuState = std::atomic<TaskType>;
 
 /// Read-only audit points of the ALF/CCALF CTU stages, see ThreadRsrcPool::auditAlfRead
+#if IFP_AUDIT_TRAIL
 enum AlfAuditSite
 {
   ALF_AUDIT_STAT = 0,       ///< ALF_GET_STATISTICS: segment CTUs of the CTU row below read from the pre-ALF buffer
@@ -107,6 +108,7 @@ enum AlfAuditSite
   ALF_AUDIT_ASU,            ///< ALF_RECONSTRUCT waited for the last CTU row of an ALF unit spanning several rows
   ALF_AUDIT_SITES
 };
+#endif
 
 struct CtuEncodeCompletion
 {
@@ -149,6 +151,7 @@ public:
     return *m_sets[threadIdx];
   }
 
+#if IFP_AUDIT_TRAIL
   void beginCtu( const int threadIdx, const Slice& slice, const int ctuRsAddr );
   void endCtu( const int threadIdx );
   void printFrameParallelism( MsgLog& msg, int pass, const char* stage );
@@ -175,6 +178,10 @@ private:
   unsigned m_alfScans[ALF_AUDIT_SITES] = { 0 };
   unsigned m_alfBads[ALF_AUDIT_SITES]  = { 0 };
   int m_alfBadSite = 0, m_alfBadPoc = 0, m_alfBadRow = 0, m_alfBadCtu = 0, m_alfBadState = 0;
+#else
+private:
+  std::vector<PerThreadRsrc*> m_sets;
+#endif
 };
 
 /// slice encoder class

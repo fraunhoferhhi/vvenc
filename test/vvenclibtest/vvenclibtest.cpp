@@ -953,7 +953,19 @@ static void testRestrictedIfpTileRows()
         }
         else
         {
-          TESTT( !vvenc_init_config_parameter( &invalid ), "Restricted normalized negative geometry=" << geometry << " slices=" << count << " variant=" << variant );
+          // Rate control with look-ahead and a pass index is allowed for multi tile-row IFP.
+          // Variants 4, 5 and 7 keep failing for general reasons instead: capped CQF needs PerceptQPA, while two
+          // passes and look-ahead each need rate control to be enabled at all.
+          const bool rateControlAccepted = variant == 3 || variant == 6;
+          TESTT( vvenc_init_config_parameter( &invalid ) == rateControlAccepted,
+                 "Restricted normalized negative geometry=" << geometry << " slices=" << count
+                 << " variant=" << variant );
+          if( variant == 3 )
+          {
+            TESTT( invalid.m_RCTargetBitrate <= 0 || invalid.m_LookAhead != 1,
+                   "Retains an engaged rate control target=" << invalid.m_RCTargetBitrate << " lookahead="
+                   << invalid.m_LookAhead );
+          }
         }
       }
       catch( ... ) { ERROR( "Restricted config leg must not throw variant=" << variant ); }
@@ -1116,8 +1128,12 @@ static void testMultiSliceConfiguration()
       TESTT( vvenc_set_param( &cfg, "TileRowHeightArray", variant == 14 ? "2" : "2 2 1" ), "Multi-slice implicit IFP tile-row setup" );
     // several tile rows with cross loop filtering are accepted while ALF/CCALF stay enabled, so the tile-row
     // layouts no longer belong to the rejection list; every other guard above still rejects.
+    // Rate control, its pass index and capped CQF are accepted for multi-slice IFP, so variants 8 and 13
+    // join the accepted set. Variants 3 to 5 keep rejecting for the capacity and read-ahead bans, 7, 9 and 10
+    // under the general rate control rules (a target needs look-ahead, two passes and look-ahead need rate
+    // control), and 11 and 12 keep their IFP tool guards.
     const bool multiTileRowCase = variant == 6 || variant >= 14;
-    const bool expectedError = variant >= 3 && !multiTileRowCase;
+    const bool expectedError = variant >= 3 && variant < 14 && variant != 6 && variant != 8 && variant != 13;
     TESTT( vvenc_init_config_parameter( &cfg ) != expectedError, "Multi-slice IFP guards variant=" << variant );
     if( !expectedError )
     {

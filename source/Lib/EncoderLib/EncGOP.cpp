@@ -176,7 +176,9 @@ void EncGOP::init( const VVEncCfg& encCfg, const GOPCfg* gopCfg, RateCtrl& rateC
   m_pcRateCtrl    = &rateCtrl;
   m_threadPool    = threadPool;
   m_isPreAnalysis = isPreAnalysis;
+#if IFP_AUDIT_TRAIL
   m_frameParallelPass = rateCtrl.rcPass + 1;
+#endif
 
   // setup parameter sets
   const int dciId = m_pcEncCfg->m_decodingParameterSetEnabled ? 1 : 0;
@@ -380,7 +382,9 @@ void EncGOP::processPictures( const PicList& picList, AccessUnitList& auList, Pi
   // encode pictures
   xProcessPictures( auList, doneList );
 
+#if IFP_AUDIT_TRAIL
   xPrintFrameParallelEvents();
+#endif
 
   // output reconstructed YUV
   xOutputRecYuv( picList );
@@ -486,8 +490,10 @@ void EncGOP::xProcessPictures( AccessUnitList& auList, PicList& doneList )
 
         m_freePicEncoderList.pop_front();
         pic->hasEncoderReservation = true;
+#if IFP_AUDIT_TRAIL
         if( ( m_pcEncCfg->m_numSlicesInPic > 1 || m_pcEncCfg->m_numTileRows > 1 ) && m_pcEncCfg->m_maxParallelFrames > 1 && m_pcEncCfg->m_verbosity >= VVENC_DETAILS )
           m_frameParallelEvents.push_back( { true, pic->poc, (size_t)m_pcEncCfg->m_maxParallelFrames - m_freePicEncoderList.size() } );
+#endif
       }
 
       CHECK( picEncoder == nullptr, "no free picture encoder available" );
@@ -657,8 +663,10 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
     pic->hasEncoderReservation = false;
     pic->isReconstructed = true;
     m_freePicEncoderList.push_back( picEncoder );
+#if IFP_AUDIT_TRAIL
     if( ( m_pcEncCfg->m_numSlicesInPic > 1 || m_pcEncCfg->m_numTileRows > 1 ) && m_pcEncCfg->m_maxParallelFrames > 1 && m_pcEncCfg->m_verbosity >= VVENC_DETAILS )
       m_frameParallelEvents.push_back( { false, pic->poc, (size_t)m_pcEncCfg->m_maxParallelFrames - m_freePicEncoderList.size() } );
+#endif
     return;
   }
 
@@ -729,10 +737,12 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
         if( param->pic->picApsGlobal )
           param->pic->picApsGlobal->initalized = true;
         param->gopEncoder->m_freePicEncoderList.push_back( param->picEncoder );
+#if IFP_AUDIT_TRAIL
         const auto* cfg = param->gopEncoder->m_pcEncCfg;
         if( ( cfg->m_numSlicesInPic > 1 || cfg->m_numTileRows > 1 ) && cfg->m_maxParallelFrames > 1 && cfg->m_verbosity >= VVENC_DETAILS )
           param->gopEncoder->m_frameParallelEvents.push_back( { false, param->pic->poc,
             (size_t)cfg->m_maxParallelFrames - param->gopEncoder->m_freePicEncoderList.size() } );
+#endif
         param->gopEncoder->m_gopEncCond.notify_one();
       }
       delete param;
@@ -817,6 +827,7 @@ void EncGOP::xReleasePictures( const PicList& picList, PicList& freeList )
   }
 }
 
+#if IFP_AUDIT_TRAIL
 void EncGOP::xPrintFrameParallelEvents()
 {
   if( ( m_pcEncCfg->m_numSlicesInPic <= 1 && m_pcEncCfg->m_numTileRows <= 1 ) || m_pcEncCfg->m_maxParallelFrames <= 1 || m_pcEncCfg->m_verbosity < VVENC_DETAILS )
@@ -831,16 +842,78 @@ void EncGOP::xPrintFrameParallelEvents()
              event.start ? "start" : "finish", event.poc, event.active, m_frameParallelPass, m_isPreAnalysis ? "preanalysis" : "encode" );
 }
 
+bool EncGOP::xPrintPassGeometry( const char* stage )
+{
+  const PPS* pps = m_ppsMap.getFirstPS();
+  if( pps == nullptr )
+  {
+    return false;
+  }
+
+  // The rate control passes do not share a configuration: the first pass runs on m_firstPassCfg, which
+  // xInitRCCfg can rewrite after the partitioning was already normalized. Print what each pass really
+  // applied, so a stale or overridden partition setting is visible instead of inferred.
+  const size_t cfgCols = std::min<size_t>( m_pcEncCfg->m_numExpTileCols, 10 );
+  const size_t cfgRows = std::min<size_t>( m_pcEncCfg->m_numExpTileRows, 10 );
+  const size_t ppsCols = std::min<size_t>( pps->tileColWidth.size(), 10 );
+  const size_t ppsRows = std::min<size_t>( pps->tileRowHeight.size(), 10 );
+  auto join = []( const uint32_t* values, size_t count )
+  {
+    std::string text;
+    for( size_t i = 0; i < count; i++ )
+    {
+      if( i ) text += " ";
+      text += std::to_string( values[i] );
+    }
+    return text;
+  };
+
+  msg.log( VVENC_DETAILS, "Pass geometry: pass %d, stage %s, cfg tiles %dx%d, cfg explicit tiles %ux%u, "
+                          "cfg slices %u, cfg pic partition %d, cfg column widths [%s], cfg row heights [%s], "
+                          "pps tiles %ux%u, pps explicit tiles %u, pps slices %u, pps no pic partition %d, "
+                          "pps rect slice %d, pps column widths [%s], pps row heights [%s], "
+                          "RC target %d, RC passes %d, first pass mode %d, look ahead %d, "
+                          "IFP lines %d, parallel frames %d, parallel GOPs %d, CTU size %u\n",
+           m_frameParallelPass, stage, m_pcEncCfg->m_numTileCols, m_pcEncCfg->m_numTileRows,
+           m_pcEncCfg->m_numExpTileCols, m_pcEncCfg->m_numExpTileRows, m_pcEncCfg->m_numSlicesInPic,
+           m_pcEncCfg->m_picPartitionFlag ? 1 : 0, join( m_pcEncCfg->m_tileColumnWidth, cfgCols ).c_str(),
+           join( m_pcEncCfg->m_tileRowHeight, cfgRows ).c_str(), pps->numTileCols, pps->numTileRows,
+           pps->numExpTileCols, pps->numSlicesInPic, pps->noPicPartition ? 1 : 0, pps->rectSlice ? 1 : 0,
+           join( pps->tileColWidth.data(), ppsCols ).c_str(), join( pps->tileRowHeight.data(), ppsRows ).c_str(),
+           m_pcEncCfg->m_RCTargetBitrate, m_pcEncCfg->m_RCNumPasses, m_pcEncCfg->m_FirstPassMode,
+           m_pcEncCfg->m_LookAhead, m_pcEncCfg->m_ifpLines, m_pcEncCfg->m_maxParallelFrames,
+           m_pcEncCfg->m_numParallelGOPs, m_pcEncCfg->m_CTUSize );
+  return true;
+}
+#endif
+
 void EncGOP::printFrameParallelism()
 {
+#if IFP_AUDIT_TRAIL
+  const char* stage = m_isPreAnalysis ? "preanalysis" : "encode";
+
+  // The rate control passes do not share a configuration, and the first of them can rewrite the partitioning to
+  // a single tile and a single slice. The summary below only exists for a partitioned picture, so a pass that
+  // lost its partitioning would print nothing at all and the rewrite would stay invisible. A rate control pass
+  // therefore reports its own geometry independently of that gate.
+  if( ! m_passGeometryPrinted && m_pcEncCfg->m_verbosity >= VVENC_DETAILS
+      && ( m_pcEncCfg->m_RCNumPasses > 1 || m_pcEncCfg->m_RCTargetBitrate > 0 ) )
+  {
+    m_passGeometryPrinted = xPrintPassGeometry( stage );
+  }
+
   if( m_frameParallelSummaryPrinted || ( m_pcEncCfg->m_numSlicesInPic <= 1 && m_pcEncCfg->m_numTileRows <= 1 ) || m_pcEncCfg->m_maxParallelFrames <= 1 || m_pcEncCfg->m_verbosity < VVENC_DETAILS )
     return;
   m_frameParallelSummaryPrinted = true;
   xPrintFrameParallelEvents();
-  const char* stage = m_isPreAnalysis ? "preanalysis" : "encode";
   msg.log( VVENC_DETAILS, "Frame parallel stage: pass %d, stage %s, CTU size %d, slices %d, parallel frames %d, threads %d\n",
            m_frameParallelPass, stage, m_pcEncCfg->m_CTUSize, m_pcEncCfg->m_numSlicesInPic, m_pcEncCfg->m_maxParallelFrames, m_pcEncCfg->m_numThreads );
+  if( ! m_passGeometryPrinted )
+  {
+    m_passGeometryPrinted = xPrintPassGeometry( stage );
+  }
   m_threadRsrc.printFrameParallelism( msg, m_frameParallelPass, stage );
+#endif
 }
 
 void EncGOP::printOutSummary( const bool printMSEBasedSNR, const bool printSequenceMSE, const bool printHexPsnr )

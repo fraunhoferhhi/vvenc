@@ -88,6 +88,7 @@ protected:
   Pel*                 m_filteredBlock        [LUMA_INTERPOLATION_FILTER_SUB_SAMPLE_POSITIONS_SIGNAL][LUMA_INTERPOLATION_FILTER_SUB_SAMPLE_POSITIONS_SIGNAL][MAX_NUM_COMP];
   Pel*                 m_filteredBlockTmp     [LUMA_INTERPOLATION_FILTER_SUB_SAMPLE_POSITIONS_SIGNAL][MAX_NUM_COMP];
   int                  m_ifpLines;
+#if IFP_AUDIT_TRAIL
   bool                 m_recordIfpReference = false;
 
 public:
@@ -101,6 +102,7 @@ public:
 
 protected:
   IfpReferenceUse m_ifpReferenceUse;
+#endif
 
   void xApplyBDOF             ( PelBuf& yuvDst, const ClpRng& clpRng );
 

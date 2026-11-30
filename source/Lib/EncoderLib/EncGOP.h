@@ -149,10 +149,13 @@ private:
 
   NoMallocThreadPool*       m_threadPool;
   std::mutex                m_gopEncMutex;
+#if IFP_AUDIT_TRAIL
   struct FrameParallelEvent { bool start; int poc; size_t active; };
   std::vector<FrameParallelEvent> m_frameParallelEvents;
   int                       m_frameParallelPass = 0;
   bool                      m_frameParallelSummaryPrinted = false;
+  bool                      m_passGeometryPrinted = false;
+#endif
   int                       m_gopReadAheadPeak = 0;
   std::condition_variable   m_gopEncCond;
   XUCache                   m_shrdUnitCache;
@@ -253,7 +256,10 @@ private:
   void xUpdateRasInit                 ( Slice* slice );
   void xProcessPictures               ( AccessUnitList& auList, PicList& doneList );
   void xEncodePicture                 ( Picture* pic, EncPicture* picEncoder );
+#if IFP_AUDIT_TRAIL
   void xPrintFrameParallelEvents      ();
+  bool xPrintPassGeometry             ( const char* stage );
+#endif
   void xOutputRecYuv                  ( const PicList& picList );
   void xReleasePictures               ( const PicList& picList, PicList& freeList );
 

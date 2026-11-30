@@ -927,6 +927,7 @@ void InterPredInterpolation::xPredInterBlk( const ComponentID compID, const Codi
     dstBuf.stride = backupDstBufStride;
   }
 
+#if IFP_AUDIT_TRAIL
   if( m_recordIfpReference && !m_ifpReferenceUse.consumed && !srcPadBuf && !isIBC
       && cu.cs->picture != refPic && !refPic->isReconstructed )
   {
@@ -946,6 +947,7 @@ void InterPredInterpolation::xPredInterBlk( const ComponentID compID, const Codi
       }
     }
   }
+#endif
 }
 
 void InterPredInterpolation::xApplyBDOF( PelBuf& yuvDst, const ClpRng& clpRng )

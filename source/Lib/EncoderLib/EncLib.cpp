@@ -393,13 +393,24 @@ void EncLib::xInitRCCfg()
     m_firstPassCfg.m_PadSourceWidth  = m_firstPassCfg.m_SourceWidth;
     m_firstPassCfg.m_PadSourceHeight = m_firstPassCfg.m_SourceHeight;
 #if TILES_IFP_2PRC_HOTFIX
-    if( m_firstPassCfg.m_ifp && (m_firstPassCfg.m_numTileCols > 1 || m_firstPassCfg.m_numTileRows > 1) )
+    if( m_firstPassCfg.m_ifp && ( m_firstPassCfg.m_numTileCols > 1 || m_firstPassCfg.m_numTileRows > 1
+                                  || m_firstPassCfg.m_numExpTileCols || m_firstPassCfg.m_numExpTileRows ) )
     {
       // due to sub-sampling, expected different tile configuration in cfg (m_tileRowHeight[], m_tileColumnWidth[])
       // currently, disable auto tiles for the first pass
       m_firstPassCfg.m_numTileCols = 1;
       m_firstPassCfg.m_numTileRows = 1;
       m_firstPassCfg.m_picPartitionFlag = false;
+      // the full resolution tile arrays and rectangular slice rectangles cannot describe the sub-sampled grid, so
+      // the first pass gets exactly one explicit tile over the whole sub-sampled picture and keeps its slice count
+      m_firstPassCfg.m_numExpTileCols = 1;
+      m_firstPassCfg.m_numExpTileRows = 1;
+      m_firstPassCfg.m_tileColumnWidth[0] = ( m_firstPassCfg.m_SourceWidth  + m_firstPassCfg.m_CTUSize - 1 )
+                                            / m_firstPassCfg.m_CTUSize;
+      m_firstPassCfg.m_tileRowHeight[0]  = ( m_firstPassCfg.m_SourceHeight + m_firstPassCfg.m_CTUSize - 1 )
+                                            / m_firstPassCfg.m_CTUSize;
+      m_firstPassCfg.m_rectSliceTileBounds[0]  = 0;
+      m_firstPassCfg.m_rectSliceCtuHeights[0]  = 0;
     }
 #endif
   }

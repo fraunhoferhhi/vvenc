@@ -2342,9 +2342,8 @@ static bool checkCfgParameter( vvenc_config *c )
   {
     vvenc_confirmParameter(c, c->m_maxParallelFrames <= 1, "Multi-slice IFP requires MaxParallelFrames > 1" );
     vvenc_confirmParameter(c, c->m_numParallelGOPs != 0, "Multi-slice IFP does not support GOP read-ahead" );
-    vvenc_confirmParameter(c, c->m_RCTargetBitrate > 0 || c->m_RCMaxBitrate != INT32_MAX
-                             || c->m_RCNumPasses != 1 || c->m_RCPass > 0 || c->m_LookAhead != 0,
-                           "Multi-slice IFP supports uncapped fixed-QP single-pass encoding without look-ahead only" );
+    // Rate control and look-ahead are allowed here; keeping the result reproducible across worker counts is the
+    // IFP_RC_DETERMINISTIC build option's job, and an off build says so in its config echo.
     if( c->m_numTileRows > 1 && ( c->m_alf || c->m_ccalf ) )
     {
       // ALF statistics and reconstruction are synchronized per CTU row, so an ALF unit must not span tile rows
