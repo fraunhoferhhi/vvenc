@@ -1056,14 +1056,31 @@ int checkSDKStringApiPreset()
   {
     return -1;
   }
+  if( vvenc_set_param( &c, VVENC_OPT_PRESET, "none" ) != VVENC_PARAM_BAD_VALUE )
+  {
+    return -1;
+  }
   if( vvenc_init_config_parameter( &c ) || vvenc_init_config_parameter( &ref ) )
   {
     return -1;
   }
 
   // vvenc_get_config_as_string returns a shared buffer: copy each result before the next call
-  const std::string cfgString    = vvenc_get_config_as_string( &c,   VVENC_DETAILS );
+  std::string cfgString    = vvenc_get_config_as_string( &c,   VVENC_DETAILS );
   const std::string refCfgString = vvenc_get_config_as_string( &ref, VVENC_DETAILS );
+  if( cfgString != refCfgString )
+  {
+    return -1;
+  }
+
+  // the same through vvenc_set_param_list, which applies the preset in place of its option
+  vvenc_init_default( &c, 176,144,60, 0, 32, vvencPresetMode::VVENC_MEDIUM );
+  const char* argv[] = { "--preset", "slower" };
+  if( vvenc_set_param_list( &c, 2, (char**)argv ) != 0 || vvenc_init_config_parameter( &c ) )
+  {
+    return -1;
+  }
+  cfgString = vvenc_get_config_as_string( &c, VVENC_DETAILS );
   return cfgString == refCfgString ? 0 : -1;
 }
 

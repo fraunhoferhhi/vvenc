@@ -3553,13 +3553,9 @@ VVENC_DECL int vvenc_set_param(vvenc_config *c, const char *name, const char *va
     return VVENC_PARAM_BAD_NAME;
   }
 
-  bool bError = false;
-
-  std::string n(name);
   std::string v;
-  std::transform( n.begin(), n.end(), n.begin(), ::tolower );
 
-  if ( name[0] == '-'  || name[1] == '-' ) // name prefix given - not supported
+  if ( name[0] == '\0' || name[0] == '-' || name[1] == '-' ) // empty name or name prefix given - not supported
   {
     return VVENC_PARAM_BAD_NAME;
   }
@@ -3571,50 +3567,12 @@ VVENC_DECL int vvenc_set_param(vvenc_config *c, const char *name, const char *va
     v = ( value[0] == '=' ) ? value + 1 : value;
   }
 
-  if( n == "preset" )
-  {
-    using PresetToIntMap = std::map<std::string, vvencPresetMode>;
-    static const PresetToIntMap mapPresets = {
-                                      { "none",      vvencPresetMode::VVENC_NONE },
-                                      { "faster",    vvencPresetMode::VVENC_FASTER },
-                                      { "fast",      vvencPresetMode::VVENC_FAST },
-                                      { "medium",    vvencPresetMode::VVENC_MEDIUM },
-                                      { "slow",      vvencPresetMode::VVENC_SLOW },
-                                      { "slower",    vvencPresetMode::VVENC_SLOWER },
-                                      { "0",         vvencPresetMode::VVENC_FASTER },
-                                      { "1",         vvencPresetMode::VVENC_FAST },
-                                      { "2",         vvencPresetMode::VVENC_MEDIUM },
-                                      { "3",         vvencPresetMode::VVENC_SLOW },
-                                      { "4",         vvencPresetMode::VVENC_SLOWER },
-                                      { "medium_lowDecEnergy", vvencPresetMode::VVENC_MEDIUM_LOWDECNRG },
-                                      { "medium_lowdecenergy", vvencPresetMode::VVENC_MEDIUM_LOWDECNRG },
-                                      { "firstpass", vvencPresetMode::VVENC_FIRSTPASS },
-                                      { "tooltest",  vvencPresetMode::VVENC_TOOLTEST },
-                                      };
-
-    vvencPresetMode preset = vvencPresetMode::VVENC_NONE;
-    const PresetToIntMap::const_iterator iter = mapPresets.find(v);
-    iter != mapPresets.end()? preset = iter->second : vvencPresetMode::VVENC_NONE;
-    if ( preset == vvencPresetMode::VVENC_NONE )
-    {
-      return VVENC_PARAM_BAD_VALUE;
-    }
-    vvenc_init_preset( c, preset );
-    return 0;
-  }
-
   const std::string longName = std::string( "--" ) + name;  // the option parser takes long option names
   char *argv[2];
   argv[0]=(char*)longName.c_str();
   argv[1]=(char*)v.c_str();
 
-  int ret = vvenc_set_param_list ( c, 2, argv);
-  if( ret != 0 )
-  {
-    return ret;
-  }
-
-  return bError ? VVENC_PARAM_BAD_VALUE : 0;
+  return vvenc_set_param_list ( c, 2, argv);
 }
 
 VVENC_DECL int vvenc_set_param_list( vvenc_config *c, int argc, char* argv[] )
@@ -3625,8 +3583,19 @@ VVENC_DECL int vvenc_set_param_list( vvenc_config *c, int argc, char* argv[] )
   }
 
   apputils::VVEncAppCfg cVVEncAppCfg;
+  // as in the applications, a preset option applies the preset to the configuration at its position in the list;
+  // "none" is rejected without changing the configuration (vvenc_init_preset would reset the basic settings and fail)
+  bool badPreset = false;
+  cVVEncAppCfg.setPresetChangeCallback( [&badPreset]( vvenc_config* cfg, vvencPresetMode preset )
+  {
+    badPreset |= preset == vvencPresetMode::VVENC_NONE || vvenc_init_preset( cfg, preset ) != 0;
+  } );
   std::stringstream cssO;
   int ret =  cVVEncAppCfg.parse( argc, argv, c, cssO );
+  if( ret == 0 && badPreset )
+  {
+    ret = VVENC_PARAM_BAD_VALUE;
+  }
 
   if( !cssO.str().empty() )
   {    
