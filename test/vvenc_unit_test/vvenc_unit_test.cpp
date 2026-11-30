@@ -8986,23 +8986,6 @@ static bool check_tplPredBlock( TplPredBlockFn opt, unsigned num_cases )
   return passed;
 }
 
-// The CU-tree look-ahead's 2x2 down-sampling of one row.
-static bool check_tplDownsampleRow( TplDownsampleRowFn opt, unsigned num_cases )
-{
-  InputGenerator<Pel> pelGen( 10, /*is_signed=*/false );
-  bool passed = true;
-  for( unsigned n = 0; n < num_cases; n++ )
-  {
-    const int width = 1 + rand() % 100;
-    std::vector<Pel> src( 2 * 2 * width ), dstRef( width ), dstOpt( width );
-    for( auto& v : src ) v = pelGen();
-    tplDownsampleRowCore( src.data(), 2 * width, dstRef.data(), width );
-    opt                 ( src.data(), 2 * width, dstOpt.data(), width );
-    passed = compare_values_1d( "tplDownsampleRow width=" + std::to_string( width ), dstRef.data(), dstOpt.data(), width ) && passed;
-  }
-  return passed;
-}
-
 static bool test_CuTree()
 {
   CuTree cuTree;
@@ -9022,7 +9005,6 @@ static bool test_CuTree()
   passed = check_tplCodeBlock<16>( cuTree.m_codeBlock[TPL_BLK_16], num_cases, MinMaxGenerator<int>( 11 ) ) && passed;
   passed = check_tplPredBlock<8> ( cuTree.m_predBlock[TPL_BLK_8],  num_cases ) && passed;
   passed = check_tplPredBlock<16>( cuTree.m_predBlock[TPL_BLK_16], num_cases ) && passed;
-  passed = check_tplDownsampleRow( cuTree.m_downsampleRow, num_cases ) && passed;
   return passed;
 }
 

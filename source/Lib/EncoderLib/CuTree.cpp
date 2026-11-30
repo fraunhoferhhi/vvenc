@@ -144,15 +144,6 @@ void tplPredBlockCore( const Pel* src, ptrdiff_t srcStride, int fx, int fy, Pel*
 template void tplPredBlockCore<8> ( const Pel* src, ptrdiff_t srcStride, int fx, int fy, Pel* dst );
 template void tplPredBlockCore<16>( const Pel* src, ptrdiff_t srcStride, int fx, int fy, Pel* dst );
 
-void tplDownsampleRowCore( const Pel* src, ptrdiff_t srcStride, Pel* dst, int dstWidth )
-{
-  const Pel* below = src + srcStride;
-  for( int x = 0; x < dstWidth; x++ )
-  {
-    dst[x] = Pel( ( src[2 * x] + src[2 * x + 1] + below[2 * x] + below[2 * x + 1] + 2 ) >> 2 );
-  }
-}
-
 // Bilinear prediction of the n x n block at (x, y) displaced by mv (1/16 sample). Positions outside the padded
 // reference repeat its edge, as the motion search does.
 static void predictBlock( TplPredBlockFn predBlock, int n, const CPelBuf& ref, int x, int y, const MotionVector& mv, Pel* dst )
@@ -396,7 +387,6 @@ static double propagatedRate( double propRate, double growth, double srcRatio )
 CuTree::CuTree()
   : m_codeBlock    { tplCodeBlockCore<8>, tplCodeBlockCore<16> }
   , m_predBlock    { tplPredBlockCore<8>, tplPredBlockCore<16> }
-  , m_downsampleRow( tplDownsampleRowCore )
   , m_encCfg       ( nullptr )
   , m_threadPool   ( nullptr )
   , m_motionSearch ( true )
@@ -525,10 +515,9 @@ void CuTree::xDownsample( const PelStorage& src, PelStorage& dst ) const
 
   xForEachRow( ( height + rowsPerTask - 1 ) / rowsPerTask, [&]( int task )
   {
-    for( int y = task * rowsPerTask; y < std::min( height, ( task + 1 ) * rowsPerTask ); y++ )
-    {
-      m_downsampleRow( in.buf + 2 * y * in.stride, in.stride, out.buf + y * out.stride, width );
-    }
+    const int y = task * rowsPerTask;
+    g_pelBufOP.downsample2x2( in.buf + 2 * y * in.stride, in.stride, out.buf + y * out.stride, out.stride, width,
+                              std::min( rowsPerTask, height - y ) );
   } );
   dst.extendBorderPel( LOWRES_PAD, LOWRES_PAD );
 }
