@@ -325,14 +325,14 @@ struct InterPredictionData
   Mv          mv      [NUM_REF_PIC_LIST_01][3];
   int16_t     refIdx  [NUM_REF_PIC_LIST_01];
 
-  // mcControl flags; MCC_NO_LUMA with MCC_NO_CHROMA does not occur
+  // mcControl flags
   static constexpr uint8_t MCC_NO_BDOF   = 1;   // no BDOF refinement (MMVD pruning)
   static constexpr uint8_t MCC_NO_CHROMA = 2;   // luma only
   static constexpr uint8_t MCC_NO_LUMA   = 4;   // chroma only
 
-  bool mccNoBdof    () const { return ( mcControl  & 1 ) == 1; }
-  bool mccNoChroma  () const { return ( mcControl >> 1 ) == 1; }
-  bool mccNoLuma    () const { return ( mcControl  > 3 ); }
+  bool mccNoBdof    () const { return ( mcControl & MCC_NO_BDOF   ) != 0; }
+  bool mccNoChroma  () const { return ( mcControl & MCC_NO_CHROMA ) != 0; }
+  bool mccNoLuma    () const { return ( mcControl & MCC_NO_LUMA   ) != 0; }
 };
 
 
