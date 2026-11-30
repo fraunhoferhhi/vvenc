@@ -42,19 +42,16 @@ POSSIBILITY OF SUCH DAMAGE.
 
 
 /** \file     EncCuCaches.cpp
-    \brief    Encoder controller for trying out specific modes
+    \brief    Caches that steer the mode decisions of EncCu
 */
 
 
 #include "EncCuCaches.h"
-#include "CommonLib/RdCost.h"
 #include "CommonLib/CodingStructure.h"
 #include "CommonLib/Picture.h"
 #include "CommonLib/UnitTools.h"
-#include "CommonLib/dtrace_next.h"
 
 #include <algorithm>
-#include <cmath>
 
 //! \ingroup EncoderLib
 //! \{

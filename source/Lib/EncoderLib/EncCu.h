@@ -376,19 +376,19 @@ private:
   Distortion xGetDistortionDb ( CodingStructure& cs, CPelBuf& org, CPelBuf& reco, const CompArea& compArea, bool beforeDb );
 
   void xCompressCU            ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm );
-  bool xCheckBestMode         ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const bool useEDO = false );
+  bool xCheckBestMode         ( CodingStructure*& tempCS, CodingStructure*& bestCS, const bool useEDO = false );
   void xRestoreStartCtx       ();
   void xSetStartCtx           ();
   void xEndPendingCtx         ();
 
   // mode control (EncCuCaches.h): which modes and splits are tested, from what the tests of the CU found so far
-  void xInitModeCtrlCTU       ( const Slice& slice );
+  void xInitCtuCaches         ( const Slice& slice );
   // cuLeft / cuAbove: the restricted left and above neighbours of the CU (DeriveCtx::determineNeighborCus)
   void xInitCULevel           ( Partitioner& pm, const CodingStructure& cs, CodedCUInfo& relatedCU, const CodingUnit* cuLeft, const CodingUnit* cuAbove );
   void xFinishCULevel         ();
   bool xTryInterMeMode        ( const CodingStructure& cs, const Partitioner& pm );
   bool xTryIntraMode          ( const CodingStructure& cs, Partitioner& pm );
-  bool xTryIbcMode            ( const CodingStructure& cs, Partitioner& pm ) const;
+  bool xTryIbcMode            ( const CodingStructure& cs, const Partitioner& pm ) const;
   bool xTrySplit              ( const PartSplit split, const CodingStructure& cs, Partitioner& pm, const bool splitTested );
   void xBeforeSplit           ( Partitioner& pm );
   void xNoteSplitResult       ( const PartSplit split, const CodingStructure& tempCS, const Partitioner& pm );
@@ -417,7 +417,7 @@ private:
   // isMotionSearch: the result of the motion search without AMVR (xCheckRDCostInter)
   void xEncodeInterResidual   ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const int qp, const bool isMotionSearch,
                                 int residualPass = 0, bool* bestHasNonResi = NULL, double* equBcwCost = NULL );
-  void xCheckBestInterMode    ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const bool isMotionSearch );
+  void xCheckBestInterMode    ( CodingStructure*& tempCS, CodingStructure*& bestCS, const bool isMotionSearch );
   
   void xInitLumaDeltaQpLUT    ();
 
