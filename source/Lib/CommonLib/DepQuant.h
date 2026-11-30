@@ -516,7 +516,7 @@ public:
   virtual void quant  (       TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP, const Ctx& ctx );
   virtual void dequant( const TransformUnit& tu, CoeffBuf& dstCoeff, const ComponentID compID, const QpParam& cQP );
   
-  virtual void init   ( int rdoq = 0, bool useRDOQTS = false, int dqThrVal = 8, int sbbSkipThrVal = 64 );
+  virtual void init   ( int rdoq, bool useRDOQTS, int dqThrVal, int sbbSkipThrVal );
 
 private:
   void    xQuantDQ          ( TransformUnit& tu, const CCoeffBuf& srcCoeff, const ComponentID compID, const QpParam& cQP, const double lambda, const Ctx& ctx, TCoeff& absSum, bool enableScalingLists, int* quantCoeff );
@@ -525,6 +525,9 @@ private:
   // DepQuantDecide.h: templates on the set of per-coefficient kernels (PointerKernels in DepQuant.cpp, one per SIMD translation unit)
   template<class Kernels>
   void    xDecideAndUpdate  ( const TCoeff absCoeff, const DQIntern::ScanInfo& scanInfo, bool zeroOut, int quantCoeff);
+  // the states a sub-block's skip path starts from, kept at its last position (SCAN_SOCSBB): by xDecideAndUpdate, and by
+  // xPopulateTrellis for an all-zero sub-block it decides at its first position only
+  void    xSaveSkipStates   () { ::memcpy( &m_state_skip, &m_state_curr, DQIntern::StateMemSkipCpySize ); }
   template<class Kernels>
   void    xDecide           ( const DQIntern::ScanInfo &scanInfo, const TCoeff absCoeff, const int lastOffset, DQIntern::Decisions &decisions, bool zeroOut, int quantCoeff );
   template<class Kernels>

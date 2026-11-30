@@ -97,7 +97,7 @@ public:
              const bool scalingListsEnabled,
              const bool bEnc,
              const int  thrValue,
-             const int  sbbSkipThrVal = 64  // the all-zero sub-block limit of RDOQ2 and DQ, in half quantization steps with 6 fractional bits
+             const int  sbbSkipThrVal       // the all-zero sub-block limit of RDOQ2 and DQ, in half quantization steps with 6 fractional bits
            );
 
 public:

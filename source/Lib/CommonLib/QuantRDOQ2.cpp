@@ -630,10 +630,9 @@ int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &com
       CHECKD( iCGSize != 16, "the zero-group path expects groups of 16 positions" );
       CHECKD( iQBits < 7 || iQBits > 30, "the zero-group limit assumes 7 <= iQBits <= 30" );
       // a level is 0 iff |coeff| * quantScale + iQOffset < 2^iQBits, i.e. below one half step 2^( iQBits - 1 ) = 2^iQBits -
-      // iQOffset; the limit is m_sbbSkipThrVal / 64 half steps (exact: iQBits - 1 >= 6), clamped to 32 bits, which no
-      // |coeff| * quantScale reaches (the products fit 32 bits, as the main loop assumes)
+      // iQOffset: the limit counts in these half steps (the products fit 32 bits, as the main loop assumes)
       CHECKD( iQOffset != 1 << ( iQBits - 1 ), "the zero-group limit assumes the rounding offset of one half step" );
-      const int zeroLimit = int( std::min<int64_t>( ( int64_t( m_sbbSkipThrVal ) << ( iQBits - 1 ) ) >> 6, std::numeric_limits<int>::max() ) );
+      const int zeroLimit = sbbSkipLimit( m_sbbSkipThrVal, iQBits - 1 );
       const int firstPos  = iScanPos - iCGSizeM1;         // the group's first position in scan order
       bool      allZero   = true;
       if( scanFirstBlk )

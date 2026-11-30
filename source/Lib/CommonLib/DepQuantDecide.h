@@ -434,7 +434,7 @@ inline void DepQuant::xDecideAndUpdate( const TCoeff absCoeff, const DQIntern::S
   {
     if( scanInfo.spt == SCAN_SOCSBB )
     {
-      memcpy( &m_state_skip, &m_state_curr, DQIntern::StateMemSkipCpySize );
+      xSaveSkipStates();
     }
 
     if( scanInfo.insidePos == 0 )
@@ -470,7 +470,7 @@ void DepQuant::xPopulateTrellis( DepQuant& dq, const DQIntern::TUParameters& tuP
   const int  log2Sbb   = tuPars.m_log2SbbSize;
   const int  firstSbb  = firstTestPos >> log2Sbb;
   const bool sbb4x4    = tuPars.m_log2SbbWidth == 2 && tuPars.m_log2SbbHeight == 2;
-  const int  zeroLimit = dq.m_quant.m_thresSSbb;
+  const int  zeroLimit = dq.m_quant.getSSbbThreshold();
   CHECKD( sbb4x4 && log2Sbb != 4, "a 4x4 sub-block has 16 positions" );
   for( int scanIdx = firstTestPos; scanIdx >= 0; scanIdx-- )
   {
@@ -481,7 +481,7 @@ void DepQuant::xPopulateTrellis( DepQuant& dq, const DQIntern::TUParameters& tuP
     {
       CHECKD( ( scanIdx & 15 ) != 15 || scanIdx < 31, "not the last position of a sub-block above the first" );
       scanIdx &= ~15;
-      ::memcpy( &dq.m_state_skip, &dq.m_state_curr, DQIntern::StateMemSkipCpySize );
+      dq.xSaveSkipStates();
       dq.xDecideAndUpdate<Kernels>( 0, tuPars.m_scanInfo[scanIdx], true, quantCoeff );
       continue;
     }
