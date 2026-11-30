@@ -5298,8 +5298,10 @@ void InterSearch::xPredAffineInterSearch( CodingUnit& cu,
           {
             continue;
           }
-          CHECKD( iRefIdxBi[1 - iRefList] != iRefIdx[1 - iRefList] || ::memcmp( cMvBi[1 - iRefList], aacMv[1 - iRefList], sizeof( Mv ) * 3 ),
-                  "the other list's bi MVs must still be its uni MVs" );
+#if DEBUG_EXTRA_CHECKS
+          CHECK( iRefIdxBi[1 - iRefList] != iRefIdx[1 - iRefList] || ::memcmp( cMvBi[1 - iRefList], aacMv[1 - iRefList], sizeof( Mv ) * 3 ),
+                 "the other list's bi MVs must still be its uni MVs" );
+#endif
 
           CU::setAllAffineMv(cu, aacMv[1 - iRefList][0], aacMv[1 - iRefList][1], aacMv[1 - iRefList][2], RefPicList(1 - iRefList));
           cu.refIdx[1 - iRefList] = iRefIdx[1 - iRefList];

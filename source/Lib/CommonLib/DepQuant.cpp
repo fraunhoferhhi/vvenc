@@ -1201,11 +1201,11 @@ void DepQuant::xQuantDQ( TransformUnit& tu, const CCoeffBuf& srcCoeff, const Com
 
   // Chroma in P and B slices: when no path can beat the all-zero TU, skip the trellis (qCoeff and absSum are already 0).
   // Not in I slices, where the proof rarely succeeds and costs more than it saves.
-  // The proof is a lower bound of the trellis's costs kept in sync by hand: debug builds run the trellis anyway and check
-  // that it agrees.
+  // The proof is a lower bound of the trellis's costs kept in sync by hand: the extra checks (DEBUG_EXTRA_CHECKS) run the
+  // trellis anyway and check that it agrees.
   const bool provenAllZero = isChroma( compID ) && !enableScalingLists && !tu.cs->slice->isIntra()
                              && xProvesAllZero( tuPars, tCoeff, firstTestPos, defaultQuantisationCoefficient );
-#if !defined( _DEBUG )
+#if !DEBUG_EXTRA_CHECKS
   if( provenAllZero )
   {
     tu.lastPos[compID] = -1;
@@ -1287,7 +1287,9 @@ void DepQuant::xQuantDQ( TransformUnit& tu, const CCoeffBuf& srcCoeff, const Com
   absSum = sum;
 
   tu.lastPos[compID] = scanIdx - 1;
-  CHECKD( provenAllZero && scanIdx > 0, "xProvesAllZero proved a TU all zero that the trellis codes with levels" );
+#if DEBUG_EXTRA_CHECKS
+  CHECK( provenAllZero && scanIdx > 0, "xProvesAllZero proved a TU all zero that the trellis codes with levels" );
+#endif
 }
 
 void DepQuant::xDequantDQ( const TransformUnit& tu,  CoeffBuf& recCoeff, const ComponentID compID, const QpParam& cQP, bool enableScalingLists, int* piDequantCoef )

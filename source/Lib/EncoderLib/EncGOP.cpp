@@ -2971,9 +2971,11 @@ bool EncGOP::xFilmGrainSeiNeeded( const Slice& slice, const SeiFgc& sei, ChromaF
   else
   {
     const SeiFgc beforeSei = xFilmGrainSei( xFilmGrainParametersAt( slice.poc - 1 ), chromaFormat );
+#if DEBUG_EXTRA_CHECKS
     // a parameter set never applies to pictures written before it was added (xAddFilmGrainParameters)
-    CHECKD( before != m_fgcWritten.end() && !sameFilmGrainCharacteristics( before->second, beforeSei ),
-            "the film grain parameters of a written picture changed" );
+    CHECK( before != m_fgcWritten.end() && !sameFilmGrainCharacteristics( before->second, beforeSei ),
+           "the film grain parameters of a written picture changed" );
+#endif
     changed = !sameFilmGrainCharacteristics( beforeSei, sei );
   }
   const bool needed       = !sei.fgcPersistenceFlag || randomAccess || firstWritten || afterRasl || changed;

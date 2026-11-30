@@ -2280,7 +2280,7 @@ void CABACWriter::residual_coding( const TransformUnit& tu, ComponentID compID, 
   CoeffCodingContext  cctx    ( tu, compID, signHiding, false, m_tplBuf, tu.lastPos[compID] );
   const TCoeffSig*    coeff   = tu.getCoeffs( compID ).buf;
 
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
   {
     // The Rice parameter template (CoeffCodingContext::templateAbsSum) reads up to two rows and columns past the coded
     // area of a block wider or higher than JVET_C0024_ZERO_OUT_TH. The decoder sees zeros there, so these levels must be
