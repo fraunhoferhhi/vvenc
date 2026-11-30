@@ -230,10 +230,11 @@ private:
   int                       m_fgcFirstUnwrittenPoc = 0;
   std::set<int>             m_fgcWrittenAfterUnwritten;
   bool                      m_fgcCompSignalled[ MAX_NUM_COMP ] = { false, false, false };   ///< components present in a parameter set so far
-  // The POCs of the latest access units written in the current coded layer video sequence (more than two GOPs), and
-  // whether a RASL picture carried a film grain SEI since the last other picture; to decide where the SEI is needed.
+  // The latest access units written in the current coded layer video sequence (more than two GOPs), with the film
+  // grain characteristics in effect for each, and whether a RASL picture carried a film grain SEI since the last other
+  // picture; to decide where the SEI is needed.
   static constexpr size_t   FGC_SEI_HISTORY = 160;
-  std::set<int>             m_fgcWrittenPocs;
+  std::map<int, SeiFgc>     m_fgcWritten;
   bool                      m_fgcRaslSeiPending = false;
   // The film grain SEI fitted to the grain the coding lost (xScaleToLostGrain): per component, intensity interval and
   // temporal layer, the interval's summed spectra of the latest LOST_GRAIN_POOL pictures of that layer and the last
@@ -332,7 +333,7 @@ private:
   void xAddFilmGrainParameters       ( const FgaTask& task );
   const FilmGrainParam& xFilmGrainParametersAt( int poc ) const;
   SeiFgc xFilmGrainSei                ( const FilmGrainParam& param, ChromaFormat chromaFormat );
-  bool xFilmGrainSeiNeeded           ( const Slice& slice, const SeiFgc& sei, ChromaFormat chromaFormat );
+  bool xFilmGrainSeiNeeded           ( const Slice& slice, const SeiFgc& sei, ChromaFormat chromaFormat, bool scaled );
   bool xAnalysesFilmGrain            ( ) const;
   void xMarkFilmGrainPocWritten      ( int poc );
   bool xFitsLostGrain                ( ) const;
