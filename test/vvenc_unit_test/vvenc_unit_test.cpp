@@ -1196,8 +1196,9 @@ static bool test_DepQuant()
                                          /*useScalingLists=*/false,
                                          /*enableOpt=*/true );
 
-  ref->init();
-  opt->init();
+  // rdoq, RDOQ for transform skip, the DQ threshold value (as the former defaults) and the sub-block skip limit 1.0
+  ref->init( 0, false, 8, VVENC_SET_SBB_SKIP_THR( 1.0 ) );
+  opt->init( 0, false, 8, VVENC_SET_SBB_SKIP_THR( 1.0 ) );
 
   unsigned num_cases = NUM_CASES;
   bool passed = true;

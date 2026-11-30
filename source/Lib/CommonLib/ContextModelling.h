@@ -81,6 +81,11 @@ public:
   static const int DeferTplClear = -2;
   CoeffCodingContext( const TransformUnit& tu, ComponentID component, bool signHide, bool bdpcm = false, CtxTpl* tplBuf = nullptr, int scanPosLast = -1 );
   void clearTemplates( int scanPosLast );
+  // The context derivation of last_sig_coeff_x / y prefix for a block side of 1 << log2Size: its largest prefix group
+  // (of the side after the zero-out) and the context offset and shift of a group. Shared with DepQuant's rate tables.
+  static unsigned lastPosMaxGroup ( unsigned log2Size )                     { return g_uiGroupIdx[std::min<unsigned>( JVET_C0024_ZERO_OUT_TH, 1u << log2Size ) - 1]; }
+  static int      lastPosCtxOffset( ChannelType chType, unsigned log2Size ) { static const uint8_t prefixCtx[8] = { 0, 0, 0, 3, 6, 10, 15, 21 }; return chType == CH_C ? 0 : prefixCtx[log2Size]; }
+  static int      lastPosCtxShift ( ChannelType chType, unsigned log2Size ) { return chType == CH_C ? Clip3( 0, 2, int( ( 1u << log2Size ) >> 3 ) ) : int( log2Size + 1 ) >> 2; }
   // The first part of initSubblock, without the sig group flag and the transform-skip context (RDOQ2's regular path
   // never reads it)
   void initSubblockRegular( int SubsetId )

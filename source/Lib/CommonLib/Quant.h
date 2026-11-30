@@ -109,7 +109,15 @@ public:
   virtual ~Quant();
 
   // initialize class
-  virtual void init( int rdoq = 0, bool useRDOQTS = false, int thrVal = 8 );
+  virtual void init( int rdoq, bool useRDOQTS, int thrVal, int sbbSkipThrVal );
+  // The all-zero sub-block limit of RDOQ2 and DQ on |coeff| * qScale: sbbSkipThrVal (SbbSkipThr, 6 fractional bits) half
+  // quantization steps of 1 << halfStepShift each (0: off). Exact for halfStepShift >= 6 (the >> 6 drops only zero bits);
+  // clamped to 32 bits, which no |coeff| * qScale reaches.
+  static int sbbSkipLimit( int sbbSkipThrVal, int halfStepShift )
+  {
+    CHECKD( halfStepShift < 6 || halfStepShift > 40, "the sub-block skip limit assumes 6 <= halfStepShift <= 40" );
+    return int( std::min<int64_t>( ( int64_t( sbbSkipThrVal ) << halfStepShift ) >> 6, std::numeric_limits<int>::max() ) );
+  }
 
 public:
 
@@ -190,6 +198,7 @@ protected:
   double   m_dLambda;
   TCoeffSig m_tmpBdpcm[1 << ( MAX_TB_LOG2_SIZEY << 1 )];
   int      m_thrVal;
+  int      m_sbbSkipThrVal;   // the all-zero sub-block limit of RDOQ2 and DQ in half quantization steps, 6 fractional bits (0: off)
 
 private:
   double   m_lambdas[MAX_NUM_COMP];

@@ -400,16 +400,10 @@ namespace DQIntern
     {
       const int nextScanIdx = scanIdx - 1;
       const int diag        = m_scanId2BlkPos[nextScanIdx].x + m_scanId2BlkPos[nextScanIdx].y;
-      if( m_chType == CH_L )
-      {
-        scanInfo.sigCtxOffsetNext = ( diag < 2 ? 8 : diag < 5 ?  4 : 0 );
-        scanInfo.gtxCtxOffsetNext = ( diag < 1 ? 16 : diag < 3 ? 11 : diag < 10 ? 6 : 1 );
-      }
-      else
-      {
-        scanInfo.sigCtxOffsetNext = ( diag < 2 ? 4 : 0 );
-        scanInfo.gtxCtxOffsetNext = ( diag < 1 ? 6 : 1 );
-      }
+      // the context offsets of the diagonal, as CoeffCodingContext derives them (the gtx offsets here count from 1)
+      CHECKD( diag >= 128, "diagonal beyond the context offset tables" );
+      scanInfo.sigCtxOffsetNext = g_sigCtxOfsDiag[m_chType][diag];
+      scanInfo.gtxCtxOffsetNext = 1 + g_absCtxOfsDiag[m_chType][diag];
       scanInfo.nextInsidePos      = nextScanIdx & m_sbbMask;
       scanInfo.currNbInfoSbb      = m_scanId2NbInfoSbb[ scanIdx ];
       if( scanInfo.insidePos == 0 )
@@ -592,7 +586,6 @@ namespace DQIntern
       cbfDeltaBits = lastCbfIsInferred ? 0 : int32_t(bits.intBits[1]) - int32_t(bits.intBits[0]);
     }
 
-    static const unsigned prefixCtx[] = { 0, 0, 0, 3, 6, 10, 15, 21 };
     uint32_t              ctxBits  [ LAST_SIGNIFICANT_GROUPS ];
     for( unsigned xy = 0; xy < 2; xy++ )
     {
@@ -602,11 +595,12 @@ namespace DQIntern
       const unsigned      log2Size    = Log2( size );
       const bool          useYCtx     = ( xy != 0 );
       const CtxSet&       ctxSetLast  = ( useYCtx ? Ctx::LastY : Ctx::LastX )[ chType ];
-      const unsigned      lastShift   = ( compID == COMP_Y ? (log2Size+1)>>2 : Clip3<unsigned>(0,2,size>>3) );
-      const unsigned      lastOffset  = ( compID == COMP_Y ? ( prefixCtx[log2Size] ) : 0 );
+      // the context derivation shared with CoeffCodingContext
+      const unsigned      lastShift   = CoeffCodingContext::lastPosCtxShift ( chType, log2Size );
+      const unsigned      lastOffset  = CoeffCodingContext::lastPosCtxOffset( chType, log2Size );
       uint32_t            sumFBits    = 0;
       const unsigned      numPos      = std::min<unsigned>( JVET_C0024_ZERO_OUT_TH, size );
-      const unsigned      maxCtxId    = g_uiGroupIdx[ numPos - 1 ];
+      const unsigned      maxCtxId    = CoeffCodingContext::lastPosMaxGroup( log2Size );
       for( unsigned ctxId = 0; ctxId < maxCtxId; ctxId++ )
       {
         const BinFracBits bits  = fracBitsAccess.getFracBitsArray( ctxSetLast( lastOffset + ( ctxId >> lastShift ) ) );
@@ -763,7 +757,9 @@ namespace DQIntern
       m_thresLast               = TCoeff((int64_t(m_DqThrVal) << (m_QShift-1)));
     else
       m_thresLast               = TCoeff((int64_t(m_DqThrVal>>1) << m_QShift));
-    m_thresSSbb                 = TCoeff((int64_t(3) << m_QShift));
+    // the all-zero sub-block limit of the trellis (xPopulateTrellis), in half quantization steps of 1 << m_QShift;
+    // m_QShift = QUANT_SHIFT - 1 + qpPer + transformShift is at least 10 (transformShift >= -3)
+    m_thresSSbb                 = Quant::sbbSkipLimit( m_SbbSkipThrVal, m_QShift );
     // distortion calculation parameters
     const int64_t qScale        = (gValue==-1) ? m_QScale : gValue;
     const int nomDShift =
@@ -1563,10 +1559,10 @@ void DepQuant::dequant( const TransformUnit& tu, CoeffBuf& dstCoeff, const Compo
   }
 }
 
-void DepQuant::init( int rdoq, bool useRDOQTS, int thrVal )
+void DepQuant::init( int rdoq, bool useRDOQTS, int thrVal, int sbbSkipThrVal )
 {
-  QuantRDOQ2::init( rdoq, useRDOQTS, thrVal );
-  m_quant.init( thrVal );
+  QuantRDOQ2::init( rdoq, useRDOQTS, thrVal, sbbSkipThrVal );
+  m_quant.init( thrVal, sbbSkipThrVal );
   m_quantBlockMemo = DQIntern::QuantBlockMemo();   // the threshold value is part of what it keeps
 }
 

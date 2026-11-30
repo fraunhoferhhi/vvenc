@@ -55,8 +55,6 @@ POSSIBILITY OF SUCH DAMAGE.
   
 namespace vvenc {
 
-static const int prefix_ctx[7]  = { 0, 0, 0, 3, 6, 10, 15 };
-
 const uint8_t g_sigCtxOfsSum [32] = { 0, 1, 1, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3 };
 const uint8_t g_sigCtxOfsDiag[MAX_NUM_CH][128] = { { 8, 8, 4, 4, 4 }, { 4, 4 } };   // 0 from there on
 const uint8_t g_absCtxOfsDiag[MAX_NUM_CH][128] = { { 15, 10, 10, 5, 5, 5, 5, 5, 5, 5 }, { 5 } };
@@ -85,12 +83,12 @@ struct CoeffCodingContext::SizeInfo
     log2WidthInGroups = Log2( widthInGroups );
     scan              = getScanOrder( SCAN_GROUPED_4x4, log2Width, log2Height );
     scanCG            = getScanOrder( SCAN_UNGROUPED, Log2( widthInGroups ), Log2( heightInGroups ) );
-    maxLastPosX       = g_uiGroupIdx[std::min<unsigned>( JVET_C0024_ZERO_OUT_TH, width ) - 1];
-    maxLastPosY       = g_uiGroupIdx[std::min<unsigned>( JVET_C0024_ZERO_OUT_TH, height ) - 1];
-    lastOffsetX       = chType == CH_C ? 0 : prefix_ctx[log2Width];
-    lastOffsetY       = chType == CH_C ? 0 : prefix_ctx[log2Height];
-    lastShiftX        = chType == CH_C ? Clip3( 0, 2, int( width >> 3 ) ) : ( log2Width + 1 ) >> 2;
-    lastShiftY        = chType == CH_C ? Clip3( 0, 2, int( height >> 3 ) ) : ( log2Height + 1 ) >> 2;
+    maxLastPosX       = lastPosMaxGroup( log2Width );
+    maxLastPosY       = lastPosMaxGroup( log2Height );
+    lastOffsetX       = lastPosCtxOffset( chType, log2Width );
+    lastOffsetY       = lastPosCtxOffset( chType, log2Height );
+    lastShiftX        = lastPosCtxShift( chType, log2Width );
+    lastShiftY        = lastPosCtxShift( chType, log2Height );
   }
 };
 
