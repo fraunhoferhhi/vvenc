@@ -2731,7 +2731,7 @@ void EncCu::addGpmCandsToPruningList( const MergeCtx &mergeCtx, const UnitArea &
     m_mergeItemList        . insertMergeItemToList( best2geo[1] );
 }
 
-// The GPM SAD mask of a split direction for a block, addressed as xGetSADwMask reads it: sample x of row y is
+// The GPM SAD mask of a split direction for a block (g_globalGeoEncSADmask): sample x of row y is
 // mask[y * rowStep + x * stepX]. It is 1 on one side of the split line.
 struct GeoSadMaskWindow
 {
@@ -2930,7 +2930,7 @@ bool EncCu::prepareGpmComboList( const MergeCtx &mergeCtx, const UnitArea &local
 
   for( int splitDir = 0; splitDir < GEO_NUM_PARTITION_MODE; )
   {
-    // The masked SAD of the larger part (xGetSADwMask's sum with subShift 0): the mask is one side of a straight line,
+    // The masked SAD of the larger part (the mask's samples' absolute differences): the mask is one side of a straight line,
     // so in every row its samples are one run, and the sum over it is one difference of the row's prefix sums.
     const uint8_t* runStart = maskRuns.start[hIdx][wIdx][splitDir];
     const uint8_t* runEnd   = maskRuns.end  [hIdx][wIdx][splitDir];

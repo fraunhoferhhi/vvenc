@@ -1682,62 +1682,6 @@ static void xGetFourSads_neon( const DistParam& rcDtParam, const Pel* const* ref
   xStoreFourSads_neon( sum32, rcDtParam, sads );
 }
 
-Distortion xGetSADwMask_neon( const DistParam& rcDtParam )
-{
-  if (rcDtParam.org.width < 4 || rcDtParam.bitDepth > 10 || rcDtParam.applyWeight)
-  {
-    return RdCost::xGetSADwMask(rcDtParam);
-  }
-
-  const short *src1       = (const short *) rcDtParam.org.buf;
-  const short *src2       = (const short *) rcDtParam.cur.buf;
-  const short *weightMask = (const short *) rcDtParam.mask;
-  int          rows       = rcDtParam.org.height;
-  int          cols       = rcDtParam.org.width;
-  int          subShift   = rcDtParam.subShift;
-  int          subStep    = 1 << subShift;
-  const int    strideSrc1 = rcDtParam.org.stride * subStep;
-  const int    strideSrc2 = rcDtParam.cur.stride * subStep;
-  const int    strideMask = rcDtParam.maskStride * subStep;
-
-  int32x4_t sum0 = vdupq_n_s32( 0 );
-  int32x4_t sum1 = vdupq_n_s32( 0 );
-
-  do
-  {
-    int x = 0;
-    do
-    {
-      int16x8_t vsrc1 = vld1q_s16( src1 + x );
-      int16x8_t vsrc2 = vld1q_s16( src2 + x );
-      int16x8_t vmask;
-      if (rcDtParam.stepX == -1)
-      {
-        vmask = vld1q_s16( weightMask - x - 7 );
-        vmask = reverse_vector_s16x8( vmask );
-      }
-      else
-      {
-        vmask = vld1q_s16( weightMask + x );
-      }
-      int16x8_t diff = vabdq_s16( vsrc1, vsrc2 );
-      sum0 = vmlal_s16( sum0, vget_low_s16( diff ), vget_low_s16( vmask ) );
-      sum1 = vmlal_s16( sum1, vget_high_s16( diff ), vget_high_s16( vmask ) );
-
-      x += 8;
-    } while( x != cols );
-
-    src1 += strideSrc1;
-    src2 += strideSrc2;
-    weightMask += strideMask;
-    rows -= subStep;
-  } while( rows != 0 );
-
-  Distortion sum = horizontal_add_s32x4( vaddq_s32( sum0, sum1 ) );
-  sum <<= subShift;
-  return sum >> DISTORTION_PRECISION_ADJUSTMENT(rcDtParam.bitDepth);
-}
-
 static inline void calcWeightedMSE8( int16x8_t org, int16x8_t curr, int32x4_t fixedPTweight0, int32x4_t fixedPTweight1,
                                      int64x2_t* acc0, int64x2_t* acc1 )
 {
@@ -2177,7 +2121,6 @@ void RdCost::_initRdCostARM<NEON>()
   m_afpDistortFuncX5[0] = xGetSADX5_8xN_neon;
   m_afpDistortFuncX5[1] = xGetSADX5_16xN_neon;
 
-  m_afpDistortFunc[0][DF_SAD_WITH_MASK] = xGetSADwMask_neon;
   m_afpDistortFunc[0][DF_HAD_2SAD ] = xGetHAD2SADs_neon;
   m_bvBitsLineIBC = bvBitsLine_neon;
 

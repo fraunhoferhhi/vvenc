@@ -61,85 +61,6 @@ namespace vvenc
 
 #if ENABLE_SIMD_OPT_DIST && defined( TARGET_SIMD_ARM )
 
-static inline int64x2_t xGetSADwMask_sve_step( const short* src1, const short* src2, const short* weightMask, int stepX,
-                                               int x, int64x2_t sum )
-{
-  int16x8_t vsrc1 = vld1q_s16( src1 + x );
-  int16x8_t vsrc2 = vld1q_s16( src2 + x );
-  int16x8_t vmask;
-  if( stepX == -1 )
-  {
-    vmask = vld1q_s16( weightMask - x - 7 );
-    vmask = reverse_vector_s16x8( vmask );
-  }
-  else
-  {
-    vmask = vld1q_s16( weightMask + x );
-  }
-  int16x8_t diff = vabdq_s16( vsrc1, vsrc2 );
-  return vvenc_sdotq_s16( sum, diff, vmask );
-}
-
-Distortion xGetSADwMask_sve( const DistParam& rcDtParam )
-{
-  if( rcDtParam.org.width < 4 || rcDtParam.bitDepth > 10 || rcDtParam.applyWeight )
-  {
-    return RdCost::xGetSADwMask( rcDtParam );
-  }
-
-  const short* src1 = ( const short* )rcDtParam.org.buf;
-  const short* src2 = ( const short* )rcDtParam.cur.buf;
-  const short* weightMask = ( const short* )rcDtParam.mask;
-  int rows = rcDtParam.org.height;
-  int cols = rcDtParam.org.width;
-  int subShift = rcDtParam.subShift;
-  int subStep = 1 << subShift;
-  const int strideSrc1 = rcDtParam.org.stride * subStep;
-  const int strideSrc2 = rcDtParam.cur.stride * subStep;
-  const int strideMask = rcDtParam.maskStride * subStep;
-
-  int64x2_t sum0 = vdupq_n_s64( 0 );
-
-  if( cols == 8 )
-  {
-    do
-    {
-      sum0 = xGetSADwMask_sve_step( src1, src2, weightMask, rcDtParam.stepX, 0, sum0 );
-
-      src1 += strideSrc1;
-      src2 += strideSrc2;
-      weightMask += strideMask;
-      rows -= subStep;
-    } while( rows != 0 );
-  }
-  else
-  {
-    int64x2_t sum1 = vdupq_n_s64( 0 );
-
-    do
-    {
-      int x = 0;
-      do
-      {
-        sum0 = xGetSADwMask_sve_step( src1, src2, weightMask, rcDtParam.stepX, x + 0, sum0 );
-        sum1 = xGetSADwMask_sve_step( src1, src2, weightMask, rcDtParam.stepX, x + 8, sum1 );
-        x += 16;
-      } while( x != cols );
-
-      src1 += strideSrc1;
-      src2 += strideSrc2;
-      weightMask += strideMask;
-      rows -= subStep;
-    } while( rows != 0 );
-
-    sum0 = vaddq_s64( sum0, sum1 );
-  }
-
-  Distortion sum = horizontal_add_s64x2( sum0 );
-  sum <<= subShift;
-  return sum >> DISTORTION_PRECISION_ADJUSTMENT( rcDtParam.bitDepth );
-}
-
 // The squared differences of one vector of 8, added to acc in one 16-bit dot product (64-bit lanes).
 static inline int64x2_t sseAccumulate8_sve( const Pel* org, const Pel* cur, const int64x2_t acc )
 {
@@ -214,7 +135,6 @@ Distortion xGetSSE_NxN_sve( const DistParam& rcDtParam )
 template<>
 void RdCost::_initRdCostARM<SVE>()
 {
-  m_afpDistortFunc[0][DF_SAD_WITH_MASK] = xGetSADwMask_sve;
 
   // DF_SSE4 stays with xGetSSE_NxN_neon<4>
   m_afpDistortFunc[0][DF_SSE8]   = xGetSSE_NxN_sve<8>;

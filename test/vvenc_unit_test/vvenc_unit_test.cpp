@@ -4297,85 +4297,6 @@ static bool check_HADs( RdCost* ref, RdCost* opt, unsigned num_cases, int width,
   return passed;
 }
 
-static bool check_SADwMask( RdCost* ref, RdCost* opt, unsigned num_cases, int width, int height )
-{
-  std::ostringstream sstm;
-  sstm << "RdCost::m_afpDistortFunc[0][DF_SAD_WITH_MASK] " << " w=" << width << " h=" << height;
-  printf( "Testing %s\n", sstm.str().c_str());
-
-  DimensionGenerator rng;
-  InputGenerator<Pel> g1{ 1, /*is_signed=*/false }; // Masks are either 0 or 1.
-  InputGenerator<Pel> g10{ 10, /*is_signed=*/false };
-
-  bool passed = true;
-  for( unsigned i = 0; i < num_cases; i++ )
-  {
-    int splitDir = rng.get( 0, GEO_NUM_PARTITION_MODE - 1 );
-    int maskStride = 0, maskStride2 = 0;
-    int stepX = 1;
-    Pel *sadMask;
-    int16_t angle = g_GeoParams[splitDir][0];
-    const int wIdx = floorLog2( width ) - GEO_MIN_CU_LOG2;
-    const int hIdx = floorLog2( height ) - GEO_MIN_CU_LOG2;
-    
-    if( g_angle2mirror[angle] == 2 )
-    {
-      maskStride  = -GEO_WEIGHT_MASK_SIZE;
-      maskStride2 = -width;
-      sadMask     = &g_globalGeoEncSADmask[g_angle2mask[g_GeoParams[splitDir][0]]]
-                      [( GEO_WEIGHT_MASK_SIZE - 1 - g_weightOffset[hIdx][wIdx][splitDir][1] ) * GEO_WEIGHT_MASK_SIZE
-                                                  + g_weightOffset[hIdx][wIdx][splitDir][0]
-                      ];
-    }
-    else if( g_angle2mirror[angle] == 1 )
-    {
-      stepX       = -1;
-      maskStride2 = width;
-      maskStride  = GEO_WEIGHT_MASK_SIZE;
-      sadMask     = &g_globalGeoEncSADmask[g_angle2mask[g_GeoParams[splitDir][0]]]
-                      [     GEO_WEIGHT_MASK_SIZE *     g_weightOffset[hIdx][wIdx][splitDir][1]
-                        + ( GEO_WEIGHT_MASK_SIZE - 1 - g_weightOffset[hIdx][wIdx][splitDir][0] )
-                      ];
-    }
-    else
-    {
-      maskStride  = GEO_WEIGHT_MASK_SIZE;
-      maskStride2 = -width;
-      sadMask     = &g_globalGeoEncSADmask[g_angle2mask[g_GeoParams[splitDir][0]]]
-                      [   g_weightOffset[hIdx][wIdx][splitDir][1] * GEO_WEIGHT_MASK_SIZE
-                        + g_weightOffset[hIdx][wIdx][splitDir][0]
-                      ];
-    }
-    int org_stride  = rng.get( width, g_fastUnitTest ? 256 : 1024 );
-    int cur_stride  = rng.get( width, g_fastUnitTest ? 256 : 1024 );
-    std::vector<Pel> orgBuf( org_stride * height );
-    std::vector<Pel> curBuf( cur_stride * height );
-
-    DistParam dtParam;
-    dtParam.org.buf = orgBuf.data();
-    dtParam.org.stride = org_stride;
-    dtParam.cur.buf = curBuf.data();
-    dtParam.cur.stride = cur_stride;
-    dtParam.mask = sadMask;
-    dtParam.maskStride = maskStride;
-    dtParam.maskStride2 = maskStride2;
-    dtParam.org.width = width;
-    dtParam.org.height = height;
-    dtParam.bitDepth = 10;
-    dtParam.subShift = 0; // always 0 for GEO
-    dtParam.applyWeight = 0;  // applyWeight appears to be always zero.
-    dtParam.stepX = stepX;
-
-    std::generate( orgBuf.begin(), orgBuf.end(), g10 );
-    std::generate( curBuf.begin(), curBuf.end(), g10 );
-
-    Distortion sum_ref = ref->m_afpDistortFunc[0][DF_SAD_WITH_MASK]( dtParam );
-    Distortion sum_opt = opt->m_afpDistortFunc[0][DF_SAD_WITH_MASK]( dtParam );
-    passed = compare_value( sstm.str(), sum_ref, sum_opt ) && passed;
-  }
-  return passed;
-}
-
 // The IBC block vector bits of a line of search positions: the SIMD line against the C line, and the column (whose
 // predictors and coordinates are transposed) against getBitsMultiplePredsIBC per vector. The predictors and positions
 // cover the 18 bits of an Mv component, multiples of 4 for the sample-precision candidates, and both orders of the two
@@ -4458,11 +4379,6 @@ static bool test_RdCost()
         }
         passed = check_HADs( &ref, &opt, num_cases, w, h, /*fast=*/true, /*generic=*/true, /*stop=*/true ) && passed;
         passed = check_HADs( &ref, &opt, num_cases, w, h, /*fast=*/false, /*generic=*/true, /*stop=*/true ) && passed;
-      }
-
-      if (w >= GEO_MIN_CU_SIZE && h >= GEO_MIN_CU_SIZE && w <= GEO_MAX_CU_SIZE && h <= GEO_MAX_CU_SIZE)
-      {
-        passed = check_SADwMask( &ref, &opt, num_cases, w, h ) && passed;
       }
     }
   }

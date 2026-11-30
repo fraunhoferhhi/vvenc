@@ -126,7 +126,6 @@ void RdCost::create( bool enableOpt )
   //  m_afpDistortFunc[0][DF_SAD_INTERMEDIATE_BITDEPTH] = RdCost::xGetSAD;
   m_afpDistortFunc[0][DF_HAD_2SAD ] = RdCost::xGetHAD2SADs;
 
-  m_afpDistortFunc[0][DF_SAD_WITH_MASK] = RdCost::xGetSADwMask;
   // m_afpDistortFunc[1] can be used in any case
   memcpy( m_afpDistortFunc[1], m_afpDistortFunc[0], sizeof(m_afpDistortFunc)/2);
 
@@ -2066,65 +2065,6 @@ void RdCost::xGetSAD16X5(const DistParam& rcDtParam, Distortion* cost, bool isCa
   if (isCalCentrePos) cost[2] = (RdCost::xGetSAD16(rcDtParamTmp2)) >> 1;
   cost[3] = (RdCost::xGetSAD16(rcDtParamTmp3)) >> 1;
   cost[4] = (RdCost::xGetSAD16(rcDtParamTmp4)) >> 1;
-}
-
-void RdCost::setDistParamGeo(DistParam &rcDP, const CPelBuf &org, const Pel *piRefY, int iRefStride, const Pel *mask,
-                          int iMaskStride, int stepX, int iMaskStride2, int bitDepth, ComponentID compID)
-{
-  rcDP.bitDepth = bitDepth;
-  rcDP.compID   = compID;
-
-  // set Original & Curr Pointer / Stride
-  rcDP.org        = org;
-  rcDP.cur.buf    = piRefY;
-  rcDP.cur.stride = iRefStride;
-
-  // set Mask
-  rcDP.mask        = mask;
-  rcDP.maskStride  = iMaskStride;
-  rcDP.stepX       = stepX;
-  rcDP.maskStride2 = iMaskStride2;
-
-  // set Block Width / Height
-  rcDP.cur.width                     = org.width;
-  rcDP.cur.height                    = org.height;
-  rcDP.maximumDistortionForEarlyExit = MAX_DISTORTION;
-
-  // set Cost function for motion estimation with Mask
-  rcDP.distFunc = m_afpDistortFunc[0][DF_SAD_WITH_MASK];
-}
-
-Distortion RdCost::xGetSADwMask(const DistParam &rcDtParam)
-{
-  const Pel *    org             = rcDtParam.org.buf;
-  const Pel *    cur             = rcDtParam.cur.buf;
-  const Pel *    mask            = rcDtParam.mask;
-  const int      cols            = rcDtParam.org.width;
-  int            rows            = rcDtParam.org.height;
-  const int      subShift        = rcDtParam.subShift;
-  const int      subStep         = (1 << subShift);
-  const int      strideCur       = rcDtParam.cur.stride * subStep;
-  const int      strideOrg       = rcDtParam.org.stride * subStep;
-  const int      strideMask      = rcDtParam.maskStride * subStep;
-  const int      stepX           = rcDtParam.stepX;
-  const int      strideMask2     = rcDtParam.maskStride2;
-  const uint32_t distortionShift = DISTORTION_PRECISION_ADJUSTMENT(rcDtParam.bitDepth);
-
-  Distortion sum = 0;
-  for (; rows != 0; rows -= subStep)
-  {
-    for (int n = 0; n < cols; n++)
-    {
-      sum += abs(org[n] - cur[n]) * *mask;
-      mask += stepX;
-    }
-    org += strideOrg;
-    cur += strideCur;
-    mask += strideMask;
-    mask += strideMask2;
-  }
-  sum <<= subShift;
-  return (sum >> distortionShift);
 }
 
 Distortion RdCost::getBvCostMultiplePredsIBC(int x, int y, bool useIMV)
