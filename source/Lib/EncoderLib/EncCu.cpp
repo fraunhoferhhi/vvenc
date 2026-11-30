@@ -671,6 +671,10 @@ bool EncCu::xCheckBestMode( CodingStructure *&tempCS, CodingStructure *&bestCS, 
   // The next mode starts from the CU's start contexts again. The reset waits for the next reader (xRestoreStartCtx): when
   // this was the CU's last mode before a split or its finish, those overwrite the contexts and the reset is skipped.
   m_startCtxPending = true;
+#if defined( _DEBUG )
+  m_pendingCtx      = m_CABACEstimator->getCtx();
+  m_CABACEstimator->setCtxResetPending( true );
+#endif
   return bestCSUpdated;
 
 }
@@ -682,17 +686,44 @@ void EncCu::xRestoreStartCtx()
 {
   if( m_startCtxPending )
   {
+    xEndPendingCtx();
     m_CABACEstimator->getCtx() = m_CurrCtx->start;
-    m_startCtxPending          = false;
   }
 }
 
 // An unconditional reset to the CU's start contexts, which also makes a pending one void.
 void EncCu::xSetStartCtx()
 {
+  xEndPendingCtx();
   m_CABACEstimator->getCtx() = m_CurrCtx->start;
-  m_startCtxPending          = false;
 }
+
+// Ends a pending reset whose contexts are about to be overwritten. Debug builds check that no one read them meanwhile: a
+// reader that codes with the estimator before xRestoreStartCtx would use the last mode's contexts.
+void EncCu::xEndPendingCtx()
+{
+#if defined( _DEBUG )
+  xCheckPendingCtxUnused();
+  m_CABACEstimator->setCtxResetPending( false );
+#endif
+  m_startCtxPending = false;
+}
+
+#if defined( _DEBUG )
+void EncCu::xCheckPendingCtxUnused() const
+{
+  if( !m_startCtxPending )
+  {
+    return;
+  }
+  const CtxStore& pending = static_cast<const CtxStore&>( m_pendingCtx );
+  const CtxStore& cur     = static_cast<const CtxStore&>( m_CABACEstimator->getCtx() );
+  for( unsigned i = 0; i < ContextSetCfg::NumberOfContexts; i++ )
+  {
+    CHECK( memcmp( &pending[i], &cur[i], sizeof( BinProbModel ) ), "the estimator was used while a context reset was pending (no xRestoreStartCtx)" );
+  }
+}
+#endif
 
 void xCheckFastCuChromaSplitting( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner&  partitioner, ComprCUCtx& cuECtx )
 {
@@ -1217,8 +1248,8 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
   // Finishing CU
   // set context states: the best mode's contexts, which xCheckBestMode saved in this call (bestCS has a CU); swapped, not
   // copied, because m_CurrCtx->best is not read again before the next xCheckBestMode on this level overwrites it
+  xEndPendingCtx();
   m_CABACEstimator->getCtx().swap( m_CurrCtx->best );
-  m_startCtxPending = false;
 
   // QP from last processed CU for further processing
   //copy the qp of the last non-chroma CU

@@ -265,6 +265,10 @@ private:
   std::vector<CtxPair>  m_CtxBuffer;
   CtxPair*              m_CurrCtx;
   bool                  m_startCtxPending;  ///< reset the estimator to m_CurrCtx->start before its next read (see xCheckBestMode)
+#if defined( _DEBUG )
+  Ctx                   m_pendingCtx;       ///< the estimator's contexts when the reset became pending, which no one may change
+  void xCheckPendingCtxUnused() const;
+#endif
   CtxCache*             m_CtxCache;
 
   //  Data : encoder control
@@ -371,6 +375,7 @@ private:
   bool xCheckBestMode         ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const EncTestMode& encTestmode, const bool useEDO = false );
   void xRestoreStartCtx       ();
   void xSetStartCtx           ();
+  void xEndPendingCtx         ();
 
   void xCheckRDCostIntra      ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const EncTestMode& encTestMode );
   void xCheckRDCostInter      ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const EncTestMode& encTestMode );

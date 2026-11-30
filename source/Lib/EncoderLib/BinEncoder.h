@@ -140,6 +140,9 @@ public:
   virtual void            setBinStorage     ( bool b )                      = 0;
   virtual const BinStore* getBinStore       ()                        const = 0;
   virtual BinEncIf*       getTestBinEncoder ()                        const = 0;
+#if defined( _DEBUG )
+  bool                    m_ctxResetPending = false;   // the contexts are stale until their user resets them (EncCu)
+#endif
 };
 
 
@@ -277,7 +280,11 @@ class BitEstimator : public BitEstimatorBase
 public:
   BitEstimator ();
   ~BitEstimator() {}
-  void encodeBin    ( unsigned bin, unsigned ctxId )  { m_Ctx[ctxId].estFracBitsUpdate( bin, m_EstFracBits ); }
+  void encodeBin    ( unsigned bin, unsigned ctxId )
+  {
+    CHECKD( m_ctxResetPending, "a bin estimated with stale contexts: EncCu's context reset is pending (no xRestoreStartCtx)" );
+    m_Ctx[ctxId].estFracBitsUpdate( bin, m_EstFracBits );
+  }
   void encodeBinTrm ( unsigned bin )                  { m_EstFracBits += BinProbModel::estFracBitsTrm( bin ); }
   void            setBinStorage     ( bool b )        {}
   const BinStore* getBinStore       ()          const { return 0; }

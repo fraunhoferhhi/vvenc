@@ -69,6 +69,9 @@ public:
 
   const Ctx&  getCtx                    ()                                            const   { return m_BinEncoder.getCtx();  }
   Ctx&        getCtx                    ()                                                    { return m_BinEncoder.getCtx();  }
+#if defined( _DEBUG )
+  void        setCtxResetPending        ( bool pending )                                      { m_BinEncoder.m_ctxResetPending = pending; }
+#endif
 
   void        start                     ()                                                    { m_BinEncoder.start(); }
   void        resetBits                 ()                                                    { m_BinEncoder.resetBits(); }
