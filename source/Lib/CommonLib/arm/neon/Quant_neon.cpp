@@ -562,10 +562,85 @@ static void invResDPCMVerNeon( const TCoeffSig* coef, const ptrdiff_t coefStride
   }
 }
 
+// Quant::xFindFirstPos (moved from DepQuant) with the control flow of the x86 kernel: whole 4x4 subblocks from the last one backwards until one holds
+// a coefficient above the threshold, then coefficient by coefficient. A subblock's test is one compare of the largest
+// absolute value of its four rows; vabsq_s32 wraps INT32_MIN like _mm_abs_epi32 and the signed max keeps it the
+// smallest, so the test is true exactly when x86's is.
+static void findFirstPosNeon( int& firstTestPos, const TCoeff* tCoeff, const ScanElement* scan, int width, int log2SbbWidth, int log2SbbHeight,
+                              int defaultTh, bool zeroOutForThres, int zeroOutWidth, int zeroOutHeight )
+{
+  if( firstTestPos >= 16 && log2SbbWidth == 2 && log2SbbHeight == 2 )
+  {
+    CHECKD( ( firstTestPos & 15 ) != 15, "xFindFirstPos with 4x4 sub-blocks must start at a sub-block's last position" );
+    const int       sbbSize = 16;
+    const ptrdiff_t stride  = width;
+
+    // move to the start of the current subblock
+    firstTestPos -= sbbSize - 1;
+
+    for( ; firstTestPos >= 0; firstTestPos -= sbbSize )
+    {
+      const ScanElement& sbbStart = scan[firstTestPos];
+      if( zeroOutForThres && ( sbbStart.x >= zeroOutWidth || sbbStart.y >= zeroOutHeight ) )
+      {
+        continue;
+      }
+
+      // the subblock is dense: 4 rows of 4 in raster order
+      const TCoeff*   row  = &tCoeff[sbbStart.idx];
+      const int32x4_t row0 = vld1q_s32( row );
+      const int32x4_t row1 = vld1q_s32( row + stride );
+      const int32x4_t row2 = vld1q_s32( row + 2 * stride );
+      const int32x4_t row3 = vld1q_s32( row + 3 * stride );
+
+      const int32x4_t max01  = vmaxq_s32( vabsq_s32( row0 ), vabsq_s32( row1 ) );
+      const int32x4_t max23  = vmaxq_s32( vabsq_s32( row2 ), vabsq_s32( row3 ) );
+      const int32x4_t maxAbs = vmaxq_s32( max01, max23 );
+      if( horizontal_max_s32x4( maxAbs ) > defaultTh )
+      {
+        break;
+      }
+    }
+
+    if( firstTestPos >= 0 )
+    {
+      // a coefficient was found: back to the end of its subblock for the coefficient-wise search
+      firstTestPos += sbbSize - 1;
+    }
+  }
+
+  for( ; firstTestPos >= 0; firstTestPos-- )
+  {
+    const ScanElement& pos = scan[firstTestPos];
+    if( zeroOutForThres && ( pos.x >= zeroOutWidth || pos.y >= zeroOutHeight ) )
+    {
+      continue;
+    }
+    if( abs( tCoeff[pos.idx] ) > defaultTh )
+    {
+      break;
+    }
+  }
+}
+
+// Quant::xAllZeroLevels4x4: |c| * quantScale against zeroLimit for the 16 coefficients
+static bool allZeroLevels4x4Neon( const TCoeff* src, ptrdiff_t stride, int quantScale, int zeroLimit )
+{
+  const int32x4_t qs  = vdupq_n_s32( quantScale );
+  int32x4_t       mx  = vdupq_n_s32( 0 );
+  for( int r = 0; r < 4; r++, src += stride )
+  {
+    mx = vmaxq_s32( mx, vmulq_s32( vabsq_s32( vld1q_s32( src ) ), qs ) );
+  }
+  return horizontal_max_s32x4( mx ) < zeroLimit;
+}
+
 template<>
 void Quant::_initQuantARM<NEON>()
 {
   xNeedRdoq = needRdoqNeon;
+  xFindFirstPos     = findFirstPosNeon;
+  xAllZeroLevels4x4 = allZeroLevels4x4Neon;
   xDeQuant  = dequantNeon;
   xQuant    = quantNeon;
 

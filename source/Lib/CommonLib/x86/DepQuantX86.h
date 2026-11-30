@@ -798,74 +798,7 @@ namespace vvenc {
 #endif
     }
 
-    template<X86_VEXT vext>
-    void findFirstPos( int& firstTestPos, const TCoeff* tCoeff, const DQIntern::TUParameters& tuPars, int defaultTh, bool zeroOutForThres, int zeroOutWidth, int zeroOutHeight )
-    {
-      if( firstTestPos >= 15 && tuPars.m_log2SbbWidth == 2 && tuPars.m_log2SbbHeight == 2 )
-      {
-        const int sbbSize = tuPars.m_sbbSize;
-        // move the pointer to the beginning of the current subblock
-        firstTestPos -= ( sbbSize - 1 );
-
-        const __m128i xdfTh = _mm_set1_epi32( defaultTh );
-        // for each position in the coefficient scan of a subblock, the raster position it holds
-        static const uint8_t scanToRasterPos[16] = { 0, 4, 1, 8, 5, 2, 12, 9, 6, 3, 13, 10, 7, 14, 11, 15 };
-        const __m128i scanToRaster = _mm_loadu_si128( ( const __m128i* ) scanToRasterPos );
-#if _DEBUG
-        for( int i = 0; i < sbbSize; i++ )
-        {
-          const int base = tuPars.m_scanId2BlkPos[firstTestPos].idx;
-          CHECKD( tuPars.m_scanId2BlkPos[firstTestPos + i].idx != base + ( scanToRasterPos[i] >> 2 ) * tuPars.m_width + ( scanToRasterPos[i] & 3 ), "not the scan of a subblock" );
-        }
-#endif
-
-        // for each subblock
-        for( ; firstTestPos >= 0; firstTestPos -= sbbSize )
-        {
-          // skip zeroed out blocks
-          // for 64-point transformation the coding order takes care of that
-          if( zeroOutForThres && ( tuPars.m_scanId2BlkPos[firstTestPos].x >= zeroOutWidth || tuPars.m_scanId2BlkPos[firstTestPos].y >= zeroOutHeight ) )
-          {
-            continue;
-          }
-
-          // check each line of the subblock for coefficients larger than the threshold
-          // assumming the subblocks are dense 4x4 blocks in raster scan order with the stride of tuPars.m_width
-          int pos = tuPars.m_scanId2BlkPos[firstTestPos].idx;
-          const __m128i xdf0 = _mm_cmpgt_epi32( _mm_abs_epi32( _mm_loadu_si128( ( const __m128i* ) & tCoeff[pos] ) ), xdfTh );
-          pos += tuPars.m_width;
-          const __m128i xdf1 = _mm_cmpgt_epi32( _mm_abs_epi32( _mm_loadu_si128( ( const __m128i* ) & tCoeff[pos] ) ), xdfTh );
-          pos += tuPars.m_width;
-          const __m128i xdf2 = _mm_cmpgt_epi32( _mm_abs_epi32( _mm_loadu_si128( ( const __m128i* ) & tCoeff[pos] ) ), xdfTh );
-          pos += tuPars.m_width;
-          const __m128i xdf3 = _mm_cmpgt_epi32( _mm_abs_epi32( _mm_loadu_si128( ( const __m128i* ) & tCoeff[pos] ) ), xdfTh );
-
-          // one bit per coefficient, in scan order: the highest one set is the position wanted, with no loop over the subblock
-          const __m128i xdf  = _mm_packs_epi16( _mm_packs_epi32( xdf0, xdf1 ), _mm_packs_epi32( xdf2, xdf3 ) );
-          const int     mask = _mm_movemask_epi8( _mm_shuffle_epi8( xdf, scanToRaster ) );
-          if( mask )
-          {
-            firstTestPos += Log2( mask );
-            return;
-          }
-        }
-        return;
-      }
-
-      for( ; firstTestPos >= 0; firstTestPos-- )
-      {
-        if( zeroOutForThres && ( tuPars.m_scanId2BlkPos[firstTestPos].x >= zeroOutWidth ||
-                                tuPars.m_scanId2BlkPos[firstTestPos].y >= zeroOutHeight ) )
-        {
-          continue;
-        }
-        if( abs( tCoeff[tuPars.m_scanId2BlkPos[firstTestPos].idx] ) > defaultTh )
-        {
-          break;
-        }
-      }
-    }
-
+    
     // The state chain of DQIntern::dequantCoeffs, state = ( 32040 >> ( ( state << 2 ) + ( ( level & 1 ) << 1 ) ) ) & 3,
     // four levels per step. Index: state << 4 | the parities of 4 scan positions (bit k = position k, run from k = 3 down
     // to 0). Entry: the state after them << 4 | ( the state before position k ) >> 1 in bit k.
@@ -1004,7 +937,6 @@ void DepQuant::_initDepQuantX86()
   m_updateStatesEOS     = DQInternSimd::updateStatesEOS<vext>;
   m_dequantCoeffs       = DQInternSimd::dequantCoeffs<vext>;
   m_updateStates        = DQInternSimd::updateStates<vext>;
-  m_findFirstPos        = DQInternSimd::findFirstPos<vext>;
   m_populateTrellis     = xPopulateTrellis<DQInternSimd::KernelsX86<vext>>;
 }
 template void DepQuant::_initDepQuantX86<SIMDX86>();

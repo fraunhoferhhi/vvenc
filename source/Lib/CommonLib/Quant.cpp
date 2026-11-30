@@ -325,9 +325,43 @@ void Quant::invResDPCMVerCore( const TCoeffSig* coef, const ptrdiff_t coefStride
   }
 }
 
+void Quant::findFirstPosCore( int& firstTestPos, const TCoeff* tCoeff, const ScanElement* scan, int /*width*/, int /*log2SbbWidth*/, int /*log2SbbHeight*/,
+                              int th, bool zeroOut, int zeroOutWidth, int zeroOutHeight )
+{
+  for( ; firstTestPos >= 0; firstTestPos-- )
+  {
+    if( zeroOut && ( scan[firstTestPos].x >= zeroOutWidth || scan[firstTestPos].y >= zeroOutHeight ) )
+    {
+      continue;
+    }
+    if( abs( tCoeff[scan[firstTestPos].idx] ) > th )
+    {
+      break;
+    }
+  }
+}
+
+bool Quant::allZeroLevels4x4Core( const TCoeff* src, ptrdiff_t stride, int quantScale, int zeroLimit )
+{
+  for( int y = 0; y < 4; y++, src += stride )
+  {
+    for( int x = 0; x < 4; x++ )
+    {
+      CHECKD( int64_t( abs( src[x] ) ) * quantScale > std::numeric_limits<int32_t>::max(), "the product must fit 32 bits" );
+      if( abs( src[x] ) * quantScale >= zeroLimit )
+      {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 Quant::Quant( const Quant* other, bool useScalingLists, bool enableOpt ) : m_RDOQ( 0 ), m_useRDOQTS( false ), m_dLambda( 0.0 )
 {
   xInitScalingList( other, useScalingLists );
+  xFindFirstPos     = findFirstPosCore;
+  xAllZeroLevels4x4 = allZeroLevels4x4Core;
   xDeQuant       = DeQuantCore;
   xQuant         = QuantCore;
   xNeedRdoq      = needRdoqCore;
@@ -620,7 +654,7 @@ void Quant::dequant(const TransformUnit& tu,
   }
 }
 
-void Quant::init( int rdoq, bool bUseRDOQTS, int thrVal, bool )
+void Quant::init( int rdoq, bool bUseRDOQTS, int thrVal, int sbbSkipThrVal, bool )
 {
 
   // TODO: pass to init() a single variable containing (quantization) flags,
@@ -629,6 +663,7 @@ void Quant::init( int rdoq, bool bUseRDOQTS, int thrVal, bool )
   m_RDOQ             = rdoq;
   m_useRDOQTS        = bUseRDOQTS;
   m_thrVal           = thrVal;
+  m_sbbSkipThrVal    = sbbSkipThrVal;
 }
 
 /** set flat matrix value to quantized coefficient

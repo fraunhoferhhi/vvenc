@@ -55,8 +55,6 @@ POSSIBILITY OF SUCH DAMAGE.
   
 namespace vvenc {
 
-static const int prefix_ctx[7]  = { 0, 0, 0, 3, 6, 10, 15 };
-
 const uint8_t g_sigCtxOfsSum [32] = { 0, 1, 1, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3 };
 const uint8_t g_sigCtxOfsDiag[MAX_NUM_CH][128] = { { 8, 8, 4, 4, 4 }, { 4, 4 } };   // 0 from there on
 const uint8_t g_absCtxOfsDiag[MAX_NUM_CH][128] = { { 15, 10, 10, 5, 5, 5, 5, 5, 5, 5 }, { 5 } };
@@ -85,12 +83,12 @@ struct CoeffCodingContext::SizeInfo
     log2WidthInGroups = Log2( widthInGroups );
     scan              = getScanOrder( SCAN_GROUPED_4x4, log2Width, log2Height );
     scanCG            = getScanOrder( SCAN_UNGROUPED, Log2( widthInGroups ), Log2( heightInGroups ) );
-    maxLastPosX       = g_uiGroupIdx[std::min<unsigned>( JVET_C0024_ZERO_OUT_TH, width ) - 1];
-    maxLastPosY       = g_uiGroupIdx[std::min<unsigned>( JVET_C0024_ZERO_OUT_TH, height ) - 1];
-    lastOffsetX       = chType == CH_C ? 0 : prefix_ctx[log2Width];
-    lastOffsetY       = chType == CH_C ? 0 : prefix_ctx[log2Height];
-    lastShiftX        = chType == CH_C ? Clip3( 0, 2, int( width >> 3 ) ) : ( log2Width + 1 ) >> 2;
-    lastShiftY        = chType == CH_C ? Clip3( 0, 2, int( height >> 3 ) ) : ( log2Height + 1 ) >> 2;
+    maxLastPosX       = lastPosMaxGroup( log2Width );
+    maxLastPosY       = lastPosMaxGroup( log2Height );
+    lastOffsetX       = lastPosCtxOffset( chType, log2Width );
+    lastOffsetY       = lastPosCtxOffset( chType, log2Height );
+    lastShiftX        = lastPosCtxShift( chType, log2Width );
+    lastShiftY        = lastPosCtxShift( chType, log2Height );
   }
 };
 
@@ -164,40 +162,42 @@ CoeffCodingContext::CoeffCodingContext( const TransformUnit& tu, ComponentID com
   , m_bdpcm                     (bdpcm)
   , m_tplBuf                    (tplBuf + m_width * m_height - 1)
 {
-  if( tplBuf && ( tu.mtsIdx[ component ] != MTS_SKIP || tu.cu->slice->tsResidualCodingDisabled ) )
+  if( tplBuf && scanPosLast != DeferTplClear && ( tu.mtsIdx[ component ] != MTS_SKIP || tu.cu->slice->tsResidualCodingDisabled ) )
   {
     // With a known last position (scanPosLast >= 0) only positions up to it are read, and the templates only write to
-    // positions before those. The diagonal scan of the groups bounds their rows. The buffer runs backwards from position 0,
-    // so these rows are at its end.
+    // positions before those. The diagonal scan of the groups and the scanned region (at most 32 rows, the zero-out) bound
+    // their rows. The buffer runs backwards from position 0, so these rows are at its end.
     unsigned rows = m_height;
     if( scanPosLast >= 0 )
     {
       const auto& lastGroup = m_scanCG[scanPosLast >> m_log2CGSize];
-      rows = std::min<unsigned>( m_height, ( lastGroup.x + lastGroup.y + 1u ) << m_log2CGHeight );
+      rows = std::min<unsigned>( std::min<unsigned>( JVET_C0024_ZERO_OUT_TH, m_height ), ( lastGroup.x + lastGroup.y + 1u ) << m_log2CGHeight );
     }
     memset( tplBuf + ( m_height - rows ) * m_width, 0, rows * m_width * sizeof( CtxTpl ) );
   }
 }
 
+// The deferred part of the constructor (scanPosLast = DeferTplClear): clears the template buffer rows the positions up to
+// scanPosLast can read or write (as the constructor does for a known last position)
+void CoeffCodingContext::clearTemplates( int scanPosLast )
+{
+  CHECKD( scanPosLast < 0, "clearTemplates needs a last position" );
+  const auto&    lastGroup = m_scanCG[scanPosLast >> m_log2CGSize];
+  const unsigned rows      = std::min<unsigned>( std::min<unsigned>( JVET_C0024_ZERO_OUT_TH, m_height ), ( lastGroup.x + lastGroup.y + 1u ) << m_log2CGHeight );
+  CtxTpl*        tplBuf    = m_tplBuf - ( m_width * m_height - 1 );
+  memset( tplBuf + ( m_height - rows ) * m_width, 0, rows * m_width * sizeof( CtxTpl ) );
+}
+
 void CoeffCodingContext::initSubblock( int SubsetId, bool sigGroupFlag )
 {
-  m_subSetId                = SubsetId;
-  m_subSetPos               = m_scanCG[m_subSetId].idx;
-  m_subSetPosY              = m_subSetPos >> m_log2WidthInGroups;
-  m_subSetPosX              = m_subSetPos - ( m_subSetPosY << m_log2WidthInGroups );
-  m_minSubPos               = m_subSetId << m_log2CGSize;
-  m_maxSubPos               = m_minSubPos + ( 1 << m_log2CGSize ) - 1;
+  // the group's own flag is not among the neighbours the sig group context reads, so it can be set after it
+  initSubblockRegular( SubsetId );
   if( sigGroupFlag )
   {
     m_sigCoeffGroupFlag.set ( m_subSetPos );
   }
-  unsigned  CGPosY    = m_subSetPosY;
-  unsigned  CGPosX    = m_subSetPosX;
-  unsigned  sigRight  = unsigned( ( CGPosX + 1 ) < m_widthInGroups  ? m_sigCoeffGroupFlag[ m_subSetPos + 1               ] : false );
-  unsigned  sigLower  = unsigned( ( CGPosY + 1 ) < m_heightInGroups ? m_sigCoeffGroupFlag[ m_subSetPos + m_widthInGroups ] : false );
-  m_sigGroupCtxId     = Ctx::SigCoeffGroup[m_chType]( sigRight | sigLower );
-  unsigned  sigLeft   = unsigned( CGPosX > 0 ? m_sigCoeffGroupFlag[m_subSetPos - 1              ] : false );
-  unsigned  sigAbove  = unsigned( CGPosY > 0 ? m_sigCoeffGroupFlag[m_subSetPos - m_widthInGroups] : false );
+  unsigned  sigLeft   = unsigned( m_subSetPosX > 0 ? m_sigCoeffGroupFlag[m_subSetPos - 1              ] : false );
+  unsigned  sigAbove  = unsigned( m_subSetPosY > 0 ? m_sigCoeffGroupFlag[m_subSetPos - m_widthInGroups] : false );
   m_sigGroupCtxIdTS   = Ctx::TsSigCoeffGroup( sigLeft  + sigAbove );
 }
 

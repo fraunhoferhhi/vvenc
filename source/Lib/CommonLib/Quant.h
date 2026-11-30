@@ -109,7 +109,15 @@ public:
   virtual ~Quant();
 
   // initialize class
-  virtual void init( int rdoq = 0, bool useRDOQTS = false, int thrVal = 8, bool keepHighBand = false );
+  virtual void init( int rdoq, bool useRDOQTS, int thrVal, int sbbSkipThrVal, bool keepHighBand );
+  // The all-zero sub-block limit of RDOQ2 and DQ on |coeff| * qScale: sbbSkipThrVal (SbbSkipThr, 6 fractional bits) half
+  // quantization steps of 1 << halfStepShift each (0: off). Exact for halfStepShift >= 6 (the >> 6 drops only zero bits);
+  // clamped to 32 bits, which no |coeff| * qScale reaches.
+  static int sbbSkipLimit( int sbbSkipThrVal, int halfStepShift )
+  {
+    CHECKD( halfStepShift < 6 || halfStepShift > 40, "the sub-block skip limit assumes 6 <= halfStepShift <= 40" );
+    return int( std::min<int64_t>( ( int64_t( sbbSkipThrVal ) << halfStepShift ) >> 6, std::numeric_limits<int>::max() ) );
+  }
 
 public:
 
@@ -154,6 +162,18 @@ private:
 #endif
 
 public:
+  // The highest scan position at or below firstTestPos whose coefficient's magnitude exceeds th (-1 if none), skipping the
+  // positions in the zero-out region (zeroOut: x >= zeroOutWidth or y >= zeroOutHeight). scan: the block's scan, width its
+  // stride. With 4x4 sub-blocks (log2SbbWidth == log2SbbHeight == 2) firstTestPos must be the last position of a sub-block
+  // (the SIMD versions test whole sub-blocks).
+  void    ( *xFindFirstPos )      ( int& firstTestPos, const TCoeff* tCoeff, const ScanElement* scan, int width, int log2SbbWidth, int log2SbbHeight,
+                                    int th, bool zeroOut, int zeroOutWidth, int zeroOutHeight );
+  static void findFirstPosCore    ( int& firstTestPos, const TCoeff* tCoeff, const ScanElement* scan, int width, int log2SbbWidth, int log2SbbHeight,
+                                    int th, bool zeroOut, int zeroOutWidth, int zeroOutHeight );
+  // Whether all 16 coefficients of a 4x4 block (rows of stride) quantize to level 0: |c| * quantScale < zeroLimit. The
+  // products must fit 32 bits.
+  bool    ( *xAllZeroLevels4x4 )  ( const TCoeff* src, ptrdiff_t stride, int quantScale, int zeroLimit );
+  static bool allZeroLevels4x4Core( const TCoeff* src, ptrdiff_t stride, int quantScale, int zeroLimit );
   bool    ( *xNeedRdoq )          ( const TCoeff* pCoeff, size_t numCoeff, int quantCoeff, int64_t offset, int shift );
   // the BDPCM residual in place: each coefficient minus its left (horizontal) or upper (vertical) neighbour
   void    ( *xFwdResDPCM )        ( TCoeffSig* coef, const ptrdiff_t stride, const int width, const int height, const bool vertical );
@@ -178,6 +198,7 @@ protected:
   double   m_dLambda;
   TCoeffSig m_tmpBdpcm[1 << ( MAX_TB_LOG2_SIZEY << 1 )];
   int      m_thrVal;
+  int      m_sbbSkipThrVal;   // the all-zero sub-block limit of RDOQ2 and DQ in half quantization steps, 6 fractional bits (0: off)
 
 private:
   double   m_lambdas[MAX_NUM_COMP];

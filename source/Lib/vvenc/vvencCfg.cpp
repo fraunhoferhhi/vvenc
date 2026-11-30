@@ -713,10 +713,10 @@ VVENC_DECL void vvenc_config_default(vvenc_config *c )
   c->m_ccalfOnly                               = 0;
   c->m_levelLambdaVal                          = VVENC_SET_LEVEL_LAMBDA(1.0);
 
+  c->m_sbbSkipThrVal                           = VVENC_SET_SBB_SKIP_THR(1.0);
   c->m_reservedInt32 = 0;
   memset( c->m_reservedInt8_7, 0, sizeof(c->m_reservedInt8_7) );
   memset( c->m_reservedDouble, 0, sizeof(c->m_reservedDouble) );
-  memset( c->m_reservedInt8_3, 0, sizeof(c->m_reservedInt8_3) );
 
   // init default preset
   vvenc_init_preset( c, vvencPresetMode::VVENC_MEDIUM );
@@ -2718,6 +2718,7 @@ VVENC_DECL int vvenc_init_preset( vvenc_config *c, vvencPresetMode preset )
   c->m_ccalf                           = 0;
   c->m_CIIP                            = 0;
   c->m_DepQuantEnabled                 = 0;
+  c->m_sbbSkipThrVal                   = VVENC_SET_SBB_SKIP_THR(1.0);
   c->m_DMVR                            = 0;
   c->m_EDO                             = 0;
   c->m_Geo                             = 0;
@@ -3413,6 +3414,7 @@ VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLeve
     css << "TMVP:" << c->m_TMVPModeId << " ";
 
     css << "DQ:" << c->m_DepQuantEnabled << " ";
+    css << "SbbSkipThr:" << c->m_sbbSkipThrVal / 64.0 << " ";
     css << "SDH:" << c->m_SignDataHidingEnabled << " ";
     css << "CST:" << c->m_dualITree << " ";
     css << "BDOF:" << c->m_BDOF << " ";

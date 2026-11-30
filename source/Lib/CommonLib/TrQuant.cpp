@@ -311,6 +311,7 @@ void TrQuant::init( const Quant* otherQuant,
                     const bool scalingListsEnabled,
                     const bool bEnc,
                     const int  thrVal,
+                    const int  sbbSkipThrVal,
                     const bool keepHighBand,
                     const double levelLambdaScale
 )
@@ -322,7 +323,7 @@ void TrQuant::init( const Quant* otherQuant,
 
   m_quant = new(std::nothrow) DepQuant( otherQuant, bEnc, scalingListsEnabled );
   CHECK( !m_quant, "allocation failed" );
-  m_quant->init( rdoq, bUseRDOQTS, thrVal, keepHighBand );
+  m_quant->init( rdoq, bUseRDOQTS, thrVal, sbbSkipThrVal, keepHighBand );
   m_quant->setLevelLambdaScale( levelLambdaScale );
 }
 

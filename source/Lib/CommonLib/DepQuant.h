@@ -281,7 +281,7 @@ namespace DQIntern
     int64_t           m_QScale;
     TCoeff            m_maxQIdx;
     TCoeff            m_thresLast;
-    TCoeff            m_thresSSbb;
+    TCoeff            m_thresSSbb;      // the trellis skips a sub-block whose |coeff| * qScale are all below it (xPopulateTrellis)
     TCoeff            m_thresDefault;   // the threshold on absolute coefficients without scaling lists
     // distortion normalization
     int               m_DistShift;
@@ -319,7 +319,7 @@ namespace DQIntern
   {
   public:
     Quantizer() {}
-    void   init            ( int dqThrVal ) { m_DqThrVal = dqThrVal; }
+    void   init            ( int dqThrVal, int sbbSkipThrVal ) { m_DqThrVal = dqThrVal; m_SbbSkipThrVal = sbbSkipThrVal; }
     void   initQuantBlock  ( const TransformUnit& tu, const ComponentID compID, const QpParam& cQP, const double lambda, QuantBlockMemo& memo );
     void   dequantBlock    ( const TransformUnit& tu, const ComponentID compID, const QpParam& cQP, CoeffBuf& recCoeff, bool enableScalingLists, int* piDequantCoef, DequantCoeffsFunc dequant ) const;
     void   initQuantBlock  ( const TransformUnit& tu, const ComponentID compID, const QpParam& cQP, const double lambda, int gValue = -1 );
@@ -352,6 +352,7 @@ namespace DQIntern
     int64_t psyCredit      ( int64_t qIdx, int64_t org16 ) const { return ( m_psyBonus * std::min<int64_t>( qIdx << 4, org16 ) ) >> 4; }
 
     int               m_DqThrVal;
+    int               m_SbbSkipThrVal;   // the sub-block skip limit in half quantization steps, 6 fractional bits (0: off)
     // psy-rdoq's strength (0: off); where it acts, see usesPsyRdoq
     double            m_psyRdoqStrength = 0.0;
   };
@@ -542,7 +543,7 @@ public:
   virtual void quant  (       TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP, const Ctx& ctx );
   virtual void dequant( const TransformUnit& tu, CoeffBuf& dstCoeff, const ComponentID compID, const QpParam& cQP );
   
-  virtual void init   ( int rdoq = 0, bool useRDOQTS = false, int dqThrVal = 8, bool keepHighBand = false );
+  virtual void init   ( int rdoq, bool useRDOQTS, int dqThrVal, int sbbSkipThrVal, bool keepHighBand );
   // LevelLambda: the scale of the lambda in the luma level decisions
   void setLevelLambdaScale( double scale ) { m_levelLambdaScale = scale; }
   // psy-rdoq strength (0: off), see DQIntern::Quantizer::usesPsyRdoq
@@ -556,6 +557,9 @@ private:
   // DepQuantDecide.h: templates on the set of per-coefficient kernels (PointerKernels in DepQuant.cpp, one per SIMD translation unit)
   template<class Kernels>
   void    xDecideAndUpdate  ( const TCoeff absCoeff, const DQIntern::ScanInfo& scanInfo, bool zeroOut, int quantCoeff);
+  // the states a sub-block's skip path starts from, kept at its last position (SCAN_SOCSBB): by xDecideAndUpdate, and by
+  // xPopulateTrellis for an all-zero sub-block it decides at its first position only
+  void    xSaveSkipStates   () { ::memcpy( &m_state_skip, &m_state_curr, DQIntern::StateMemSkipCpySize ); }
   template<class Kernels>
   void    xDecide           ( const DQIntern::ScanInfo &scanInfo, const TCoeff absCoeff, const int lastOffset, DQIntern::Decisions &decisions, bool zeroOut, int quantCoeff );
   template<class Kernels>
@@ -601,7 +605,6 @@ public:
   void( *m_updateStates )( const DQIntern::ScanInfo& scanInfo, const DQIntern::Decisions& decisions, DQIntern::StateMem& curr );
   DQIntern::DequantCoeffsFunc m_dequantCoeffs;   // the dequantization kernel of the SIMD level in use (m_quant.dequantBlock)
   void( *m_updateStatesEOS )( const DQIntern::ScanInfo& scanInfo, const DQIntern::Decisions& decisions, const DQIntern::StateMem& skip, DQIntern::StateMem& curr, DQIntern::CommonCtx& commonCtx );
-  void( *m_findFirstPos )( int& firstTestPos, const TCoeff* tCoeff, const DQIntern::TUParameters& tuPars, int defaultTh, bool zeroOutForThres, int zeroOutWidth, int zeroOutHeight );
   // xPopulateTrellis with the kernels of the SIMD level in use; without scaling lists the only indirect call of a block's trellis
   void( *m_populateTrellis )( DepQuant& dq, const DQIntern::TUParameters& tuPars, const int firstTestPos, const TCoeff* tCoeff,
                               const bool zeroOut, const int effWidth, const int effHeight, const int quantCoeff );

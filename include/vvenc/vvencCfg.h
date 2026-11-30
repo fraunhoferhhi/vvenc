@@ -801,8 +801,10 @@ typedef struct vvenc_config
   uint8_t             m_QPFractionVal;                                                   // fractional part of the QP in constant-QP mode in 1/256 steps (0..255, default: 0), the effective QP is m_QP + m_QPFraction / 256
 #define VVENC_SET_FGA_STRENGTH(s) ((uint8_t)((s)*64+0.5))
   uint8_t             m_fgaStrengthVal;                                                  // Film grain strength as the fraction of the analysed strength, as a fixed point value with 6 fractional bits (default 1.0, 0 disables the grain)
-  int8_t              m_keepHighBand;                                                    // experimental: 1: keep more fine detail at high rates (with DepQuant, on slices up to QP 27): a QT split of square CUs over 32 whose
-                                                                                         // finest detail a 64-point transform would zero, and a trellis that keeps more of a luma transform's upper frequencies (default 0: off)
+#define VVENC_SET_SBB_SKIP_THR(t) ((uint8_t)((t)*64+0.5))
+  uint8_t             m_sbbSkipThrVal;                                                   // RDOQ2 and dependent quantization: a sub-block (below the first coded one, not DC) whose |coeff| * qScale all lie below this
+                                                                                         // many half quantization steps is decided all zero without its per-coefficient search, as a fixed point value with 6
+                                                                                         // fractional bits [0...4.0) (default 1.0: in RDOQ2 the levels that round to 0; 0: off)
 #define VVENC_SET_CUTREE_PIC_STRENGTH(s) ((uint8_t)((s)*32+0.5))
   uint8_t             m_cuTreePicStrength;                                               // CU-tree (BIM 1), random access: picture QPs from the CU tree's dependency estimate
                                                                                          // in place of the temporal layers' QP offsets, scaled by this 5-bit fixed point value (default 0: off),
@@ -835,7 +837,9 @@ typedef struct vvenc_config
                                                                                          // it keeps, as a multiplier with 6 fractional bits (0 ... 255, i.e. 0 ... 3.98; default 0: off; 1.0 is the grain tune's
                                                                                          // strength); no effect where DepQuant is off and on transform-skip blocks
                                                                                          // for convenience use VVENC_SET_PSYRDOQ_STRENGTH, e.g. VVENC_SET_PSYRDOQ_STRENGTH(1.0)
-  int8_t              m_reservedInt8_3[1];                                               // with the fields above in place of a seventh reserved double: the same layout on every ABI
+  int8_t              m_keepHighBand;                                                    // experimental: 1: keep more fine detail at high rates (with DepQuant, on slices up to QP 27): a QT split of square CUs over 32 whose
+                                                                                         // finest detail a 64-point transform would zero, and a trellis that keeps more of a luma transform's upper frequencies (default 0: off)
+                                                                                         // with the fields above in place of a seventh reserved double: the same layout on every ABI
 
   // internal state variables
   bool                m_configDone;                                                      // state variable, Private context used for internal data ( do not change )

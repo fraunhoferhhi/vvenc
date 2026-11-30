@@ -641,6 +641,7 @@ int parse( int argc, char* argv[], vvenc_config* c, std::ostream& rcOstr )
   IStreamToEnum<int8_t>             toMtProfile                   ( &c->m_mtProfile,                   &MtAbrevToIntMap );
   IStreamToInt8                     toNumParallelGOPs             ( &c->m_numParallelGOPs );
   IStreamToFixedPointU8             toFgaStrength                 ( &c->m_fgaStrengthVal, 6 );
+  IStreamToFixedPointU8             toSbbSkipThr                  ( &c->m_sbbSkipThrVal, 6 );
 
   po::Options opts;
   if( m_easyMode )
@@ -1029,6 +1030,7 @@ int parse( int argc, char* argv[], vvenc_config* c, std::ostream& rcOstr )
     ("DepQuant",                                        c->m_DepQuantEnabled,                                "Enable dependent quantization" )
     ("QuantThrVal",                                     c->m_quantThresholdVal,                              "Quantization threshold value for DQ last coefficient search" )
     ("KeepHighBand",                                    toKeepHighBand,                                      "(experimental) With DepQuant, keep more fine detail at high rates, on slices up to QP 27: square CUs over 32 whose finest detail a 64-point transform would zero are split, and the trellis drops fewer luma coefficients in the upper half of a transform's frequencies. Costs bytes (0: off, 1: on)" )
+    ("SbbSkipThr",                                      toSbbSkipThr,                                        "RDOQ2 and DQ: sub-blocks whose coefficients all lie below this many half quantization steps are decided all zero [0...4.0), 1.0: in RDOQ2 the levels that round to 0, 0: off" )
     ("SignHideFlag",                                    c->m_SignDataHidingEnabled,                          "Enable sign data hiding" )
     ("MIP",                                             c->m_MIP,                                            "Enable MIP (matrix-based intra prediction)")
     ("FastMIP",                                         c->m_useFastMIP,                                     "Fast encoder search for MIP (matrix-based intra prediction)")
