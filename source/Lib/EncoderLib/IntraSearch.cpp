@@ -1782,8 +1782,9 @@ void IntraSearch::xIntraCodingLumaQT(CodingStructure& cs, Partitioner& partition
       {
         trGrpBestCost = MAX_DOUBLE;
       }
-      // LFNST is only tested with the first transform, and ISP transforms a different block each time
-      m_pcTrQuant->keepPrimaryCoeffs( modeId == 0 && !cu.ispMode && startLfnstIdx != endLfnstIdx );
+      // LFNST is only tested with the first transform, and ISP transforms a different block each time. Where the LFNST
+      // candidates use the first one's primary transform (lfnstPrimaryOfDct2), they don't read kept coefficients.
+      m_pcTrQuant->keepPrimaryCoeffs( modeId == 0 && !cu.ispMode && startLfnstIdx != endLfnstIdx && lfnstPrimaryOfDct2 == LFNST_PRIMARY_NEW );
       for (int lfnstIdx = startLfnstIdx; lfnstIdx <= endLfnstIdx; lfnstIdx++)
       {
         if (lfnstIdx && modeId)
