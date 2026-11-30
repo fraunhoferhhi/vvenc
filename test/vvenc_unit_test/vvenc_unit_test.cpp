@@ -7803,12 +7803,47 @@ static bool test_LoopFilterPelLuma()
 // The row and block kernels of the film grain analysis, as FGAnalyzer::initKernels() selects them for this CPU,
 // against the scalar kernels, on random rows of widths 1..70 and two large widths, with extreme values. Nothing may be
 // written past the row.
+
+// The 16x16 DCT-II of VTM's film grain analysis, a matrix multiplication with a rounding shift 8 after each stage
+static void fgaSquaredDct16Reference( const Pel* src, int stride, int maxRange, double* sum )
+{
+  constexpr int N = 16;
+  const TMatrixCoeff* tr = g_trCoreDCT2P16[ TRANSFORM_FORWARD ][ 0 ];
+  int horizontal[ N ][ N ];   // [horizontal frequency][row]
+  for( int u = 0; u < N; u++ )
+  {
+    for( int y = 0; y < N; y++ )
+    {
+      int acc = 0;
+      for( int k = 0; k < N; k++ )
+      {
+        acc += tr[ u * N + k ] * src[ y * stride + k ];
+      }
+      horizontal[ u ][ y ] = ( acc + 128 ) >> 8;
+    }
+  }
+  for( int u = 0; u < N; u++ )
+  {
+    for( int v = 0; v < N; v++ )
+    {
+      int acc = 0;
+      for( int k = 0; k < N; k++ )
+      {
+        acc += horizontal[ u ][ k ] * tr[ v * N + k ];
+      }
+      const int64_t c = Clip3( -maxRange, maxRange, ( acc + 128 ) >> 8 );
+      sum[ u * N + v ] += (double) ( c * c );
+    }
+  }
+}
+
 static bool test_FGAnalyzerKernels()
 {
   printf( "Testing the film grain analysis kernels\n" );
 
   vvenc::FgaRowKernels k;
   vvenc::FGAnalyzer::initKernels( k );
+  g_tCoeffOps.initTCoeffOps();   // fgaSquaredDct16 uses the transform's SIMD
 
   std::mt19937 rng( 7 );
   long long    bad = 0;
@@ -7907,13 +7942,10 @@ static bool test_FGAnalyzerKernels()
         blk[ ( rep % 16 ) * stride + ( rep / 16 ) % 16 ] = 1;   // a single non-zero sample
       }
       bad += vvenc::fgaIsZeroBlockCore( blk.data(), stride ) != k.isZeroBlock( blk.data(), stride );
-      int64_t s1, sq1, s2, sq2;
-      vvenc::fgaBlockSumsCore( blk.data(), stride, s1, sq1 );
-      k.blockSums( blk.data(), stride, s2, sq2 );
-      bad += s1 != s2 || sq1 != sq2;
+      // fgaSquaredDct16 (the transform's DCT-II) against the matrix multiplication of VTM's film grain analysis
       std::vector<double> dct1( 256, 0.5 ), dct2( 256, 0.5 );
-      vvenc::fgaSquaredDct16Core( blk.data(), stride, ( 1 << ( bd + 4 ) ) - 1, dct1.data() );
-      k.squaredDct16( blk.data(), stride, ( 1 << ( bd + 4 ) ) - 1, dct2.data() );
+      fgaSquaredDct16Reference( blk.data(), stride, ( 1 << ( bd + 4 ) ) - 1, dct1.data() );
+      vvenc::fgaSquaredDct16( blk.data(), stride, ( 1 << ( bd + 4 ) ) - 1, dct2.data() );
       bad += dct1 != dct2;
     }
   }

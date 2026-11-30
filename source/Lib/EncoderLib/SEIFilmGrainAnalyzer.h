@@ -91,10 +91,6 @@ struct FgaRowKernels
 
   // Block kernels, on 16x16 blocks.
   bool ( *isZeroBlock ) ( const Pel* src, int stride );
-  void ( *blockSums )   ( const Pel* src, int stride, int64_t& sum, int64_t& sumSq );
-  // 16x16 DCT-II of VVC (rounding shift 8 after each stage, the second stage clipped to +-maxRange); the squared
-  // coefficients are added to sum[ horizontal * 16 + vertical ].
-  void ( *squaredDct16 )( const Pel* src, int stride, int maxRange, double* sum );
 
   // Temporal residual kernel (MCTF::fgaTemporalResidual).
   // Temporal residual of n samples: 2 cur - prev - next, or cur - prev when next is null.
@@ -110,8 +106,9 @@ Pel  fgaRowMaxCore  ( const Pel* src, int n );
 int  fgaFindEqualCore( const Pel* row, int n, Pel value, int* positions );
 void fgaClassifyCore( Pel* row, int n, Pel low, Pel high, Pel weak, Pel strong );
 bool fgaIsZeroBlockCore ( const Pel* src, int stride );
-void fgaBlockSumsCore   ( const Pel* src, int stride, int64_t& sum, int64_t& sumSq );
-void fgaSquaredDct16Core( const Pel* src, int stride, int maxRange, double* sum );
+// 16x16 DCT-II of VVC (rounding shift 8 after each stage, the second stage clipped to +-maxRange); the squared
+// coefficients are added to sum[ horizontal * 16 + vertical ].
+void fgaSquaredDct16    ( const Pel* src, int stride, int maxRange, double* sum );
 void fgaResidualRowCore ( const Pel* cur, const Pel* prev, const Pel* next, int n, Pel* dst );
 
 struct LostGrainSpectrum;   // CommonLib/Picture.h
