@@ -671,7 +671,7 @@ bool EncCu::xCheckBestMode( CodingStructure *&tempCS, CodingStructure *&bestCS, 
   // The next mode starts from the CU's start contexts again. The reset waits for the next reader (xRestoreStartCtx): when
   // this was the CU's last mode before a split or its finish, those overwrite the contexts and the reset is skipped.
   m_startCtxPending = true;
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
   m_pendingCtx      = m_CABACEstimator->getCtx();
   m_CABACEstimator->setCtxResetPending( true );
 #endif
@@ -698,18 +698,18 @@ void EncCu::xSetStartCtx()
   m_CABACEstimator->getCtx() = m_CurrCtx->start;
 }
 
-// Ends a pending reset whose contexts are about to be overwritten. Debug builds check that no one read them meanwhile: a
+// Ends a pending reset whose contexts are about to be overwritten. DEBUG_EXTRA_CHECKS checks that no one read them: a
 // reader that codes with the estimator before xRestoreStartCtx would use the last mode's contexts.
 void EncCu::xEndPendingCtx()
 {
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
   xCheckPendingCtxUnused();
   m_CABACEstimator->setCtxResetPending( false );
 #endif
   m_startCtxPending = false;
 }
 
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
 void EncCu::xCheckPendingCtxUnused() const
 {
   if( !m_startCtxPending )

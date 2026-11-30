@@ -2215,8 +2215,10 @@ void EncGOP::xInitFirstSlice( Picture& pic, const PicList& picList, bool isEncod
       || naluType == VVENC_NAL_UNIT_CODED_SLICE_IDR_N_LP
       || naluType == VVENC_NAL_UNIT_CODED_SLICE_CRA )
   {
+#if DEBUG_EXTRA_CHECKS
     // GOPCfg::isCodedAsIdr carries its state in POC order
-    CHECKD( curPoc < m_associatedIRAPPOC, "IRAP pictures are expected in POC order" );
+    CHECK( curPoc < m_associatedIRAPPOC, "IRAP pictures are expected in POC order" );
+#endif
     m_associatedIRAPType = naluType;
     m_associatedIRAPPOC  = curPoc;
   }

@@ -870,7 +870,7 @@ private:
 
   Distortion  xGetAffineTemplateCost  ( CodingUnit& cu, CPelUnitBuf& origBuf, PelUnitBuf& predBuf, Mv acMvCand[3], int iMVPIdx, int iMVPNum, RefPicList refPicList, int iRefIdx);
   int         xAffinePredSettings     ( const CodingUnit& cu ) const;
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
   void        xCheckAffineDist        ( CodingUnit& cu, const Picture* refPic, const Mv* mv, RefPicList refPicList, const CPelBuf& target, Distortion dist );
 #endif
   void        xCopyAffineAMVPInfo     ( AffineAMVPInfo& src, AffineAMVPInfo& dst );

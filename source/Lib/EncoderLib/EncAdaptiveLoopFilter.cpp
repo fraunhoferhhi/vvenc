@@ -1104,7 +1104,7 @@ bool AlfClipSolver::setBase( AlfCovariance::TE kE, AlfCovariance::Ty ky )
 bool AlfClipSolver::trial( AlfCovariance::TE kE, AlfCovariance::Ty ky, const int k, alf_float_t* f )
 {
   const bool ok = size == 13 ? clipTrial<13>( *this, kE, ky, k, f ) : clipTrial<7>( *this, kE, ky, k, f );
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
   if( ok && f )
   {
     // optimizeFilter takes the trial's coefficients for those of a whole solve
@@ -3797,7 +3797,7 @@ void EncAdaptiveLoopFilter::getPreBlkStats(AlfCovariance* alfCovariance, const A
       if( numDistinctBins <= 2 )
       {
         m_getPreBlkStatsAccumEqualBins( alfCovariance[classIdx], shape, ELocal, yLocal, equalBinsMask );
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
         // the equal-bin kernel adds what getPreBlkStatsAccum does; checked on every 64th block of a thread (a check
         // accumulates two whole covariances)
         static thread_local unsigned numBlocks = 0;

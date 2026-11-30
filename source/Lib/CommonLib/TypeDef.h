@@ -646,6 +646,13 @@ private:
 #define CHECKD(c,x)
 #endif // _DEBUG
 
+// Extra consistency checks of speed-ups: most of them run the slower code path a speed-up replaces as well (a whole
+// solve, the full trellis, the sub-block loop, a new prediction for a cache hit, ...) and compare the results, so they
+// make encodes much slower. Off by default; they work in any build (-DDEBUG_EXTRA_CHECKS=1), not only in debug builds.
+#ifndef DEBUG_EXTRA_CHECKS
+#define DEBUG_EXTRA_CHECKS 0
+#endif
+
 // ---------------------------------------------------------------------------
 // static vector
 // ---------------------------------------------------------------------------

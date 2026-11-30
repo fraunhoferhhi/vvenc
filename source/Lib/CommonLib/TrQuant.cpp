@@ -1160,7 +1160,7 @@ void TrQuant::xFwdLfnst(const TransformUnit &tu, const ComponentID compID, const
       lfnstTemp = m_lfnstFwdIn;   // forward low frequency non-separable transform
       coeffTemp = tempCoeff;
 
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
       // The caller's loop (IntraSearch::xIntraCodingLumaQT) keeps the input with an LFNST candidate of a TU's DCT2
       // primary transform and uses it with the next ones of the same prediction.
       const LfnstFwdInKey key = { area, cu.intraDir[toChannelType( compID )], cu.mipFlag };

@@ -2265,7 +2265,7 @@ void CABACWriter::residual_coding( const TransformUnit& tu, ComponentID compID, 
     return;
   }
 
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
   const Ctx ctxBefore( getCtx() );
 #endif
   ts_flag            ( tu, compID );
@@ -2380,7 +2380,7 @@ void CABACWriter::residual_coding( const TransformUnit& tu, ComponentID compID, 
     }
   }
 
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
   {
     // the encoder copies a residual's contexts as Ctx::residualCodingSets
     Ctx expected( ctxBefore );

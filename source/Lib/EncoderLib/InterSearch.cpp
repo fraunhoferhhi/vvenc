@@ -5503,7 +5503,7 @@ Distortion InterSearch::xGetAffineTemplateCost(CodingUnit& cu, CPelUnitBuf& orig
   m_affineTemplateDists.startCu( cu.cs->picture, cu.slice->poc, cu.Y() );
   if( m_affineTemplateDists.find( picRef, mv, mvNum, predSettings, dist ) )
   {
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
     xCheckAffineDist( cu, picRef, mv, refPicList, origBuf.Y(), dist );
 #endif
   }
@@ -5528,7 +5528,7 @@ int InterSearch::xAffinePredSettings( const CodingUnit& cu ) const
   return cu.affineType | int( cu.interDir == 3 ) << 1 | int( m_isBi ) << 2 | int( m_skipPROF ) << 3 | int( m_encOnly ) << 4;
 }
 
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
 // A cached distortion of an affine prediction must be the one the prediction gives (the cache key covers its inputs).
 void InterSearch::xCheckAffineDist( CodingUnit& cu, const Picture* refPic, const Mv* mv, RefPicList refPicList, const CPelBuf& target, Distortion dist )
 {
@@ -5821,7 +5821,7 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
     Distortion dist = 0;
     if( useResults && m_affineMeResults.findDist( mv, dist ) )
     {
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
       xCheckAffineDist( cu, refPic, mv, refPicList, pBuf->Y(), dist );
 #endif
       predIsCurrent = false;
@@ -5898,8 +5898,8 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
     *********************************************************************************/
     double dAffinePara[6];
     const bool stepKnown = useResults && m_affineMeResults.findStep( acMvTemp, dAffinePara, affineParaNum );
-#if defined( _DEBUG )
-    // a step read back must be the one the gradient gives: debug builds compute it anyway
+#if DEBUG_EXTRA_CHECKS
+    // a step read back must be the one the gradient gives: the extra checks compute it anyway
     double knownPara[6];
     std::copy_n( dAffinePara, stepKnown ? affineParaNum : 0, knownPara );
     if( true )
@@ -5949,7 +5949,7 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
         m_affineMeResults.addStep( acMvTemp, dAffinePara, affineParaNum );
       }
     }
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
     CHECK( stepKnown && !std::equal( knownPara, knownPara + affineParaNum, dAffinePara ), "a cached affine gradient step differs from the gradient's" );
 #endif
 

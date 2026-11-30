@@ -1283,8 +1283,8 @@ void DMVR::xProcessDMVR( const CodingUnit& cu, PelUnitBuf& pcYuvDst, const ClpRn
   bool bioAppliedType[MAX_NUM_SUBCU_DMVR] = { false, };
 
   // Do refinement search. A chroma-only call comes after a luma call for this CU, whose refinement the caller restored,
-  // and BDOF only touches luma. Debug builds search anyway and check that it is the refinement restored.
-#if defined( _DEBUG )
+  // and BDOF only touches luma. The extra checks (DEBUG_EXTRA_CHECKS) search anyway and compare with the one restored.
+#if DEBUG_EXTRA_CHECKS
   const int numSubCu = ( cu.lumaSize().height / dy ) * ( cu.lumaSize().width / dx );
   Mv        restoredMvd[MAX_NUM_SUBCU_DMVR];
   std::copy_n( cu.mvdL0SubPu, numSubCu, restoredMvd );
@@ -1415,7 +1415,7 @@ void DMVR::xProcessDMVR( const CodingUnit& cu, PelUnitBuf& pcYuvDst, const ClpRn
       }
     }
   }
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
   CHECK( cu.mccNoLuma() && !std::equal( restoredMvd, restoredMvd + numSubCu, cu.mvdL0SubPu ),
          "a chroma-only DMVR call needs the refinement of the luma call restored in mvdL0SubPu" );
 #endif
@@ -1772,7 +1772,7 @@ void InterPredInterpolation::xPredAffineBlk(const ComponentID compID, const Codi
     return;
   }
 
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
   bool checkCuCall = false;
   std::vector<Pel> cuPred;
   std::vector<Mv>  cuStoredMv;
@@ -1807,8 +1807,19 @@ void InterPredInterpolation::xPredAffineBlk(const ComponentID compID, const Codi
     luma.clpRng          = clpRng;
     xFpAffineLumaCU[enablePROF][bi](luma);
 #if defined( _DEBUG )
-    // The CU call does the sub-block loop below: debug builds run the loop as well and check that both give the same
-    // prediction and stored MVs (the loop also checks the FPP MV restriction).
+    // the FPP MV restriction check of the sub-block loop below, on the MVs the CU call stored
+    for (int h = 0; h < cxHeight; h += blockHeight)
+    {
+      for (int w = 0; w < cxWidth; w += blockWidth)
+      {
+        const int mvVer = std::min<int>(iVerMax, std::max<int>(iVerMin, m_storedMv[h / AFFINE_MIN_BLOCK_SIZE * MVBUFFER_SIZE + w / AFFINE_MIN_BLOCK_SIZE].ver));
+        CHECKD( m_ifpLines && !CU::isMvInRangeFPP( puY + h, blockHeight, mvVer, m_ifpLines, *pps.pcv, iScaleY ), "xPredAffineBlk: FPP MV restriction failed!\n" );
+      }
+    }
+#endif
+#if DEBUG_EXTRA_CHECKS
+    // The CU call does the sub-block loop below: the extra checks run the loop as well and check that both give the same
+    // prediction and stored MVs.
     cuPred.resize( cxWidth * cxHeight );
     for (int h = 0; h < cxHeight; h++)
     {
@@ -1963,7 +1974,7 @@ void InterPredInterpolation::xPredAffineBlk(const ComponentID compID, const Codi
       }
     }
   }
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
   if( checkCuCall )
   {
     for (int h = 0; h < cxHeight; h++)

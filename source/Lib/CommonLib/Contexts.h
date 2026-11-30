@@ -334,7 +334,7 @@ class Ctx : public ContextSetCfg
 public:
   // The context sets residual_coding of a channel type codes outside transform skip (CoeffCodingContext), then the
   // channel type's transform skip flag: all that a TU's residual of that channel type changes (checked in
-  // CABACWriter::residual_coding in debug builds).
+  // CABACWriter::residual_coding with DEBUG_EXTRA_CHECKS).
   static const std::vector<CtxSet>& residualCodingSets( const ChannelType chType );
 
   Ctx();

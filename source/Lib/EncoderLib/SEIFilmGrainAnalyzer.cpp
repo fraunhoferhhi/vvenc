@@ -3411,7 +3411,7 @@ static int lostGrainBand( int mean8 )
 
 // The power of a 16x16 block in the five lowest AC coefficients of fgaSquaredDct16, [u][v] with u + v = 1, 2 (u the
 // horizontal frequency), without computing the other 251. It equals the sum of those five outputs of fgaSquaredDct16
-// bit for bit (checked in debug builds): a coefficient depends only on its own row of the horizontal stage, and the
+// bit for bit (checked with DEBUG_EXTRA_CHECKS): a coefficient depends only on its own row of the horizontal stage, and the
 // integer sums, the rounding, the clipping and the order of the five additions are the same.
 static double lowFrequencyPower16( const Pel* src, int stride, int maxRange )
 {
@@ -3444,7 +3444,7 @@ static double lowFrequencyPower16( const Pel* src, int stride, int maxRange )
     const int64_t c = Clip3( -maxRange, maxRange, ( acc + 128 ) >> 8 );
     low += (double) ( c * c );
   }
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
   double full[ N * N ] = {};
   fgaSquaredDct16( src, stride, maxRange, full );
   double fullLow = 0.0;

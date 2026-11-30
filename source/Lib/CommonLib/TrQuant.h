@@ -138,7 +138,7 @@ private:
   DepQuant* m_quant;          //!< Quantizer
   TCoeff    m_tempInMatrix[48];
   TCoeff    m_lfnstFwdIn[48];     // what the forward LFNST takes from the primary transform; only xFwdLfnst writes it
-#if defined( _DEBUG )
+#if DEBUG_EXTRA_CHECKS
   // the block, component and intra prediction m_lfnstFwdIn was kept for (LFNST_PRIMARY_KEEP)
   struct LfnstFwdInKey
   {

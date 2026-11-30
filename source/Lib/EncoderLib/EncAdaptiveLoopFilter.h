@@ -470,7 +470,7 @@ public:
   void ( *m_getLinBlkInputs )( Pel* ELocal, Pel yLocal[4][4], const Pel* org, const int orgStride, const Pel* rec, const int recStride,
                                const int halfFilterLength, const int transposeIdx );
   // m_getPreBlkStatsAccum for a block with all clipping bins in use and some of them equal (AlfEqualBinRuns), with the
-  // identical result (checked in debug builds)
+  // identical result (checked with DEBUG_EXTRA_CHECKS)
   void ( *m_getPreBlkStatsAccumEqualBins )( AlfCovariance& alfCovariance, const AlfFilterShape& shape, const Pel* ELocal,
                                             const Pel yLocal[4][4], const int equalBinsMask );
   // the covariance sums of one 4x4 chroma block in getBlkStatsCcAlf (E of Cb, y and pixAcc of Cb and Cr) from its ELocal
