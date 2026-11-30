@@ -778,7 +778,7 @@ void EncCu::xInitCULevel( Partitioner &partitioner, const CodingStructure& cs, C
   minDepth = std::max<unsigned>( minDepth, cs.pcv->getMinDepth( cs.slice->sliceType, partitioner.chType ) );
   maxDepth = std::min<unsigned>( maxDepth, cs.pcv->getMaxDepth( cs.slice->sliceType, partitioner.chType ) );
 
-  m_ComprCUCtxList.push_back( ComprCUCtx( minDepth, maxDepth, &relatedCU ) );
+  m_ComprCUCtxList.push_back( ComprCUCtx( maxDepth, &relatedCU ) );
   m_cuCtx = &m_ComprCUCtxList.back();
 
   const bool qtBeforeBt = ( (  cuLeft  &&  cuAbove  && cuLeft ->qtDepth > partitioner.currQtDepth && cuAbove->qtDepth > partitioner.currQtDepth )
@@ -791,7 +791,6 @@ void EncCu::xInitCULevel( Partitioner &partitioner, const CodingStructure& cs, C
   // set features
   ComprCUCtx &cuECtx    = *m_cuCtx;
   cuECtx.qtBeforeBt     = qtBeforeBt;
-  cuECtx.isReusingCu    = m_bestEncCache.isReusingCuValid( cs, partitioner, cs.baseQP );
   // a minimum depth that is not reached yet enforces the QT split: no other mode is tested (except a cached result)
   cuECtx.qtEnforced     = minDepth > partitioner.currQtDepth && partitioner.canSplit( CU_QUAD_SPLIT, cs );
   cuECtx.didHorzSplit   = partitioner.canSplit( CU_HORZ_SPLIT, cs );
@@ -1165,17 +1164,8 @@ bool EncCu::xTryIntraMode( const CodingStructure &cs, Partitioner& partitioner )
     return false;
   }
 
-  // INTRA MODES
-  if (cs.sps->IBC && !cuECtx.bestTU)
-  {
-  }
-  else if( partitioner.isConsIntra() && !cuECtx.bestTU )
-  {
-  }
-  else if ( lumaArea.width == 4 && lumaArea.height == 4 && !slice.isIntra() && !cuECtx.bestTU )
-  {
-  }
-  else if (!(slice.isIRAP() || ( bestCU && CU::isIntra( *bestCU ) ) || !cuECtx.bestTU ||
+  // INTRA MODES: without a result so far, intra is always tried
+  if (!(slice.isIRAP() || ( bestCU && CU::isIntra( *bestCU ) ) || !cuECtx.bestTU ||
     ((!m_pcEncCfg->m_bDisableIntraCUsInInterSlices) && (!relatedCU.isInter || !relatedCU.isIBC) && (
                                   ( cuECtx.bestTU->cbf[0] != 0 ) ||
          ( ( numComp > COMP_Cb ) && cuECtx.bestTU->cbf[1] != 0 ) ||
@@ -1365,7 +1355,7 @@ void EncCu::xNoteInterResult( const CodingStructure& tempCS, const bool isMotion
   }
 
   // FastAMVR: the best RD cost with quarter-sample MVDs and equal weights; without the deblocking cost offset of EDO, as
-  // xSkipsAmvrSearch compares it with the best mode's RD cost
+  // xTryInterImvMode compares it with the best mode's RD cost
   if( m_pcEncCfg->m_fastAMVR && tempCS.cost != MAX_DOUBLE )
   {
     const CodingUnit& cu = *tempCS.cus.front();
@@ -1416,19 +1406,30 @@ void EncCu::xNoteMotionSearchMvd( const CodingUnit& cu )
   }
 }
 
-// True where the AMVR search of the current node is not made: its best mode bestCS is skip (as AMVR speeds 3 and 4
-// do), or the motion search is far behind it or found MVDs too small to save bits on. The last two need a result of
-// the motion search.
-bool EncCu::xSkipsAmvrSearch( const CodingStructure& bestCS ) const
+// The motion search with AMVR (MVDs in whole, 4 or half samples) is tried where AMVR is on. FastAMVR leaves it out where
+// the best mode so far is skip (as AMVR speeds 3 and 4 do), or the motion search without AMVR is far behind it or found
+// MVDs too small to save bits on. The last two need a result of that motion search.
+bool EncCu::xTryInterImvMode( const CodingStructure &cs, const Partitioner& partitioner )
 {
-  if( !m_pcEncCfg->m_fastAMVR || bestCS.cus.empty() )
+  if( !m_pcEncCfg->m_AMVRspeed )
   {
     return false;
   }
-  const ComprCUCtx& cuECtx      = *m_cuCtx;
-  const bool        hasMeResult = cuECtx.meLargestMvd >= 0 && cuECtx.meCost != MAX_DOUBLE;
-  return bestCS.cus.front()->skip
-      || ( hasMeResult && ( cuECtx.meCost > AMVR_ME_BEHIND_RATIO * bestCS.cost || cuECtx.meLargestMvd < AMVR_MIN_MVD ) );
+
+  const ComprCUCtx&      cuECtx = *m_cuCtx;
+  const CodingStructure* bestCS = cuECtx.bestCS;
+  if( m_pcEncCfg->m_fastAMVR && bestCS )
+  {
+    const bool hasMeResult = cuECtx.meLargestMvd >= 0 && cuECtx.meCost != MAX_DOUBLE;
+    if( bestCS->cus.front()->skip
+      || ( hasMeResult && ( cuECtx.meCost > AMVR_ME_BEHIND_RATIO * bestCS->cost || cuECtx.meLargestMvd < AMVR_MIN_MVD ) ) )
+    {
+      return false;
+    }
+  }
+
+  xCountTriedMode( cs, partitioner );
+  return true;
 }
 
 // True where the AMVR search of the current node leaves out 4-sample MVDs
@@ -1437,7 +1438,7 @@ bool EncCu::xSkips4PelAmvr() const
   return m_pcEncCfg->m_fastAMVR && m_cuCtx->meLargestMvd >= 0 && m_cuCtx->meLargestMvd < AMVR_4PEL_MIN_MVD;
 }
 
-void xCheckFastCuChromaSplitting( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner&  partitioner, ComprCUCtx& cuECtx )
+static void xCheckFastCuChromaSplitting( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner&  partitioner, ComprCUCtx& cuECtx )
 {
   const uint32_t uiLPelX = tempCS->area.Cb().lumaPos().x;
   const uint32_t uiTPelY = tempCS->area.Cb().lumaPos().y;
@@ -1777,8 +1778,7 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
 
       m_cIntraSearch.reset();
 
-      // xInitCULevel already checked this at the CU's base QP, and nothing it reads has changed since
-      bool isReuseCU = qp == cs.baseQP ? cuECtx.isReusingCu : m_bestEncCache.isReusingCuValid( cs, partitioner, qp );
+      const bool isReuseCU = m_bestEncCache.isReusingCuValid( cs, partitioner, qp );
 
       bool checkIbc = m_pcEncCfg->m_IBCMode && bestCS->picture->useIBC && (partitioner.chType == CH_L);
       if ((m_pcEncCfg->m_IBCFastMethod>3) && (cs.area.lwidth() * cs.area.lheight()) > (16 * 16))
@@ -1807,9 +1807,8 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
             xCheckRDCostInter( tempCS, bestCS, partitioner, qp );
           }
 
-          if( m_pcEncCfg->m_AMVRspeed && !xSkipsAmvrSearch( *bestCS ) )
+          if( xTryInterImvMode( cs, partitioner ) )
           {
-            xCountTriedMode( cs, partitioner );
             xCheckRDCostInterIMV( tempCS, bestCS, partitioner, qp );
           }
         }
@@ -5010,9 +5009,9 @@ void EncCu::xReuseCachedResult( CodingStructure *&tempCS, CodingStructure *&best
 
   xEncodeDontSplit( *tempCS,         partitioner );
   xCheckDQP       ( *tempCS,         partitioner );
-  if( CU::isInter( cu ) && tempCS->cus.size() == 1 )
+  if( CU::isInter( cu ) )
   {
-    m_cuCtx->nonSkipWasTested |= !cu.skip;   // as xNoteInterResult does for the inter mode that found the cached result
+    xNoteInterResult( *tempCS, false );   // as for the inter mode that found the cached result (its motion search notes are not read after a reuse)
   }
   xCheckBestMode  (  tempCS, bestCS, m_EDO );
 }

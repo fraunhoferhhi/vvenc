@@ -66,7 +66,8 @@ static inline void getAreaIdxNew(const Area& area, const PreCalcValues &pcv, uns
 }
 
 //////////////////////////////////////////////////////////////////////////
-// some utility interfaces that expose some functionality that can be used without concerning about which particular controller is used
+// CacheBlkInfoCtrl - what the encoder found for every CU size and position of the current CTU: the best modes, motion
+//                    vectors and SBT decisions; read by later tests of the same area (also from other split paths)
 //////////////////////////////////////////////////////////////////////////
 
 static const int MAX_STORED_CU_INFO_REFS = 4;
@@ -103,6 +104,8 @@ private:
 public:
   CacheBlkInfoCtrl() : m_codedCUInfoBuf( nullptr ) {}
   ~CacheBlkInfoCtrl () { destroy(); }
+  CacheBlkInfoCtrl( const CacheBlkInfoCtrl& )            = delete;
+  CacheBlkInfoCtrl& operator=( const CacheBlkInfoCtrl& ) = delete;
 
   void create   ( int ctuSize );
   void destroy  ();
@@ -198,17 +201,14 @@ struct ComprCUCtx
 {
   ComprCUCtx() = default;
 
-  ComprCUCtx( const uint32_t _minDepth, const uint32_t _maxDepth, CodedCUInfo* _relatedCU )
-    : minDepth      ( _minDepth  )
-    , maxDepth      ( _maxDepth  )
+  ComprCUCtx( const uint32_t _maxDepth, CodedCUInfo* _relatedCU )
+    : maxDepth      ( _maxDepth  )
     , relatedCU     ( _relatedCU )
   {
   }
 
-  unsigned          minDepth             = 0;
   unsigned          maxDepth             = 0;
   CodedCUInfo*      relatedCU            = nullptr;          // the cached info of the CU's area (CacheBlkInfoCtrl)
-  bool              isReusingCu          = false;            // a cached result of the CU can be reused (BestEncInfoCache)
   bool              qtEnforced           = false;            // the QT split is enforced (min. depth): no other mode is tested
   // the best result so far (EncCu::xCheckBestMode)
   CodingStructure*  bestCS               = nullptr;

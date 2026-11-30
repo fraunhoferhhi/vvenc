@@ -387,6 +387,7 @@ private:
   void xInitCULevel           ( Partitioner& pm, const CodingStructure& cs, CodedCUInfo& relatedCU, const CodingUnit* cuLeft, const CodingUnit* cuAbove );
   void xFinishCULevel         ();
   bool xTryInterMeMode        ( const CodingStructure& cs, const Partitioner& pm );
+  bool xTryInterImvMode       ( const CodingStructure& cs, const Partitioner& pm );
   bool xTryIntraMode          ( const CodingStructure& cs, Partitioner& pm );
   bool xTryIbcMode            ( const CodingStructure& cs, const Partitioner& pm ) const;
   bool xTrySplit              ( const PartSplit split, const CodingStructure& cs, Partitioner& pm, const bool splitTested );
@@ -396,9 +397,8 @@ private:
   void xCountTriedMode        ( const CodingStructure& cs, const Partitioner& pm ) const;
   bool xFastInferMergeSkip    ( const CodingStructure* bestCS ) const;
   // FastAMVR: xNoteMotionSearchMvd keeps the largest MVD of the current node's motion search with equal bi-prediction weights;
-  // xSkipsAmvrSearch and xSkips4PelAmvr say where the AMVR search, or its 4-sample MVDs, cannot pay
+  // xSkips4PelAmvr says where the 4-sample MVDs of the AMVR search cannot pay (xTryInterImvMode: where the whole search cannot)
   void xNoteMotionSearchMvd   ( const CodingUnit& cu );
-  bool xSkipsAmvrSearch       ( const CodingStructure& bestCS ) const;
   bool xSkips4PelAmvr         () const;
 
   // mode tests: qp is the QP of the CU
