@@ -5997,7 +5997,7 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
     if( skipRepeatedTests )
     {
       // Back on MVs this loop already stood on: the step they gave is fixed by them, so from here it only repeats steps, and
-      // none of those can beat uiCostBest. The last of them would leave RdCost's MV predictor as xCalcAffineMVBits does here.
+      // none of those can beat uiCostBest.
       int repeatOf = -1;
       for( int prevIter = 0; prevIter <= iter && repeatOf < 0; prevIter++ )
       {
@@ -6010,8 +6010,6 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
       }
       if( repeatOf >= 0 )
       {
-        const int lastRepeat = m_pcEncCfg->m_Affine > 1 ? repeatOf : repeatOf + ( iIterTime - 1 - iter ) % ( iter + 1 - repeatOf );
-        xCalcAffineMVBits( cu, prevIterMv[lastRepeat], acMvPred );
         break;
       }
     }
@@ -6053,9 +6051,7 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
     {
       if( skipRepeatedTests && testedMvs.testedBefore( ctrlPtMv ) )
       {
-        // cannot beat uiCostBest; xCalcAffineMVBits still runs: it leaves RdCost's MV predictor as the test would
-        xCalcAffineMVBits( cu, ctrlPtMv, acMvPred );
-        return;
+        return;   // cannot beat uiCostBest
       }
       // get error
       Distortion costTemp = predDist( ctrlPtMv );
@@ -6151,9 +6147,7 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
             {
               if( skipRepeatedTests && testedMvs.testedBefore( acMvTemp ) )
               {
-                // cannot beat uiCostBest; xCalcAffineMVBits still runs: it sets RdCost's MV predictor as the test would
-                xCalcAffineMVBits( cu, acMvTemp, acMvPred );
-                continue;
+                continue;   // cannot beat uiCostBest
               }
               Distortion costTemp = predDist( acMvTemp );
               uint32_t bitsTemp = ruiBits;
