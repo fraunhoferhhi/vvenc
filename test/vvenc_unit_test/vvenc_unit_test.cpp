@@ -77,6 +77,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "EncoderLib/EncAdaptiveLoopFilter.h"
 #include "EncoderLib/CuTree.h"
+#include "EncoderLib/GOPCfg.h"
 #include "EncoderLib/BvSearchOps.h"
 #include "EncoderLib/SEIFilmGrainAnalyzer.h"
 
@@ -8990,7 +8991,7 @@ static bool test_BvSearchOps()
 #endif // ENABLE_SIMD_OPT
 
 // CuTree::selectRefs: the references the CU tree analyses a picture with are the first entries of the encoder's lists,
-// taken from the pictures still available (MAX_INT: no reference); CuTree::isCodedAsIdr: the IDR pictures.
+// taken from the pictures still available (MAX_INT: no reference); GOPCfg::isCodedAsIdr: the IDR pictures.
 static bool test_CuTreeRefs()
 {
   struct Case
@@ -9060,7 +9061,7 @@ static bool test_CuTreeRefs()
     bool idrAbove0 = false;
     for( int i = 0; i < 3; i++ )
     {
-      if( CuTree::isCodedAsIdr( true, c.pocs[i], c.cra, c.poc0idr, idrAbove0 ) != c.idr[i] )
+      if( GOPCfg::isCodedAsIdr( true, c.pocs[i], c.cra, c.poc0idr, idrAbove0 ) != c.idr[i] )
       {
         printf( "CuTreeRefs isCodedAsIdr %s: POC %d, expected %d\n", c.name, c.pocs[i], c.idr[i] );
         passed = false;

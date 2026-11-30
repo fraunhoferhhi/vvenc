@@ -50,6 +50,7 @@ POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include "CuTree.h"
+#include "GOPCfg.h"
 #include "EncSlice.h"
 #include "CommonLib/Picture.h"
 #include "Utilities/NoMallocThreadPool.h"
@@ -608,7 +609,7 @@ void CuTree::processPictures( const PicList& picList, AccessUnitList& auList, Pi
   m_frames.erase( m_frames.begin(), eraseEnd );
 }
 
-// Marks the IRAP and IDR pictures as EncGOP::xGetNalUnitType will code them (see isCodedAsIdr). A start-of-intra
+// Marks the IRAP and IDR pictures as EncGOP::xGetNalUnitType will code them (GOPCfg::isCodedAsIdr). A start-of-intra
 // picture is an IRAP. Re-read on every call: at the end of the sequence fixStartOfLastGop can make a picture the start
 // of an intra period.
 void CuTree::xMarkRandomAccess( const PicList& picList )
@@ -624,27 +625,8 @@ void CuTree::xMarkRandomAccess( const PicList& picList )
   for( auto& entry : m_frames )
   {
     Frame& frame = *entry.second;
-    frame.isIdr  = isCodedAsIdr( frame.isIrap, frame.poc, cra, m_encCfg->m_poc0idr, idrAbove0 );
+    frame.isIdr  = GOPCfg::isCodedAsIdr( frame.isIrap, frame.poc, cra, m_encCfg->m_poc0idr, idrAbove0 );
   }
-}
-
-// Whether EncGOP::xGetNalUnitType codes a picture as an IDR. POC 0 with POC0IDR is one. Every other IRAP is one,
-// except under the refresh types CRA and CRA_CRE: there with POC0IDR none is, and without it only the first ones are
-// (the first intra picture is coded as an IDR, and the IRAPs after it until an IDR with a POC above 0 has been coded).
-// Call it in POC order (IRAP pictures are coded in POC order); idrAbove0 carries that state from one call to the next.
-bool CuTree::isCodedAsIdr( bool isIrap, int poc, bool cra, bool poc0idr, bool& idrAbove0 )
-{
-  bool idr = false;
-  if( poc0idr && poc == 0 )
-  {
-    idr = true;
-  }
-  else if( isIrap )
-  {
-    idr = cra ? ! poc0idr && ! idrAbove0 : true;
-  }
-  idrAbove0 = idrAbove0 || ( idr && poc > 0 );
-  return idr;
 }
 
 // The IDR and IRAP pictures that decide which references the picture can use (see refState).
@@ -680,8 +662,7 @@ void CuTree::xGetRefContext( const Frame& cur, bool flush, RefContext& ctx ) con
 // Slice::setDecodingRefreshMarking): a picture that does not exist (POC below 0, or past the end of the sequence) or is
 // coded after the picture is missing; an IDR removes every picture coded before it; and once a picture follows an IRAP
 // (CRA or IDR) in POC order, the pictures before that IRAP are removed too. refCodingNum is -1 for a picture no longer
-// cached. The encoder's quirk that after the first IDR the first CRA's leading pictures cannot use that IDR is not
-// followed. Long-term references and DRAP, which vvenc does not use, are not considered.
+// cached. Long-term references and DRAP, which vvenc does not use, are not considered.
 CuTree::RefState CuTree::refState( int refPoc, int refCodingNum, const RefContext& ctx )
 {
   if( refPoc < 0 )

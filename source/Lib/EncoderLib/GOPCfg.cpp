@@ -1151,6 +1151,21 @@ void GOPCfg::xAdjustNoLPcodingOrder( GOPEntry& gopEntry, const int orgGopId ) co
   return;
 }
 
+bool GOPCfg::isCodedAsIdr( bool isIrap, int poc, bool cra, bool poc0idr, bool& idrAbove0 )
+{
+  bool idr = false;
+  if( poc0idr && poc == 0 )
+  {
+    idr = true;
+  }
+  else if( isIrap )
+  {
+    idr = cra ? ! poc0idr && ! idrAbove0 : true;
+  }
+  idrAbove0 = idrAbove0 || ( idr && poc > 0 );
+  return idr;
+}
+
 } // namespace vvenc
 
 //! \}

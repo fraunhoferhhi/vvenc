@@ -1518,25 +1518,14 @@ vvencNalUnitType EncGOP::xGetNalUnitType( const GOPEntry* _gopEntry ) const
 
   if( gopEntry.m_isStartOfIntra )
   {
-    if( m_pcEncCfg->m_DecodingRefreshType == VVENC_DRT_CRA || m_pcEncCfg->m_DecodingRefreshType == VVENC_DRT_CRA_CRE )
+    // the rule CuTree follows too
+    const bool cra       = m_pcEncCfg->m_DecodingRefreshType == VVENC_DRT_CRA || m_pcEncCfg->m_DecodingRefreshType == VVENC_DRT_CRA_CRE;
+    bool       idrAbove0 = m_lastIDR > 0;
+    if( !GOPCfg::isCodedAsIdr( true, gopEntry.m_POC, cra, m_pcEncCfg->m_poc0idr, idrAbove0 ) )
     {
-      if( m_lastIDR == 0 && !m_pcEncCfg->m_poc0idr )
-      {
-        return VVENC_NAL_UNIT_CODED_SLICE_IDR_W_RADL;
-      }
-      else
-      {
-        return VVENC_NAL_UNIT_CODED_SLICE_CRA;
-      }
+      return VVENC_NAL_UNIT_CODED_SLICE_CRA;
     }
-    else if( m_pcEncCfg->m_DecodingRefreshType == VVENC_DRT_IDR_NO_RADL )
-    {
-      return VVENC_NAL_UNIT_CODED_SLICE_IDR_N_LP;
-    }
-    else
-    {
-      return VVENC_NAL_UNIT_CODED_SLICE_IDR_W_RADL;
-    }
+    return m_pcEncCfg->m_DecodingRefreshType == VVENC_DRT_IDR_NO_RADL ? VVENC_NAL_UNIT_CODED_SLICE_IDR_N_LP : VVENC_NAL_UNIT_CODED_SLICE_IDR_W_RADL;
   }
 
   if( m_pocCRA > 0 && gopEntry.m_POC < m_pocCRA )
@@ -2226,6 +2215,8 @@ void EncGOP::xInitFirstSlice( Picture& pic, const PicList& picList, bool isEncod
       || naluType == VVENC_NAL_UNIT_CODED_SLICE_IDR_N_LP
       || naluType == VVENC_NAL_UNIT_CODED_SLICE_CRA )
   {
+    // GOPCfg::isCodedAsIdr carries its state in POC order
+    CHECKD( curPoc < m_associatedIRAPPOC, "IRAP pictures are expected in POC order" );
     m_associatedIRAPType = naluType;
     m_associatedIRAPPOC  = curPoc;
   }

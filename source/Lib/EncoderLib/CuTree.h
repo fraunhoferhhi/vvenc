@@ -139,7 +139,6 @@ public:
     int          lastPoc;       // the highest POC received
     bool         flush;         // no more pictures will arrive
   };
-  static bool     isCodedAsIdr( bool isIrap, int poc, bool cra, bool poc0idr, bool& idrAbove0 );
   static RefState refState    ( int refPoc, int refCodingNum, const RefContext& ctx );
   static bool     selectRefs  ( const GOPEntry& gopEntry, const RefContext& ctx,
                                 const std::function<int( int )>& codingNumOf, int refPoc[2] );

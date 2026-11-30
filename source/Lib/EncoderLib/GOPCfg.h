@@ -98,6 +98,13 @@ class GOPCfg
     bool m_adjustNoLPcodingOrder;
 
   public:
+    // Whether EncGOP::xGetNalUnitType codes a picture as an IDR. POC 0 with POC0IDR is one. Every other IRAP (a start of an
+    // intra period) is one, except under the refresh types CRA and CRA_CRE: there with POC0IDR none is, and without it
+    // only the first ones are (the first intra picture is coded as an IDR, and the IRAPs after it until an IDR with a POC
+    // above 0 has been coded). Call it in POC order (IRAP pictures are coded in POC order); idrAbove0 carries that state
+    // from one call to the next.
+    static bool isCodedAsIdr( bool isIrap, int poc, bool cra, bool poc0idr, bool& idrAbove0 );
+
     GOPCfg( MsgLog& _m )
       : msg               ( _m )
       , m_gopList         ( nullptr )
