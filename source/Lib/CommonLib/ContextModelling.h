@@ -81,7 +81,8 @@ public:
   static const int DeferTplClear = -2;
   CoeffCodingContext( const TransformUnit& tu, ComponentID component, bool signHide, bool bdpcm = false, CtxTpl* tplBuf = nullptr, int scanPosLast = -1 );
   void clearTemplates( int scanPosLast );
-  // As initSubblock without the sig group flag and the transform-skip context (RDOQ2's regular path never reads it)
+  // The first part of initSubblock, without the sig group flag and the transform-skip context (RDOQ2's regular path
+  // never reads it)
   void initSubblockRegular( int SubsetId )
   {
     m_subSetId          = SubsetId;

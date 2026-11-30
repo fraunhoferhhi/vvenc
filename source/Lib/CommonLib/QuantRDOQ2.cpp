@@ -1217,14 +1217,15 @@ int QuantRDOQ2::xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &com
       }
     }
 
-    // the signs, in raster order over the area the coefficient groups up to the last one's diagonal cover (the levels
-    // outside the scan up to the last position are 0); source and levels have the block's width as stride
+    // the signs, in raster order over the area the coefficient groups up to the last one's diagonal cover, within the
+    // scanned region (at most 32x32, the zero-out; the levels outside the scan up to the last position are 0); source and
+    // levels have the block's width as stride
     {
       CHECKD( iLastScanPos < 0, "a coded block without a last position" );
       const auto&    lastGroup = cctx.cgScan( iLastScanPos >> log2CGSize );
       const unsigned diagEnd   = lastGroup.x + lastGroup.y + 1u;
-      const unsigned rows      = std::min<unsigned>( uiHeight, diagEnd << cctx.log2CGHeight() );
-      const unsigned cols      = std::min<unsigned>( uiWidth,  diagEnd << cctx.log2CGWidth() );
+      const unsigned rows      = std::min<unsigned>( std::min<unsigned>( JVET_C0024_ZERO_OUT_TH, uiHeight ), diagEnd << cctx.log2CGHeight() );
+      const unsigned cols      = std::min<unsigned>( std::min<unsigned>( JVET_C0024_ZERO_OUT_TH, uiWidth  ), diagEnd << cctx.log2CGWidth() );
       for( unsigned y = 0; y < rows; y++ )
       {
         const TCoeff* src = plSrcCoeff + y * uiWidth;
