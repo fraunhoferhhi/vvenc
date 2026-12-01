@@ -1440,9 +1440,11 @@ static void padHorizontal_neon( Pel* src, const ptrdiff_t stride, const int widt
 {
   for( int y = 0; y < height; y++, src += stride )
   {
-    // both edge samples read before the left fill (its stores may alias src[width - 1] for the compiler)
-    const Pel lftPel = src[0];
-    const Pel rgtPel = src[width - 1];
+    // both edge samples read before the left fill (its stores may alias src[width - 1] for the compiler);
+    // an edge sample is read only when its margin is filled, since callers pad one side of a CTU row while
+    // other threads may still be writing the opposite edge
+    const Pel lftPel = marginLeft > 0 ? src[0] : 0;
+    const Pel rgtPel = marginRight > 0 ? src[width - 1] : 0;
     fillRun_neon( src - marginLeft, marginLeft, lftPel );
     fillRun_neon( src + width, marginRight, rgtPel );
   }

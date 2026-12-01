@@ -2951,8 +2951,10 @@ void padHorizontal_SIMD( Pel* src, const ptrdiff_t stride, const int width, cons
 {
   for( int y = 0; y < height; y++, src += stride )
   {
-    fillRun_SIMD<vext>( src - marginLeft, marginLeft, src[0] );
-    fillRun_SIMD<vext>( src + width, marginRight, src[width - 1] );
+    // read an edge sample only when its margin is filled: callers pad one side of a CTU row while
+    // other threads may still be writing the opposite edge (e.g. deblocking of the last CTU column)
+    if( marginLeft > 0 )  fillRun_SIMD<vext>( src - marginLeft, marginLeft, src[0] );
+    if( marginRight > 0 ) fillRun_SIMD<vext>( src + width, marginRight, src[width - 1] );
   }
 }
 
