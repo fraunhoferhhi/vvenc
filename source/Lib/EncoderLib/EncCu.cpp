@@ -3782,8 +3782,9 @@ void EncCu::xCalDebCost( CodingStructure &cs, Partitioner &partitioner )
   //deblock neighbour pixels
   const Size     lumaSize = cu->Y().valid() ? cu->Y().size() : recalcSize( format, cu->chType, CH_L, cu->blocks[cu->chType].size() );
 
-  int verOffset = lumaPos.y > 7 ? 8 : 4;
-  int horOffset = lumaPos.x > 7 ? 8 : 4;
+  // at 4 samples from a CTU boundary the edge filters at most 4 samples, all inside the current CTU: no need to fetch the CTU above/left
+  int verOffset = ( lumaPos.y > 7 && ( lumaPos.y & cs.pcv->maxCUSizeMask ) != 4 ) ? 8 : 4;
+  int horOffset = ( lumaPos.x > 7 && ( lumaPos.x & cs.pcv->maxCUSizeMask ) != 4 ) ? 8 : 4;
 
   LoopFilter::calcFilterStrengths( *cu, true );
 
