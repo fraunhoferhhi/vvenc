@@ -394,8 +394,11 @@ void EncSlice::xInitSliceLambdaQP( Slice* slice )
     const uint32_t startCtuTsAddr    = slice->sliceMap.ctuAddrInSlice[0];
     const uint32_t boundingCtuTsAddr = slice->pic->cs->pcv->sizeInCtus;
 
+    // the first-pass memory index only in the final pass (the first pass runs without a target rate), as the first pass
+    // is still filling the statistics list it reads
     if ((iQP = BitAllocation::applyQPAdaptationSlice (slice, m_pcEncCfg, iQP, dLambda, &slice->pic->picVA.visAct, // updates pic->picInitialQP
                                                       *m_globalCtuQpVector, m_pcRateCtrl->getIntraPQPAStats(),
+                                                      (slice->isIntra() && m_pcEncCfg->m_RCNumPasses == 2 && m_pcEncCfg->m_RCTargetBitrate > 0 ? m_pcRateCtrl->getIntraPQPAIndex (slice->poc) : -1),
                                                       (slice->pps->sliceChromaQpFlag && cqp ? sliceChromaQpOffsetIntraOrPeriodic : nullptr),
                                                       m_pcRateCtrl->getMinNoiseLevels(), startCtuTsAddr, boundingCtuTsAddr)) != BitAllocation::QPA_QP_NOT_SET) // QP OK?
     {
