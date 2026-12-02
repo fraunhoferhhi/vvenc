@@ -635,6 +635,243 @@ static bool allZeroLevels4x4Neon( const TCoeff* src, ptrdiff_t stride, int quant
   return horizontal_max_s32x4( mx ) < zeroLimit;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Scaling lists and the tunes grain and film (Quant.h: xDeQuantScaled, xQuantScaled, xNeedRdoqScaled, xQuantNearest,
+// xLastLevelScanPos, xRaisableLevels). Four coefficients at a time: the blocks have 4, 8, 16 ... coefficients, and the
+// regions whose rows have gaps are 4, 8, 16 or 32 wide. The products |coef| x scale are formed in 64 bits, as in the
+// C code; the scales are positive and the sums ( |coef| x scale + add ) not negative, so they are unsigned.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Quant::xDeQuantScaled: the levels clipped to the input range in 16 bits; the products fit 32 bits (a scale fits 15
+// bits). vrshlq_s32 by -rightShift is the C code's ( product + add ) >> rightShift for rightShift > 0 and its
+// product << -rightShift otherwise.
+static void deQuantScaledNeon( const TCoeffSig* level, const int* dequantCoef, TCoeff* coef, int numCoeff, int rightShift,
+                               int inputMaximum, TCoeff transformMaximum )
+{
+  CHECKD( numCoeff % 4 != 0, "blocks have 4, 8, 16 ... coefficients" );
+  const int16x4_t inMin  = vdup_n_s16( int16_t( -inputMaximum - 1 ) );
+  const int16x4_t inMax  = vdup_n_s16( int16_t( inputMaximum ) );
+  const int32x4_t shift  = vdupq_n_s32( -rightShift );
+  const int32x4_t outMin = vdupq_n_s32( -transformMaximum - 1 );
+  const int32x4_t outMax = vdupq_n_s32( transformMaximum );
+  for( int n = 0; n < numCoeff; n += 4 )
+  {
+    const int16x4_t lev   = vld1_s16( &level[n] );
+    const int32x4_t scale = vld1q_s32( &dequantCoef[n] );
+
+    const int16x4_t clipped = vmin_s16( vmax_s16( lev, inMin ), inMax );
+    const int32x4_t scaled  = vrshlq_s32( vmulq_s32( vmovl_s16( clipped ), scale ), shift );
+    vst1q_s32( &coef[n], vminq_s32( vmaxq_s32( scaled, outMin ), outMax ) );
+  }
+}
+
+// The magnitudes ( |coef| x scale + add ) >> shift of 4 coefficients, each the low 32 bits of the 64-bit value as the
+// C code's TCoeff; sumLo and sumHi keep the 64-bit sums |coef| x scale + add.
+static inline uint32x4_t quantMagnitudes4Neon( const int32x4_t coef, const uint32x4_t scale, const uint64x2_t add,
+                                                const int64x2_t negShift, uint64x2_t& sumLo, uint64x2_t& sumHi )
+{
+  const uint32x4_t absCoef = vreinterpretq_u32_s32( vabsq_s32( coef ) );
+  sumLo = vmlal_u32( add, vget_low_u32( absCoef ), vget_low_u32( scale ) );
+  sumHi = vmlal_u32( add, vget_high_u32( absCoef ), vget_high_u32( scale ) );
+  const uint64x2_t magLo = vshlq_u64( sumLo, negShift );
+  const uint64x2_t magHi = vshlq_u64( sumHi, negShift );
+  return vuzpq_u32( vreinterpretq_u32_u64( magLo ), vreinterpretq_u32_u64( magHi ) ).val[0];
+}
+
+// The signed levels: -magnitude where coef < 0, ( magnitude ^ -1 ) + 1
+static inline int32x4_t withSignOf_s32( const uint32x4_t magnitude, const int32x4_t coef )
+{
+  const int32x4_t negative = vshrq_n_s32( coef, 31 );
+  return vsubq_s32( veorq_s32( vreinterpretq_s32_u32( magnitude ), negative ), negative );
+}
+
+// Quant::xNeedRdoqScaled: the first 4 coefficients with a level end the search, mostly the first ones (the low
+// frequencies come first).
+static bool needRdoqScaledNeon( const TCoeff* coef, const int* quantCoef, int numCoeff, int64_t add, int qBits )
+{
+  CHECKD( numCoeff % 4 != 0, "blocks have 4, 8, 16 ... coefficients" );
+  const uint64x2_t vadd     = vdupq_n_u64( uint64_t( add ) );
+  const int64x2_t  negShift = vdupq_n_s64( -qBits );
+  for( int n = 0; n < numCoeff; n += 4 )
+  {
+    const int32x4_t  c = vld1q_s32( &coef[n] );
+    const uint32x4_t q = vld1q_u32( ( const uint32_t* ) &quantCoef[n] );
+
+    uint64x2_t sumLo, sumHi;
+    if( any_lane_set_u32x4( quantMagnitudes4Neon( c, q, vadd, negShift, sumLo, sumHi ) ) )
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Quant::xQuantScaled. With sum = scaled + add, the C code's remainder scaled - ( magnitude << qBits ) is
+// ( sum mod 2^qBits ) - add. For qBits <= 30 and add <= 2^31 it lies in [ -2^31, 2^30 ), so it is exact in 32 bits from
+// the low halves of the sums; shifted down by qBits - 8 it fits 10 bits. The levels get coef's sign and are narrowed
+// to 16 bits with saturation, which is the clip to the entropy coding range [ -32768, 32767 ].
+static TCoeff quantScaledNeon( const TCoeff* coef, const int* quantCoef, ptrdiff_t stride, int width, int height, int qBits,
+                               int64_t add, TCoeff entropyCodingMaximum, TCoeffSig* level, TCoeff* deltaU )
+{
+  if( width == stride )   // rows without gaps: one long row
+  {
+    width *= height;
+    height = 1;
+  }
+  CHECKD( width % 4 != 0, "rows of 4, 8, 16 ... coefficients" );
+  CHECKD( entropyCodingMaximum != 32767, "the entropy coding range is that of 16 bits (maxLog2TrDynamicRange 15)" );
+  CHECKD( qBits > 30 || add > ( int64_t( 1 ) << 31 ), "the remainders are computed in 32 bits" );
+  const uint64x2_t vadd     = vdupq_n_u64( uint64_t( add ) );
+  const int64x2_t  negShift = vdupq_n_s64( -qBits );
+  const uint32x4_t add32    = vdupq_n_u32( uint32_t( add ) );
+  const uint32x4_t remMask  = vdupq_n_u32( ( uint32_t( 1 ) << qBits ) - 1 );
+  const int32x4_t  remShift = vdupq_n_s32( 8 - qBits );
+  uint32x4_t       absSum   = vdupq_n_u32( 0 );
+  for( int y = 0; y < height; y++, coef += stride, quantCoef += stride, level += stride, deltaU += stride )
+  {
+    for( int x = 0; x < width; x += 4 )
+    {
+      const int32x4_t  c = vld1q_s32( &coef[x] );
+      const uint32x4_t q = vld1q_u32( ( const uint32_t* ) &quantCoef[x] );
+
+      uint64x2_t       sumLo, sumHi;
+      const uint32x4_t mag = quantMagnitudes4Neon( c, q, vadd, negShift, sumLo, sumHi );
+      absSum = vaddq_u32( absSum, mag );
+
+      const uint32x4_t sum32 = vuzpq_u32( vreinterpretq_u32_u64( sumLo ), vreinterpretq_u32_u64( sumHi ) ).val[0];
+      const int32x4_t  rem   = vreinterpretq_s32_u32( vsubq_u32( vandq_u32( sum32, remMask ), add32 ) );
+      vst1q_s32( &deltaU[x], vshlq_s32( rem, remShift ) );
+      vst1_s16( &level[x], vqmovn_s32( withSignOf_s32( mag, c ) ) );
+    }
+  }
+  return TCoeff( horizontal_add_u32x4( absSum ) );
+}
+
+// Quant::xQuantNearest: the magnitudes (they fit 31 bits before the clip, Quant.h) clipped to maxLevel; the signed
+// levels fit 16 bits (maxLevel <= 32767). perPosScale: a scale per coefficient (quantCoef) or the flat one.
+template<bool perPosScale>
+static TCoeff quantNearestRowsNeon( const TCoeff* coef, const int* quantCoef, int scale, ptrdiff_t stride, int width, int height,
+                                    int shift, TCoeff maxLevel, TCoeffSig* level )
+{
+  if( width == stride )   // rows without gaps: one long row
+  {
+    width *= height;
+    height = 1;
+  }
+  CHECKD( width % 4 != 0, "rows of 4, 8, 16 ... coefficients" );
+  CHECKD( maxLevel > 32767, "levels fit 16 bits" );
+  const uint64x2_t vadd     = vdupq_n_u64( uint64_t( 1 ) << ( shift - 1 ) );
+  const int64x2_t  negShift = vdupq_n_s64( -shift );
+  const uint32x4_t vscale   = vdupq_n_u32( uint32_t( scale ) );
+  const uint32x4_t vmax     = vdupq_n_u32( uint32_t( maxLevel ) );
+  uint32x4_t       absSum   = vdupq_n_u32( 0 );
+  for( int y = 0; y < height; y++, coef += stride, level += stride )
+  {
+    const uint32_t* rowScale = perPosScale ? ( const uint32_t* ) quantCoef + y * stride : nullptr;
+    for( int x = 0; x < width; x += 4 )
+    {
+      const int32x4_t  c = vld1q_s32( &coef[x] );
+      const uint32x4_t q = perPosScale ? vld1q_u32( &rowScale[x] ) : vscale;
+
+      uint64x2_t       sumLo, sumHi;
+      const uint32x4_t mag = vminq_u32( quantMagnitudes4Neon( c, q, vadd, negShift, sumLo, sumHi ), vmax );
+      absSum = vaddq_u32( absSum, mag );
+      vst1_s16( &level[x], vmovn_s32( withSignOf_s32( mag, c ) ) );
+    }
+  }
+  return TCoeff( horizontal_add_u32x4( absSum ) );
+}
+
+static TCoeff quantNearestNeon( const TCoeff* coef, const int* quantCoef, int scale, ptrdiff_t stride, int width, int height,
+                                int shift, TCoeff maxLevel, TCoeffSig* level )
+{
+  const auto quantRows = quantCoef ? quantNearestRowsNeon<true> : quantNearestRowsNeon<false>;
+  return quantRows( coef, quantCoef, scale, stride, width, height, shift, maxLevel, level );
+}
+
+// Quant::xLastLevelScanPos. Within a 4x4 sub-block the scan is the diagonal one; g_sbbRasterToScanPos1 gives each raster
+// position its scan position + 1. The largest of these over the levels that are not 0 is the sub-block's last level + 1,
+// or 0 when all are 0. Like the C code's backward search, it returns at the first sub-block (from the end) with a level.
+static const uint8_t g_sbbRasterToScanPos1[16] = { 1, 3, 6, 10, 2, 5, 9, 13, 4, 8, 12, 15, 7, 11, 14, 16 };
+
+static int lastLevelScanPosNeon( const TCoeffSig* level, int width, const ScanElement* scan, int numScanPos, int log2SbbWidth,
+                                 int log2SbbHeight )
+{
+  if( log2SbbWidth != 2 || log2SbbHeight != 2 )
+  {
+    return Quant::lastLevelScanPosCore( level, width, scan, numScanPos, log2SbbWidth, log2SbbHeight );
+  }
+  CHECKD( numScanPos % 16 != 0, "whole 4x4 sub-blocks" );
+  const uint8x16_t scanPos1 = vld1q_u8( g_sbbRasterToScanPos1 );
+  for( int sbbStart = numScanPos - 16; sbbStart >= 0; sbbStart -= 16 )
+  {
+    int16x8_t rows[2];
+    load_s16x4x4( level + scan[sbbStart].idx, width, rows );
+
+    const uint16x8_t nz01    = vtstq_s16( rows[0], rows[0] );
+    const uint16x8_t nz23    = vtstq_s16( rows[1], rows[1] );
+    const uint8x16_t nonZero = vuzpq_u8( vreinterpretq_u8_u16( nz01 ), vreinterpretq_u8_u16( nz23 ) ).val[0];
+    const int        last1   = horizontal_max_u8x16( vandq_u8( nonZero, scanPos1 ) );
+    if( last1 )
+    {
+      return sbbStart + last1 - 1;
+    }
+  }
+  return -1;
+}
+
+// Quant::xRaisableLevels. lead = scaled - ( |level| << shift ) in 64 bits (vmlsl by 1 << shift, shift < 32); for an
+// integer lead, low <= 16 lead <= high is lowLead <= lead <= highLead with lowLead = ceil( low / 16 ) and
+// highLead = floor( high / 16 ), tested as the unsigned lead - lowLead <= highLead - lowLead (a lead below lowLead wraps
+// to a large value).
+template<bool perPosScale>
+static void raisableLevelsRowsNeon( const TCoeff* coef, const int* quantCoef, int scale, const TCoeffSig* level, ptrdiff_t stride,
+                                    int width, int height, int shift, int threshold16, TCoeffSig* mask )
+{
+  if( width == stride )   // rows without gaps: one long row
+  {
+    width *= height;
+    height = 1;
+  }
+  CHECKD( width % 4 != 0, "rows of 4, 8, 16 ... coefficients" );
+  CHECKD( threshold16 <= 0 || threshold16 >= 16, "0 < threshold16 < 16" );
+  CHECKD( shift < 0 || shift > 31, "1 << shift fits 32 bits" );
+  const int64_t    lowLead  = ( ( int64_t( threshold16 ) << shift ) + 15 ) >> 4;
+  const int64_t    highLead = ( int64_t( 32 - threshold16 ) << shift ) >> 4;
+  const uint64x2_t vlow     = vdupq_n_u64( uint64_t( lowLead ) );
+  const uint64x2_t vspan    = vdupq_n_u64( uint64_t( highLead - lowLead ) );
+  const uint32x2_t step     = vdup_n_u32( uint32_t( 1 ) << shift );
+  const uint32x4_t vscale   = vdupq_n_u32( uint32_t( scale ) );
+  for( int y = 0; y < height; y++, coef += stride, level += stride, mask += stride )
+  {
+    const uint32_t* rowScale = perPosScale ? ( const uint32_t* ) quantCoef + y * stride : nullptr;
+    for( int x = 0; x < width; x += 4 )
+    {
+      const int32x4_t  c   = vld1q_s32( &coef[x] );
+      const uint32x4_t q   = perPosScale ? vld1q_u32( &rowScale[x] ) : vscale;
+      const int16x4_t  lev = vld1_s16( &level[x] );
+
+      const uint32x4_t absCoef  = vreinterpretq_u32_s32( vabsq_s32( c ) );
+      const uint32x4_t absLevel = vmovl_u16( vreinterpret_u16_s16( vabs_s16( lev ) ) );
+      const uint64x2_t scaledLo = vmull_u32( vget_low_u32( absCoef ), vget_low_u32( q ) );
+      const uint64x2_t scaledHi = vmull_u32( vget_high_u32( absCoef ), vget_high_u32( q ) );
+      const uint64x2_t leadLo   = vmlsl_u32( scaledLo, vget_low_u32( absLevel ), step );
+      const uint64x2_t leadHi   = vmlsl_u32( scaledHi, vget_high_u32( absLevel ), step );
+      const uint64x2_t inLo     = vvenc_vcleq_u64( vsubq_u64( leadLo, vlow ), vspan );
+      const uint64x2_t inHi     = vvenc_vcleq_u64( vsubq_u64( leadHi, vlow ), vspan );
+      const uint16x4_t inRange  = vmovn_u32( vuzpq_u32( vreinterpretq_u32_u64( inLo ), vreinterpretq_u32_u64( inHi ) ).val[0] );
+      vst1_s16( &mask[x], vreinterpret_s16_u16( vand_u16( inRange, vtst_s16( lev, lev ) ) ) );
+    }
+  }
+}
+
+static void raisableLevelsNeon( const TCoeff* coef, const int* quantCoef, int scale, const TCoeffSig* level, ptrdiff_t stride,
+                                int width, int height, int shift, int threshold16, TCoeffSig* mask )
+{
+  const auto raisableRows = quantCoef ? raisableLevelsRowsNeon<true> : raisableLevelsRowsNeon<false>;
+  raisableRows( coef, quantCoef, scale, level, stride, width, height, shift, threshold16, mask );
+}
+
 template<>
 void Quant::_initQuantARM<NEON>()
 {
@@ -646,6 +883,14 @@ void Quant::_initQuantARM<NEON>()
 
   xFwdResDPCM    = fwdResDPCMNeon;
   xInvResDPCMVer = invResDPCMVerNeon;
+
+  xDeQuantScaled  = deQuantScaledNeon;
+  xQuantScaled    = quantScaledNeon;
+  xNeedRdoqScaled = needRdoqScaledNeon;
+
+  xQuantNearest     = quantNearestNeon;
+  xLastLevelScanPos = lastLevelScanPosNeon;
+  xRaisableLevels   = raisableLevelsNeon;
 }
 
 }  // namespace vvenc
