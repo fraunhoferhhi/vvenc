@@ -231,7 +231,7 @@ void EncGOP::init( const VVEncCfg& encCfg, const GOPCfg* gopCfg, RateCtrl& rateC
   for ( int i = 0; i < maxPicEncoder; i++ )
   {
     EncPicture* picEncoder = new EncPicture;
-    picEncoder->init( encCfg, &m_globalCtuQpVector, sps0, pps0, rateCtrl, threadPool, m_threadRsrc, apsReady );
+    picEncoder->init( encCfg, &m_globalCtuQpVector, sps0, pps0, rateCtrl, threadPool, m_threadRsrc, m_qmTableStore, apsReady );
     m_freePicEncoderList.push_back( picEncoder );
   }
 
@@ -642,6 +642,7 @@ void EncGOP::xProcessPictures( AccessUnitList& auList, PicList& doneList )
   m_gopEncListOutput.pop_front();
 
   xWritePicture( *outPic, auList, false );
+  outPic->qmTables.reset();   // the quantizer tables of its scaling lists are no longer needed (QmTableStore)
 
   // update pending RC
   // first pic has been written to bitstream
@@ -1166,7 +1167,7 @@ void EncGOP::xInitConstraintInfo(ConstraintInfo &ci) const
   ci.noIdrConstraintFlag                          = false;
   ci.noCraConstraintFlag                          = (m_pcEncCfg->m_DecodingRefreshType != VVENC_DRT_CRA && m_pcEncCfg->m_DecodingRefreshType != VVENC_DRT_CRA_CRE);
   ci.noGdrConstraintFlag                          = false;
-  ci.noApsConstraintFlag                          = !m_pcEncCfg->m_alf;
+  ci.noApsConstraintFlag                          = !m_pcEncCfg->m_alf && !m_pcEncCfg->m_psyTune.qm;   // quantization matrices (--qm-min, --chroma-qm-min) are sent in scaling-list APSs
 }
 
 void EncGOP::xInitSPS(SPS &sps) const
@@ -1261,6 +1262,12 @@ void EncGOP::xInitSPS(SPS &sps) const
   sps.entropyCodingSyncEnabled      = m_pcEncCfg->m_entropyCodingSyncEnabled;
   sps.entryPointsPresent            = m_pcEncCfg->m_entryPointsPresent;
   sps.depQuantEnabled               = m_pcEncCfg->m_DepQuantEnabled;
+  // The tune's quantization matrices: scaling lists, sent per picture (xWriteParameterSets). Blocks coded with LFNST
+  // keep a flat quantizer (sps_scaling_matrix_for_lfnst_disabled_flag 1): the lists are written for the frequencies of
+  // the primary transform, LFNST's coefficients are not those, and AV1, which has no such transform, likewise applies
+  // its matrices to two-dimensional transforms only (full_loop.c 2029: IS_2D_TRANSFORM).
+  sps.scalingListEnabled               = m_pcEncCfg->m_psyTune.qm;
+  sps.disableScalingMatrixForLfnstBlks = m_pcEncCfg->m_psyTune.qm;
   sps.signDataHidingEnabled         = m_pcEncCfg->m_SignDataHidingEnabled;
   sps.MTSIntra                      = m_pcEncCfg->m_MTS ;
   sps.ISP                           = m_pcEncCfg->m_ISP;
@@ -1338,6 +1345,8 @@ void EncGOP::xInitPPS(PPS &pps, const SPS &sps) const
   bUseDQP |= m_pcEncCfg->m_usePerceptQPA;
   // CU-tree at strength 0 (with CuTreePicStrength: picture QPs only) leaves every block offset 0: nothing to signal
   bUseDQP |= m_pcEncCfg->hasBlockQpOffsets() && ! ( m_pcEncCfg->useCuTree() && m_pcEncCfg->m_cuTreeStrength == 0 );
+  // the tunes' TPL and the variance boost set a QP per 64x64 block
+  bUseDQP |= m_pcEncCfg->useTuneBlockQps();
 
   if (m_pcEncCfg->m_costMode==VVENC_COST_SEQUENCE_LEVEL_LOSSLESS || m_pcEncCfg->m_costMode==VVENC_COST_LOSSLESS_CODING)
   {
@@ -1401,7 +1410,8 @@ void EncGOP::xInitPPS(PPS &pps, const SPS &sps) const
   }
   pps.sliceChromaQpFlag                 = bChromaDeltaQPEnabled;
   pps.outputFlagPresent                 = false;
-  pps.deblockingFilterOverrideEnabled   = !m_pcEncCfg->m_loopFilterOffsetInPPS;
+  // grain's I-slice deblocking and film's alt-dlf: slices carry their own offsets (EncSlice::xInitSliceLambdaQP)
+  pps.deblockingFilterOverrideEnabled   = !m_pcEncCfg->m_loopFilterOffsetInPPS || m_pcEncCfg->m_psyTune.iDeblock || m_pcEncCfg->m_psyTune.altDlf;
   pps.deblockingFilterDisabled          = m_pcEncCfg->m_bLoopFilterDisable;
 
   if (! pps.deblockingFilterDisabled)
@@ -1437,7 +1447,9 @@ void EncGOP::xInitPPS(PPS &pps, const SPS &sps) const
                                    || pps.deblockingFilterBetaOffsetDiv2[COMP_Cr] != pps.deblockingFilterBetaOffsetDiv2[COMP_Y]
                                    || pps.deblockingFilterTcOffsetDiv2[COMP_Cb] != pps.deblockingFilterTcOffsetDiv2[COMP_Y]
                                    || pps.deblockingFilterTcOffsetDiv2[COMP_Cr] != pps.deblockingFilterTcOffsetDiv2[COMP_Y]);
-    pps.usePPSChromaTool = chromaQPOffsetNotZero || chromaDbfOffsetNotAsLuma;
+    // film's alt-dlf gives Cb and Cr slice offsets of their own: without this flag the slice header carries none and a
+    // decoder filters chroma with luma's
+    pps.usePPSChromaTool = chromaQPOffsetNotZero || chromaDbfOffsetNotAsLuma || m_pcEncCfg->m_psyTune.altDlf;
   }
 
   pps.numRefIdxL0DefaultActive = std::max( m_gopCfg->getDefaultNumActive( 0 ), 1 );
@@ -2450,6 +2462,12 @@ void EncGOP::xInitFirstSlice( Picture& pic, const PicList& picList, bool isEncod
 
     slice->picHeader->cuQpDeltaSubdivInter = m_pcEncCfg->m_usePerceptQPA ? 0 : cuLumaQpSubdiv;
     slice->picHeader->cuQpDeltaSubdivIntra = cuLumaQpSubdiv;
+    if( m_pcEncCfg->useTuneBlockQps() )
+    {
+      // quantization groups of 64x64 inside a larger CTU, AV1's superblock: two subdivisions per quad split
+      const uint32_t subdiv = 2 * std::max( 0, floorLog2( m_pcEncCfg->m_CTUSize ) - TUNE_QP_UNIT_LOG2 );
+      slice->picHeader->cuQpDeltaSubdivInter = slice->picHeader->cuQpDeltaSubdivIntra = subdiv;
+    }
   }
   if( slice->pps->chromaQpOffsetListLen > 0)
   {
@@ -2765,6 +2783,30 @@ int EncGOP::xWriteParameterSets( Picture& pic, AccessUnitList& accessUnit, HLSWr
   if ((( slice->vps->maxLayers > 1 && IrapOrGdrAu) || m_pcEncCfg->m_AccessUnitDelimiter) && !slice->nuhLayerId )
   {
     xWriteAccessUnitDelimiter( accessUnit, slice, IrapOrGdrAu, hlsWriter );
+  }
+
+  // The tune's quantization matrices: the picture's scaling lists. This runs in decoding order, so the parameter set
+  // ids are given and the lists sent in that order (ScalingListApsIds).
+  if( sps.scalingListEnabled )
+  {
+    bool      send  = false;
+    const int apsId = m_scalingListApsIds.assign( pic.qmLevels, slice->TLayer, slice->isIRAP(), send );
+    slice->picHeader->explicitScalingListEnabled = true;
+    slice->picHeader->scalingListApsId           = apsId;
+    for( Slice* picSlice : pic.slices )
+    {
+      picSlice->explicitScalingListUsed = true;
+    }
+    if( send )
+    {
+      APS aps;
+      aps.apsId           = apsId;
+      aps.apsType         = SCALING_LIST_APS;
+      aps.temporalId      = slice->TLayer;
+      aps.chromaPresent   = sps.chromaFormatIdc != CHROMA_400;
+      aps.qmScalingLists = &pic.qmTables->lists;
+      actualTotalBits += xWriteAPS( accessUnit, &aps, hlsWriter, VVENC_NAL_UNIT_PREFIX_APS );
+    }
   }
 
   // send ALF APS

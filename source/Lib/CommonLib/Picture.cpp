@@ -259,6 +259,7 @@ void Picture::reset()
   picOutOffset         = 0;
 
   picVA.reset();
+  qmTables.reset();
   for( auto& spectra : lostGrainSpectra )
   {
     spectra.clear();

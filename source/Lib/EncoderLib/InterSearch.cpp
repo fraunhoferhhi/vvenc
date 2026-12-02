@@ -1133,6 +1133,13 @@ Distortion InterSearch::xPatternRefinement( const CPelBuf* pcPatternKey,
   return uiDistBest;
 }
 
+// Film's single-reference factor: a uni-predicted motion cost x Essential's uni_psy_bias in percent
+// (product_coding_loop.c 1793-1795), for the uni / bi choice only; unset costs (MAX_UINT and above) stay unset
+static Distortion biasedUniPredCost( const Distortion cost, const int uniPredBias )
+{
+  return cost >= MAX_UINT ? cost : cost * uniPredBias / 100;
+}
+
 //! search of the best candidate for inter prediction
 bool InterSearch::predInterSearch(CodingUnit& cu, Partitioner& partitioner, double& bestCostInter, const CodingUnit* bestCU)
 {
@@ -1729,7 +1736,13 @@ bool InterSearch::predInterSearch(CodingUnit& cu, Partitioner& partitioner, doub
     }
 
     uiLastModeTemp = uiLastMode;
-    if ( uiCostBi <= uiCost[0] && uiCostBi <= uiCost[1])
+    // film's single-reference factor: on a noisy picture bi-prediction competes with the uni-predicted costs x
+    // Essential's factor; the costs kept are the true ones
+    const int  uniPredBias = cu.cs->picture->uniPredBias;
+    const bool chooseBi    = uniPredBias == 100
+                               ? uiCostBi <= uiCost[0] && uiCostBi <= uiCost[1]
+                               : uiCostBi <= biasedUniPredCost( uiCost[0], uniPredBias ) && uiCostBi <= biasedUniPredCost( uiCost[1], uniPredBias );
+    if ( chooseBi )
     {
       bestCostInter = uiCostBi;
       uiLastMode = 2;
@@ -1774,7 +1787,7 @@ bool InterSearch::predInterSearch(CodingUnit& cu, Partitioner& partitioner, doub
     {
       cu.BcwIdx = BCW_DEFAULT; // Reset to default for the Non-NormalMC modes.
     }
-    uiHevcCost = (uiCostBi <= uiCost[0] && uiCostBi <= uiCost[1]) ? uiCostBi : ((uiCost[0] <= uiCost[1]) ? uiCost[0] : uiCost[1]);
+    uiHevcCost = chooseBi ? uiCostBi : ((uiCost[0] <= uiCost[1]) ? uiCost[0] : uiCost[1]);
     if (m_pcEncCfg->m_Affine > 2)
     {
       if (cu.slice->TLayer > 3)
@@ -3953,6 +3966,10 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
           const CPelBuf& orgResi = orgResiBuf.get(compID);
 
           nonCoeffDist = m_pcRdCost->getDistPart(zeroBuf, orgResi, channelBitDepth, compID, DF_SSE); // initialized with zero residual distortion
+          if( m_pcRdCost->usePsyTuneDist() )   // the tunes' rules: without the residual the block is its prediction
+          {
+            nonCoeffDist = m_pcRdCost->getPsyTuneDist( nonCoeffDist, cu, compArea, cs.getOrgBuf( compArea ), cs.getPredBuf( compArea ) );
+          }
 
           if (!tu.noResidual)
           {
@@ -4005,6 +4022,10 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
 
           m_pcTrQuant->invTransformNxN(tu, compID, resiBuf, cQP);
           currCompDist = m_pcRdCost->getDistPart(orgResi, resiBuf, channelBitDepth, compID, DF_SSE);
+          if( m_pcRdCost->usePsyTuneDist() )   // the tunes' rules: of prediction + residual (luma and chroma)
+          {
+            currCompDist = m_pcRdCost->getPsyTuneDist( currCompDist, cu, compArea, cs.getOrgBuf( compArea ), cs.getPredBuf( compArea ), resiBuf );
+          }
           currCompCost = m_pcRdCost->calcRdCost(currCompFracBits, currCompDist, false);
         }
         else if (transformMode > 0)
@@ -4226,6 +4247,11 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
 
             currCompDistCb = m_pcRdCost->getDistPart(orgResiBuf.Cb(), cbResi, channelBitDepth, COMP_Cb, DF_SSE);
             currCompDistCr = m_pcRdCost->getDistPart(orgResiBuf.Cr(), crResi, channelBitDepth, COMP_Cr, DF_SSE);
+            if( m_pcRdCost->usePsyTuneDist() )   // the tunes' rules
+            {
+              currCompDistCb = m_pcRdCost->getPsyTuneDist( currCompDistCb, cu, cbArea, cs.getOrgBuf( cbArea ), cs.getPredBuf( cbArea ), cbResi );
+              currCompDistCr = m_pcRdCost->getPsyTuneDist( currCompDistCr, cu, crArea, cs.getOrgBuf( crArea ), cs.getPredBuf( crArea ), crResi );
+            }
             currCompCost = m_pcRdCost->calcRdCost(currCompFracBits, currCompDistCr + currCompDistCb, false);
           }
           else
@@ -4399,6 +4425,22 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
   }
 }
 
+// The tunes' rules: the distortion of a component of the CU's final reconstruction from its SSE: the TX-bias
+// factors, and the AC-bias term transform block by transform block, as the search of the residual measured it
+Distortion InterSearch::xPsyTuneDistOfReco( const CodingStructure &cs, const CodingUnit &cu, const ComponentID compID, Distortion sse ) const
+{
+  Distortion dist = m_pcRdCost->scaleTxBias( sse, cu, cs.area.blocks[compID] );
+  for( const TransformUnit* tu : cs.tus )
+  {
+    const CompArea& blk = tu->blocks[compID];
+    if( blk.valid() )
+    {
+      dist += m_pcRdCost->getAcBiasDist( *cs.picture, blk, cs.getOrgBuf( blk ), cs.getRecoBuf( blk ) );
+    }
+  }
+  return dist;
+}
+
 void InterSearch::encodeResAndCalcRdInterCU(CodingStructure &cs, Partitioner &partitioner, const bool skipResidual, const double bestCost )
 {
   CodingUnit &cu = *cs.getCU( partitioner.chType, partitioner.treeType );
@@ -4437,7 +4479,8 @@ void InterSearch::encodeResAndCalcRdInterCU(CodingStructure &cs, Partitioner &pa
       CPelBuf reco = cs.getRecoBuf (compID);
       CPelBuf org  = cs.getOrgBuf  (compID);
 
-      distortion  += m_pcRdCost->getDistPart( org, reco, sps.bitDepths[ toChannelType( compID ) ], compID, DF_SSE );
+      const Distortion sse = m_pcRdCost->getDistPart( org, reco, sps.bitDepths[ toChannelType( compID ) ], compID, DF_SSE );
+      distortion  += m_pcRdCost->usePsyTuneDist() ? xPsyTuneDistOfReco( cs, cu, compID, sse ) : sse;
     }
 
     CodingUnit& cu = *cs.getCU(partitioner.chType, TREE_D);
@@ -4559,7 +4602,8 @@ void InterSearch::encodeResAndCalcRdInterCU(CodingStructure &cs, Partitioner &pa
     CPelBuf reco = cs.getRecoBuf (compID);
     CPelBuf org  = cs.getOrgBuf  (compID);
 
-    finalDistortion += m_pcRdCost->getDistPart( org, reco, sps.bitDepths[toChannelType(compID)], compID, DF_SSE );
+    const Distortion sse = m_pcRdCost->getDistPart( org, reco, sps.bitDepths[toChannelType(compID)], compID, DF_SSE );
+    finalDistortion += m_pcRdCost->usePsyTuneDist() ? xPsyTuneDistOfReco( cs, cu, compID, sse ) : sse;
   }
 
   cs.dist     = finalDistortion;
@@ -5403,8 +5447,12 @@ void InterSearch::xPredAffineInterSearch( CodingUnit& cu,
     uiCost[0] = uiCost[1] = MAX_UINT;
   }
 
-  // Affine ME result set
-  if (uiCostBi <= uiCost[0] && uiCostBi <= uiCost[1]) // Bi
+  // Affine ME result set; film's single-reference factor: the uni-predicted costs x Essential's factor in the choice
+  const int  uniPredBias = cu.cs->picture->uniPredBias;
+  const bool chooseBi    = uniPredBias == 100
+                             ? uiCostBi <= uiCost[0] && uiCostBi <= uiCost[1]
+                             : uiCostBi <= biasedUniPredCost( uiCost[0], uniPredBias ) && uiCostBi <= biasedUniPredCost( uiCost[1], uniPredBias );
+  if (chooseBi) // Bi
   {
     lastMode = 2;
     affineCost = uiCostBi;

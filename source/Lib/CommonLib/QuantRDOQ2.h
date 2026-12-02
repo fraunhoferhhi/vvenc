@@ -72,6 +72,7 @@ public:
 
 public:
   virtual void setFlatScalingList      ( const int maxLog2TrDynamicRange[MAX_NUM_CH], const BitDepths &bitDepths );
+  virtual void adoptScalingListsOf     ( const Quant* owner );
   virtual void quant                   ( TransformUnit &tu, const ComponentID compID, const CCoeffBuf &pSrc, TCoeff &uiAbsSum, const QpParam &cQP, const Ctx& ctx );
 
 private:

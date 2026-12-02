@@ -50,6 +50,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "vvenc/version.h"
 #include "RateCtrl.h"
+#include "EncSlice.h"
 #include "CommonLib/Picture.h"
 
 #include <cmath>
@@ -132,7 +133,7 @@ void EncRCSeq::updateGopQpCorrection (const int levelQP, const uint16_t visAct)
 {
   const uint16_t vaMin = 1u << (bitDepth - 6);
   const double clipVal = (visAct > 0 && visAct < vaMin + 48 ? 0.25 * (visAct - vaMin) : 12.0); // as in EncRCPic::updateAfterPicture()
-  uint64_t actualBits  = 0, targetBits = 0;
+  uint64_t actualBits  = gopQpCorrectionPrior, targetBits = gopQpCorrectionPrior;
   double correction    = 0.0;
 
   for (int l = 0; l < 8; l++)
@@ -366,7 +367,14 @@ void RateCtrl::init( const VVEncCfg& encCfg )
   encRCSeq = new EncRCSeq;
   encRCSeq->create( m_pcEncCfg->m_RCNumPasses == 2, m_pcEncCfg->m_LookAhead == 1, m_pcEncCfg->m_RCTargetBitrate, m_pcEncCfg->m_RCMaxBitrate, (double)m_pcEncCfg->m_FrameRate / m_pcEncCfg->m_FrameScale,
                     m_pcEncCfg->m_IntraPeriod, m_pcEncCfg->m_GOPSize, m_pcEncCfg->m_internalBitDepth[CH_L], getFirstPassStats() );
-  encRCSeq->picQpFromCuTree = m_pcEncCfg->m_cuTreePicScale > 0.0;
+  encRCSeq->picQpFromCuTree = m_pcEncCfg->m_cuTreePicScale > 0.0 || ( m_pcEncCfg->useTplQps() && m_pcEncCfg->m_RCNumPasses == 2 );
+  if( m_pcEncCfg->useTplQps() && m_pcEncCfg->m_RCNumPasses == 2 )
+  {
+    // Tune grain / film: the first GOP's model error came back whole in GOP 1 (crowd_run +37 % bits, +1 dB), as the
+    // QP-to-bits slope is ~1.5x the model's. One average GOP's bits in both sums halves the first steps (+16 %) and
+    // fades as the counts grow; a constant gain on every step instead damped the start less and undershot the rate.
+    encRCSeq->gopQpCorrectionPrior = uint64_t( (double) encRCSeq->targetRate * encRCSeq->gopSize / encRCSeq->frameRate + 0.5 );
+  }
 }
 
 // Second pass: the first-pass CTU QP memory block for the I picture at poc, -1 if none. The first pass stores a block
@@ -466,6 +474,7 @@ int RateCtrl::xGetBaseQP( const std::list<TRCPassStats>& firstPassData ) const
 
 void RateCtrl::setRCPass(const VVEncCfg& encCfg, const int pass, const char* statsFName)
 {
+  const bool isNewPass = ( pass != rcPass ); // EncLib::initPass may set the same pass again
   m_pcEncCfg    = &encCfg;
   rcPass        = pass;
   rcIsFinalPass = (pass >= m_pcEncCfg->m_RCNumPasses - 1);
@@ -485,6 +494,20 @@ void RateCtrl::setRCPass(const VVEncCfg& encCfg, const int pass, const char* sta
 #else
   CHECK( statsFName != nullptr && strlen( statsFName ) > 0, "reading/writing rate control statistics file not supported, please compile with json enabled" );
 #endif
+
+  // Tune grain / film (TPL levels, two-pass): at the same QP the final pass spends about 0.65x the first pass's bits
+  // (8 encodes, 0.53-0.76; stock is similar, but there the base-QP guess only sets the start). The base QP (xGetBaseQP)
+  // sets the QP of the CU tree's analysis, and so the depth of the levels' pyramid, and the first GOP's level; from the
+  // first pass's own bits both came out 2-4 QP high. Scaled before the
+  // downsampling adjustment (the first pass's statistics scaled, with the same rounding).
+  if( isNewPass && rcIsFinalPass && encCfg.useTplQps() && encCfg.m_RCNumPasses == 2 )
+  {
+    static constexpr double TUNE_FIRST_PASS_BIT_RATIO = 0.65;
+    for( auto& stat : m_listRCFirstPassStats )
+    {
+      stat.numBits = std::max( 1u, uint32_t( stat.numBits * TUNE_FIRST_PASS_BIT_RATIO + 0.5 ) );
+    }
+  }
 
   if (rcIsFinalPass && (encCfg.m_FirstPassMode > 2))
   {
@@ -522,6 +545,10 @@ void RateCtrl::writeStatsHeader()
     { "QP",           m_pcEncCfg->m_QP },
     { "RCInitialQP",  m_pcEncCfg->m_RCInitialQP }
   };
+  if( m_pcEncCfg->useTplQps() && m_pcEncCfg->m_RCNumPasses == 2 )
+  {
+    header[ "TunePicQpLevels" ] = 1;   // the tune's TPL QPs are levels; absent means slice QPs
+  }
   m_rcStatsFHandle << header << std::endl;
 }
 
@@ -552,6 +579,14 @@ void RateCtrl::readStatsHeader()
   if( header[ "CTUSize" ]      != m_pcEncCfg->m_CTUSize )      msg.log( VVENC_WARNING, "WARNING: wrong CTU size in rate control statistics file\n" );
   if( header[ "GOPSize" ]      != m_pcEncCfg->m_GOPSize )      msg.log( VVENC_WARNING, "WARNING: wrong GOP size in rate control statistics file\n" );
   if( header[ "IntraPeriod" ]  != m_pcEncCfg->m_IntraPeriod )  msg.log( VVENC_WARNING, "WARNING: wrong intra period in rate control statistics file\n" );
+  // a first pass run without the tune (--tune missing in one of the two calls) logged slice QPs, which this pass would
+  // read as the tune's picture QP levels, or the other way round: several QP off
+  const bool tplLevels = header.find( "TunePicQpLevels" ) != header.end();
+  if( tplLevels != ( m_pcEncCfg->useTplQps() && m_pcEncCfg->m_RCNumPasses == 2 ) )
+  {
+    THROW( "rate control statistics file: the first pass ran " << ( tplLevels ? "with" : "without" ) << " a tune (grain, film), this pass "
+           << ( tplLevels ? "without" : "with" ) << " one; set the same --tune in both passes" );
+  }
 }
 #endif // VVENC_ENABLE_THIRDPARTY_JSON
 
@@ -1283,8 +1318,13 @@ void RateCtrl::initRateControlPic( Picture& pic, Slice* slice, int& qp, double& 
           const double sqrOfResRatio = std::min( 1.0, double( m_pcEncCfg->m_SourceWidth * m_pcEncCfg->m_SourceHeight ) / ( 3840.0 * 2160.0 ) );
           const int firstPassSliceQP = it->qp;
           // CuTreePicStrength: the QPs here are levels, in units of the coding QP, while QPstart and the base QP are
-          // in units of the configured QP, which is lower by this offset (0 without CuTreePicStrength)
-          const int codingQpOffset = m_pcEncCfg->m_QP - m_pcEncCfg->m_configuredQP;
+          // in units of the configured QP, which is lower by this offset (0 without CuTreePicStrength). The tune's TPL:
+          // the levels are the QPs of the pictures nothing depends on, above the base QP by the top layer's
+          // cascade step.
+          const bool tplLevels   = m_pcEncCfg->useTplQps() && m_pcEncCfg->m_RCNumPasses == 2;
+          const int  codingQpOffset = tplLevels
+                                        ? EncSlice::getTuneLeafQP( *m_pcEncCfg, m_pcEncCfg->m_QP, 6 * ( m_pcEncCfg->m_internalBitDepth[ CH_L ] - 8 ) ) - m_pcEncCfg->m_QP
+                                        : m_pcEncCfg->m_QP - m_pcEncCfg->m_configuredQP;
           const int budgetRelaxScale = ( encRCSeq->maxGopRate + 0.5 < 2.0 * (double)encRCSeq->targetRate * encRCSeq->gopSize / encRCSeq->frameRate ? 2 : 3 ); // quarters
           const bool isRateCapperMax = ( encRCSeq->maxGopRate + 0.5 >= 3.0 * (double)encRCSeq->targetRate * encRCSeq->gopSize / encRCSeq->frameRate );
           const bool isEndOfSequence = ( it->poc >= flushPOC && flushPOC >= 0 );
@@ -1387,7 +1427,7 @@ void RateCtrl::initRateControlPic( Picture& pic, Slice* slice, int& qp, double& 
           sliceQP = int( 0.5 + d + ( it->isIntra ? 0.375 : 0.5 ) * std::max( 0.0, tmpVal + codingQpOffset - d ) + encRCSeq->qpCorrection[ frameLevel ] );
 
           const int sqp_bckp = sliceQP;
-          pic.encRCPic->clipTargetQP( getPicList(), ( m_pcEncCfg->m_LookAhead ? getBaseQP() + codingQpOffset : m_pcEncCfg->m_QP ) + ( it->isIntra ? m_pcEncCfg->m_intraQPOffset : 0 ), 5 - budgetRelaxScale,
+          pic.encRCPic->clipTargetQP( getPicList(), ( m_pcEncCfg->m_LookAhead ? getBaseQP() + codingQpOffset : m_pcEncCfg->m_QP + ( tplLevels ? codingQpOffset : 0 ) ) + ( it->isIntra ? m_pcEncCfg->m_intraQPOffset : 0 ), 5 - budgetRelaxScale,
                                   ( it->poc < encRCSeq->gopSize ? 0 : ( m_pcEncCfg->m_maxTLayer + 1 ) >> 1 ), sqrOfResRatio, sliceQP, &encRCSeq->lastAverageQP );
           
           // not with CuTreePicStrength: the CU tree's picture offset places the I picture below its level

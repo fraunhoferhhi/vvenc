@@ -162,6 +162,16 @@ struct PelBufferOps
   void     ( *absGradientSums )  ( const Pel* src, const ptrdiff_t stride, const int width, const int height, int* sums );
   // sum( | p - value | ) over the block
   uint32_t ( *sumAbsDeviation )  ( const Pel* src, const ptrdiff_t stride, const int width, const int height, const int value );
+  // The picture statistics of the tune grain and tune film probes (PsyTune.cpp). sumShifted and blockSumsShifted8x8 take
+  // values p >> shift of up to 10 bits (the probes shift to 8 bits); smoothLaplacianSums takes samples of up to 10 bits.
+  // sum( p >> shift ) over the block
+  int64_t  ( *sumShifted )       ( const Pel* src, const ptrdiff_t stride, const int width, const int height, const int shift );
+  // per 8x8 block of a row of numBlocks blocks: the sum of p >> shift and the sum of its squares
+  void     ( *blockSumsShifted8x8 )( const Pel* src, const ptrdiff_t stride, const int numBlocks, const int shift, int* sum, int* sumSquares );
+  // Immerkaer's noise estimate over the interior samples ( x in 1 ... width - 2, y in 1 ... height - 2 ): where the Sobel
+  // gradient | gx | + | gy |, rounded to 8 bits, is below edgeThreshold, the sum of the Laplacian's magnitude rounded to
+  // 8 bits, and the number of those samples (rounded to 8 bits: ( v + half ) >> ( bitDepth - 8 ))
+  void     ( *smoothLaplacianSums )( const Pel* src, const ptrdiff_t stride, const int width, const int height, const int bitDepth, const int edgeThreshold, int64_t& sum, int64_t& count );
 
 private:
   bool isInitSIMDDone = false;
@@ -189,6 +199,9 @@ int64_t highPassCorrelationCore( const Pel* cb, const ptrdiff_t cbStride, const 
 // the C version of PelBufferOps::blockStats4x4, also used by the SIMD versions for the last blocks and for bit depths
 // above 10
 void blockStats4x4Core( const Pel* src, const ptrdiff_t stride, const int numBlocks, const int bitDepth, int* sum, int* absDev );
+// the C version of PelBufferOps::smoothLaplacianSums, also used by the SIMD versions for the last columns and for bit
+// depths above 10
+void smoothLaplacianSumsCore( const Pel* src, const ptrdiff_t stride, const int width, const int height, const int bitDepth, const int edgeThreshold, int64_t& sum, int64_t& count );
 // the C version of PelBufferOps::absGradientSums, also used by the SIMD versions for narrow blocks
 void absGradientSumsCore( const Pel* src, const ptrdiff_t stride, const int width, const int height, int* sums );
 

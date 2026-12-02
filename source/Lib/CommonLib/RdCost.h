@@ -56,6 +56,8 @@ POSSIBILITY OF SUCH DAMAGE.
 //! \{
 
 namespace vvenc {
+
+struct PsyTuneCfg;
   
 #if defined(TARGET_SIMD_X86)  && ENABLE_SIMD_OPT_DIST
 using namespace x86_simd;
@@ -122,6 +124,14 @@ public:
   Distortion ( *m_fxdWtdPredPtr )( const DistParam& dp, uint32_t fixedWeight );
   // the bits of getBitsMultiplePredsIBC( x0 + i * xStep, y ) for i = 0 ... count - 1, with the given predictors
   void       ( *m_bvBitsLineIBC )( const Mv* predictors, const int x0, const int xStep, const int count, const int y, const bool useIMV, unsigned* bits );
+  // AC bias (getAcEnergyGap): the sum over the width x height block's 8x8 tiles (4x4 tiles where it is under 8 wide or
+  // high; both at least 4) of | AC energy of the source - AC energy of rec (+ resi) |. 10-bit samples: rec is a clipped prediction or
+  // reconstruction in [0, 1023], which the SIMD versions keep in 16 bits; resi may be null.
+  // The source's energies are given: the one of the tile in tile row ty and column tx is
+  // orgEnergies[ty * orgEnergyStride + tx * orgEnergyStep].
+  int64_t    ( *m_acEnergyGap )( const int32_t* orgEnergies, ptrdiff_t orgEnergyStride, int orgEnergyStep, const Pel* rec, ptrdiff_t recStride, const Pel* resi, ptrdiff_t resiStride, int width, int height );
+  // the AC energies of numTiles tile x tile blocks (tile 8 or 4) of 10-bit samples, step samples apart in a row from src
+  void       ( *m_acTileEnergies )( const Pel* src, ptrdiff_t stride, int tile, int step, int numTiles, int32_t* energies );
 
   // for distortion
   FpDistFunc              m_afpDistortFunc[2][DF_TOTAL_FUNCTIONS]; // [eDFunc]
@@ -151,6 +161,12 @@ private:
   Distortion              m_motionCost[MOTION_COST_TABLE_SIZE];
   int                     m_iCostScale;
   double                  m_dCostIBC;
+  // the tunes' rules (PsyTune.h), set for each slice by setPsyTuneSlice; all 0: off
+  double                  m_acBias     = 0.0;      // AC bias of the slice's pictures in the full-RD distortion
+  double                  m_acBiasFast = 0.0;      // the same in the SATD candidate lists
+  int                     m_txBiasLevel     = 0;        // PsyTuneCfg::txBias, Essential's --tx-bias level (0: off)
+  bool                    m_txBiasFast = false;    // the TX-bias factor in the SATD candidate lists too
+  int                     m_psyTemporalId = 0;        // the slice's temporal layer (TX bias weighs intra blocks by it)
 public:
   RdCost();
   virtual ~RdCost();
@@ -179,6 +195,30 @@ public:
   {
     return ( useUnadjustedLambda ? m_DistScaleUnadjusted : m_DistScale ) * double( distortion ) + double( fracBits );
   }
+
+  // The tunes' rules (PsyTune.h): AC bias and TX bias of SVT-AV1-HDR's film-grain tune. Separate from the
+  // psy-rd above, which they do not touch.
+  void          setPsyTuneSlice         ( const PsyTuneCfg& psyTune, bool intraSlice, int temporalId );
+  bool          usePsyTuneDist          ()                            const { return m_acBias > 0.0 || m_txBiasLevel > 0; }
+  bool          useAcBiasFast    ()                            const { return m_acBiasFast > 0.0; }
+  // The full-RD distortion of a transform block: its SSE (as getDistPart returns it) with the TX-bias factors of the
+  // block's CU, plus the AC-bias term of the reconstruction rec, or rec + resi when resi is given (not clipped)
+  Distortion    getPsyTuneDist          ( Distortion sse, const CodingUnit& cu, const CompArea& block, const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi = CPelBuf() ) const;
+  // its two parts
+  Distortion    scaleTxBias      ( Distortion sse, const CodingUnit& cu, const CompArea& block ) const;
+  Distortion    getAcBiasDist    ( const Picture& pic, const CompArea& block, const CPelBuf& org, const CPelBuf& rec ) const { return xAcBiasDist( pic, block, org, rec, CPelBuf(), m_acBias ); }
+  // the AC-bias term of a luma prediction for a SATD candidate list whose cost is distortion + sadLambda x bits
+  double        getAcBiasFastCost( const Picture& pic, const CompArea& block, const CPelBuf& org, const CPelBuf& pred, double sadLambda ) const;
+  // what the TX-bias factor of an inter candidate adds to its cost in such a list (0 for a candidate without a factor)
+  double        getTxBiasFastCost( const CodingUnit& cu, const CPelBuf& org, const CPelBuf& pred, int bitDepth, double sadLambda );
+  // the sum over the block's 8x8 (4x4) tiles of | AC energy of org - AC energy of rec (+ resi) |, in SVT-AV1-HDR's
+  // 10-bit units. block: org's position in the picture (the source's energies come from its table where they can)
+  int64_t       getAcEnergyGap     ( const Picture& pic, const CompArea& block, const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi ) const;
+  // the source's AC energies of a picture for the AC bias (Picture::orgAcEnergy), once before its CTUs are coded
+  void          buildOrgAcEnergies ( Picture& pic ) const;
+private:
+  Distortion    xAcBiasDist      ( const Picture& pic, const CompArea& block, const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi, double acBias ) const;
+public:
 
   void          setDistParam        ( DistParam &rcDP, const CPelBuf& org, const Pel* piRefY , int iRefStride, int bitDepth, ComponentID compID, int subShiftMode = 0, int useHadamard = 0 );
   DistParam     setDistParam        ( const CPelBuf& org, const CPelBuf& cur, int bitDepth, DFunc dfunc );
@@ -266,6 +306,8 @@ public:
   
   static Distortion xCalcHADs2x2      ( const Pel* piOrg, const Pel* piCur, int iStrideOrg, int iStrideCur );
   static Distortion xGetHAD2SADs      ( const DistParam& pcDtParam );
+  static int64_t    xAcEnergyGap     ( const int32_t* orgEnergies, ptrdiff_t orgEnergyStride, int orgEnergyStep, const Pel* rec, ptrdiff_t recStride, const Pel* resi, ptrdiff_t resiStride, int width, int height );
+  static void       xAcTileEnergies  ( const Pel* src, ptrdiff_t stride, int tile, int step, int numTiles, int32_t* energies );
   // stop: return the partial sum after a row of tiles once it exceeds maximumDistortionForEarlyExit (DF_HAD_STOP*)
   template<bool fastHad, bool stop = false>
   static Distortion xGetHADs          ( const DistParam& pcDtParam );

@@ -56,6 +56,8 @@ POSSIBILITY OF SUCH DAMAGE.
 
 namespace vvenc {
 
+struct QmScalingLists;
+
 #if defined(TARGET_SIMD_X86)  && ENABLE_SIMD_OPT_QUANT
 using namespace x86_simd;
 #endif
@@ -136,6 +138,26 @@ public:
   bool getScalingListEnabled      ()   { return m_scalingListEnabled; }
   virtual void setFlatScalingList ( const int maxLog2TrDynamicRange[MAX_NUM_CH], const BitDepths &bitDepths );
 
+  // The tune's quantization matrices (PsyTune.h). A quantizer that owns its tables fills them from these
+  // scaling lists instead of flat ones (set before setFlatScalingList; the lists must outlive the call). Every
+  // other quantizer takes the tables of the owner whose lists its picture signals: adoptScalingListsOf, before
+  // the picture's blocks are coded.
+  void         setQmScalingLists ( const QmScalingLists* lists ) { m_qmScalingLists = lists; }
+  virtual void adoptScalingListsOf( const Quant* owner );
+
+  // The tunes' rules on the quantizers that run without dependent quantization (QuantRDOQ::quant, Quant::quant)
+  struct LevelTools
+  {
+    bool sharpTx         = false;   // PsyTuneCfg::sharpTx
+    bool lightChromaRdoq = false;   // PsyTuneCfg::lightChromaRdoq
+    int  noiseNorm = 0;   // PsyTuneCfg::noiseNorm
+    int  sharpness = 0;   // PsyTuneCfg::sharpness
+    int  sharpnessRefQp = 0;   // the QP below which --sharpness acts: that of the pictures nothing depends on
+    // the rules that replace or follow RDOQ (QuantRDOQ::quant); --sharpness acts in the plain quantizer
+    bool changeLevels() const { return sharpTx || lightChromaRdoq || noiseNorm > 0; }
+  };
+  void         setLevelTools        ( const LevelTools& tools ) { m_levelTools = tools; }
+
   // quantization
   virtual void quant              ( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP, const Ctx& ctx );
   // de-quantization
@@ -143,7 +165,11 @@ public:
 
 protected:
   bool    xNeedRDOQ               ( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, const QpParam& cQP );
+  LevelTools m_levelTools;
 private:
+  const QmScalingLists* m_qmScalingLists = nullptr;   // setQmScalingLists
+  // what --sharpness adds to the plain quantizer's rounding offset, in 1 / 512 of a step
+  int     xSharpnessRounding512( const TransformUnit& tu ) const;
   void    xInitScalingList        ( const Quant* other, bool useScalingLists );
   void    xDestroyScalingList     ();
   void    xSetFlatScalingList     ( uint32_t list, uint32_t sizeX, uint32_t sizeY, int qp );
@@ -191,6 +217,36 @@ public:
                                     const TCoeff entropyCodingMinimum, const TCoeff entropyCodingMaximum,
                                     const bool signHiding,
                                     const TCoeff m_thrVal );
+  // With scaling lists (on only with the tunes grain and film) every coefficient has its own scale. Dequantization of
+  // numCoeff levels in a row: the flat xDeQuant with dequantCoef[n] for the scale; the entries must fit 15 bits.
+  void    ( *xDeQuantScaled )     ( const TCoeffSig* level, const int* dequantCoef, TCoeff* coef, int numCoeff, int rightShift,
+                                    int inputMaximum, TCoeff transformMaximum );
+  // The plain quantizer on a width x height region whose coef, quantCoef, level and deltaU rows are stride apart:
+  // magnitude = ( |coef| x quantCoef + add ) >> qBits with coef's sign, clipped to +-entropyCodingMaximum; deltaU is the
+  // remainder >> ( qBits - 8 ). Returns the sum of the magnitudes.
+  TCoeff  ( *xQuantScaled )       ( const TCoeff* coef, const int* quantCoef, ptrdiff_t stride, int width, int height, int qBits,
+                                    int64_t add, TCoeff entropyCodingMaximum, TCoeffSig* level, TCoeff* deltaU );
+  // xNeedRdoq with quantCoef[n] for the scale
+  bool    ( *xNeedRdoqScaled )    ( const TCoeff* coef, const int* quantCoef, int numCoeff, int64_t add, int qBits );
+  // Rounding to the nearest level on a width x height region whose coef and level rows are stride apart (the tunes grain
+  // and film): magnitude = min( maxLevel, ( |coef| x scale + ( 1 << ( shift - 1 ) ) ) >> shift ) with coef's sign, scale
+  // being quantCoef[n] (rows stride apart) or, with quantCoef nullptr, the flat scale. Returns the sum of the
+  // magnitudes. Every magnitude before the clip must fit 31 bits.
+  TCoeff  ( *xQuantNearest )      ( const TCoeff* coef, const int* quantCoef, int scale, ptrdiff_t stride, int width, int height,
+                                    int shift, TCoeff maxLevel, TCoeffSig* level );
+  // The highest scan position below numScanPos whose level is not 0, or -1. scan: the block's grouped scan, width the
+  // block's width (the stride of level); log2SbbWidth / log2SbbHeight its sub-block size. With 4x4 sub-blocks
+  // numScanPos must be a whole number of sub-blocks: the SIMD versions test them whole. The C version is also used by
+  // the SIMD versions for other sub-block sizes.
+  int     ( *xLastLevelScanPos )  ( const TCoeffSig* level, int width, const ScanElement* scan, int numScanPos, int log2SbbWidth,
+                                    int log2SbbHeight );
+  static int lastLevelScanPosCore ( const TCoeffSig* level, int width, const ScanElement* scan, int numScanPos, int log2SbbWidth,
+                                    int log2SbbHeight );
+  // Noise normalization's test (the tune grain): mask[n] = -1 where level n is not 0 and the coefficient lies between
+  // threshold16 / 16 and ( 32 - threshold16 ) / 16 of a quantizer step above it (scaled = |coef| x scale, a step
+  // 1 << shift; scale as in xQuantNearest), else 0. On a width x height region, rows stride apart; 0 < threshold16 < 16.
+  void    ( *xRaisableLevels )    ( const TCoeff* coef, const int* quantCoef, int scale, const TCoeffSig* level, ptrdiff_t stride,
+                                    int width, int height, int shift, int threshold16, TCoeffSig* mask );
 
 protected:
   int      m_RDOQ;

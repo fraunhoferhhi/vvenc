@@ -84,7 +84,7 @@ void msgApp( void* ctx, int level, const char* fmt, ... )
 
 void changePreset( vvenc_config* c, vvencPresetMode preset )
 {
-  if( c ) vvenc_init_preset( c, (vvencPresetMode)preset );
+  if( c ) apputils::initPresetKeepingTune( c, (vvencPresetMode)preset );
 }
 
 void printVVEncErrorMsg( const std::string cMessage, int code, const std::string cErr )

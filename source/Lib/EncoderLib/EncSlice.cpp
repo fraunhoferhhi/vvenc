@@ -45,17 +45,48 @@ POSSIBILITY OF SUCH DAMAGE.
     \brief    slice encoder class
 */
 
+// Portions of this file are ported from SVT-AV1-HDR (https://github.com/juliobbv-p/SVT-AV1-HDR, as carried in
+// https://github.com/Uranite/svt-av1-tritium at 6ae295f8) and SVT-AV1-Essential
+// (https://github.com/nekotrix/SVT-AV1-Essential at 9f7ebdc); the comments name the source file and lines of each
+// part. The notices of those files:
+//   inv_transforms.c, deblocking_filter.c, deblocking_common.c, md_config_process.c, enc_inter_prediction.c: Copyright(c) 2019 Intel Corporation; Copyright (c) 2016, Alliance for Open Media. All rights reserved
+//   rc_aq.c, rc_crf_cqp.c: Copyright(c) 2026 Meta Platforms, Inc. and affiliates.
+//   md_process.c: Copyright(c) 2019 Intel Corporation
+// subject to the terms of the BSD 2 Clause License and the Alliance for Open Media Patent License 1.0
+// (https://www.aomedia.org/license/software-license, https://www.aomedia.org/license/patent-license):
+//   Redistribution and use in source and binary forms, with or without modification, are permitted provided that the
+//   following conditions are met:
+//   1. Redistributions of source code must retain the above copyright notice, this list of conditions and the
+//      following disclaimer.
+//   2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the
+//      following disclaimer in the documentation and/or other materials provided with the distribution.
+//   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+//   INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+//   DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+//   SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+//   SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+//   WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
+//   USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//   pic_analysis_process.c: Copyright(c) 2019 Intel Corporation
+// subject to the terms of the BSD 3-Clause Clear License (https://www.aomedia.org/license; the conditions and
+// disclaimer of this file's licence above) and the Alliance for Open Media Patent License 1.0
+// (https://www.aomedia.org/license/patent-license).
+
 #include "EncSlice.h"
 #include "EncStage.h"
 #include "EncLib.h"
 #include "EncPicture.h"
 #include "BitAllocation.h"
+#include "QmTableStore.h"
 #include "CommonLib/UnitTools.h"
 #include "CommonLib/Picture.h"
+#include "CommonLib/LoopFilter.h"
 #include "CommonLib/TimeProfiler.h"
 #include "CommonLib/dtrace_codingstruct.h"
 #include "Utilities/NoMallocThreadPool.h"
 
+#include <algorithm>
+#include <cmath>
 #include <math.h>
 #include "vvenc/vvencCfg.h"
 
@@ -249,6 +280,7 @@ void EncSlice::init( const VVEncCfg& encCfg,
                      RateCtrl& rateCtrl,
                      NoMallocThreadPool* threadPool,
                      ThreadRsrcPool& threadRsrc,
+                     QmTableStore& qmTableStore,
                      WaitCounter* ctuTasksDoneCounter )
 {
   m_pcEncCfg            = &encCfg;
@@ -257,6 +289,8 @@ void EncSlice::init( const VVEncCfg& encCfg,
   m_pcRateCtrl          = &rateCtrl;
   m_threadPool          = threadPool;
   m_threadRsrc          = &threadRsrc;
+  m_qmTableStore        = &qmTableStore;
+  m_acRdCost.create();
   m_globalCtuQpVector   = globalCtuQpVector;
   m_ctuTasksDoneCounter = ctuTasksDoneCounter;
   m_syncPicCtx.resize( encCfg.m_entropyCodingSyncEnabled ? pps.getNumTileLineIds() : 0 );
@@ -313,6 +347,394 @@ void EncSlice::init( const VVEncCfg& encCfg,
 }
 
 
+// ---------------------------------------------------------------------------------------------------------------------
+// The tunes' rules of a picture (xInitPsyTunePicture, initPic, xLumaBiasQpDiff, applyAltDlf, xInitSliceLambdaQP)
+// ---------------------------------------------------------------------------------------------------------------------
+
+// AV1's 8-bit DC quantizer table (AV1 specification, Dc_Qlookup[0]; SVT-AV1-HDR inv_transforms.c 3419): SVT-AV1-HDR's
+// TPL rules measure the quantizer step with it
+static const int16_t av1DcQuant[AV1_NUM_QINDEX] = {
+  4,   8,   8,   9,   10,  11,  12,  12,  13,   14,   15,   16,   17,   18,   19,   19,   20,  21,  22,  23,
+  24,  25,  26,  26,  27,  28,  29,  30,  31,   32,   32,   33,   34,   35,   36,   37,   38,  38,  39,  40,
+  41,  42,  43,  43,  44,  45,  46,  47,  48,   48,   49,   50,   51,   52,   53,   53,   54,  55,  56,  57,
+  57,  58,  59,  60,  61,  62,  62,  63,  64,   65,   66,   66,   67,   68,   69,   70,   70,  71,  72,  73,
+  74,  74,  75,  76,  77,  78,  78,  79,  80,   81,   81,   82,   83,   84,   85,   85,   87,  88,  90,  92,
+  93,  95,  96,  98,  99,  101, 102, 104, 105,  107,  108,  110,  111,  113,  114,  116,  117, 118, 120, 121,
+  123, 125, 127, 129, 131, 134, 136, 138, 140,  142,  144,  146,  148,  150,  152,  154,  156, 158, 161, 164,
+  166, 169, 172, 174, 177, 180, 182, 185, 187,  190,  192,  195,  199,  202,  205,  208,  211, 214, 217, 220,
+  223, 226, 230, 233, 237, 240, 243, 247, 250,  253,  257,  261,  265,  269,  272,  276,  280, 284, 288, 292,
+  296, 300, 304, 309, 313, 317, 322, 326, 330,  335,  340,  344,  349,  354,  359,  364,  369, 374, 379, 384,
+  389, 395, 400, 406, 411, 417, 423, 429, 435,  441,  447,  454,  461,  467,  475,  482,  489, 497, 505, 513,
+  522, 530, 539, 549, 559, 569, 579, 590, 602,  614,  626,  640,  654,  668,  684,  700,  717, 736, 755, 775,
+  796, 819, 843, 869, 896, 925, 955, 988, 1022, 1058, 1098, 1139, 1184, 1232, 1282, 1336,
+};
+
+// the quantizer step of a VVC QP in 8-bit sample units (orthonormal transform)
+static double vvcQuantStep( int qp )
+{
+  return std::pow( 2.0, ( qp - 4 ) / 6.0 );
+}
+
+// the QP difference of the quantizer steps of two AV1 quantizer indices, rounded to whole QPs
+static int vvcQpDiffOfAv1QIndices( int fromQIndex, int toQIndex )
+{
+  return int( std::floor( 6.0 * std::log2( double( g_av1AcQuant[toQIndex] ) / g_av1AcQuant[fromQIndex] ) + 0.5 ) );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// TPL: the block QP offsets from the dependency ratios (rc_aq.c 479-603)
+// ---------------------------------------------------------------------------------------------------------------------
+
+// SVT-AV1-HDR's svt_av1_get_deltaq_offset (rc_aq.c 479-510) and its use (586-603): the block's quantizer step
+// / sqrt( beta ), or / the fourth root where that lowers the step in an inter picture, found on the DC quantizer
+// table, the index change kept within +- 35. beta = ( 1 + the block's dependency ) / ( 1 + the picture's ).
+static int tplBlockQpOffset( int blockQp, double beta, bool intraPicture )
+{
+  static constexpr int MAX_QINDEX_CHANGE = 9 * 4 - 1;
+  const int    startQIndex = av1QIndexOfVvcQp( blockQp );
+  const int    startQuant  = av1DcQuant[startQIndex];
+  const double stepFactor  = !intraPicture && beta > 1.0 ? std::sqrt( std::sqrt( beta ) ) : std::sqrt( beta );
+  const int    targetQuant = int( std::rint( startQuant / stepFactor ) );
+
+  int qIndex = startQIndex;
+  if( targetQuant < startQuant )
+  {
+    while( qIndex > 0 && av1DcQuant[--qIndex] > targetQuant ) {}
+  }
+  else if( targetQuant > startQuant )
+  {
+    while( qIndex < AV1_NUM_QINDEX - 1 && av1DcQuant[++qIndex] < targetQuant ) {}
+  }
+  const int change    = std::min( MAX_QINDEX_CHANGE, std::max( -MAX_QINDEX_CHANGE, qIndex - startQIndex ) );
+  const int newQIndex = std::min( AV1_NUM_QINDEX - 1, std::max( 1, startQIndex + change ) );
+  return vvcQpDiffOfAv1QIndices( startQIndex, newQIndex );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// AV1's loop-filter level and limits (SVT-AV1-Essential deblocking_filter.c 1337-1384, deblocking_common.c 568-587)
+// ---------------------------------------------------------------------------------------------------------------------
+
+static constexpr int AV1_MAX_FILTER_LEVEL = 63;   // MAX_LOOP_FILTER
+
+// The forks' estimate of the luma level from the quantizer before its clamp to 0..63 (svt_av1_pick_filter_level_by_q,
+// deblocking_filter.c 1354 and 1365-1368: the 10-bit fit ROUND_POWER_OF_TWO( q x 20723 + 4060632, 20 ), 4 less on key
+// pictures; q is the 10-bit AC quantizer, 32 x the step in 8-bit units). VVenC codes 10 bit internally.
+static int av1FilterGuessByQ( int sliceQp, bool keyPicture )
+{
+  const int64_t acQuant10 = int64_t( 32.0 * vvcQuantStep( sliceQp ) + 0.5 );
+  return int( ( acQuant10 * 20723 + 4060632 + ( 1 << 19 ) ) >> 20 ) - ( keyPicture ? 4 : 0 );
+}
+
+static int clampAv1FilterLevel( int level )
+{
+  return std::min( AV1_MAX_FILTER_LEVEL, std::max( 0, level ) );   // deblocking_filter.c 1382-1384
+}
+
+static int av1FilterLevelByQ( int sliceQp, bool keyPicture )
+{
+  return clampAv1FilterLevel( av1FilterGuessByQ( sliceQp, keyPicture ) );
+}
+
+// svt_aom_update_sharpness (deblocking_common.c 568-587)
+static int av1InsideLimit( int level, int sharpness )
+{
+  int limit = level >> ( ( sharpness > 0 ) + ( sharpness > 4 ) );
+  if( sharpness > 0 )
+  {
+    limit = std::min( limit, 9 - sharpness );
+  }
+  return std::max( 1, limit );
+}
+
+static int av1EdgeLimit( int level, int sharpness )
+{
+  return 2 * ( level + 2 ) + av1InsideLimit( level, sharpness );
+}
+
+// The deblocking offset (in units of 2 table indices) whose table value is nearest the target, searched from
+// the configured offset towards the target (down where the target is below the configured offset's value,
+// else up) to the syntax's limit of -12 or 12; on a tie the offset nearer the configured one is kept.
+// valueAt( offset ): the table value.
+template<typename ValueAt>
+static int nearestDeblockOffsetDiv2( int configuredOffsetDiv2, double target, const ValueAt& valueAt )
+{
+  static constexpr int MIN_OFFSET_DIV2 = -12, MAX_OFFSET_DIV2 = 12;
+  const int step = target < valueAt( configuredOffsetDiv2 ) ? -1 : 1;
+  int       best = configuredOffsetDiv2;
+  for( int offset = configuredOffsetDiv2 + step; offset >= MIN_OFFSET_DIV2 && offset <= MAX_OFFSET_DIV2; offset += step )
+  {
+    if( std::abs( valueAt( offset ) - target ) < std::abs( valueAt( best ) - target ) )
+    {
+      best = offset;
+    }
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// I-slice deblocking (SVT-AV1-HDR deblocking_filter.c 1476-1482, deblocking_common.c 568-587)
+// ---------------------------------------------------------------------------------------------------------------------
+
+// SVT-AV1-HDR's tune raises AV1's loop-filter sharpness from 1 to 3 on key pictures. Sharpness only enters the interior
+// limit of the filter-on decision, min( level >> 1, 9 - sharpness ): 8 becomes 6, so the limit drops only at filter
+// levels of 14 and above (x 6/7 at levels 14 and 15, x 0.75 from 16). VVC's counterpart of that edge-activity limit is
+// beta. AV1's level is searched per picture at the slow presets; here it is SVT-AV1-HDR's own estimate from the
+// quantizer for 10-bit key pictures (deblocking_filter.c 1421, 1433: ( q x 20723 + 4060632 ) >> 20, - 4, q the 10-bit
+// AC quantizer = 32 x the step in 8-bit units): no change up to QP 30, x 6/7 at QP 31, x 0.75 from QP 32.
+static int intraBetaOffsetDiv2( int sliceQp, int configuredBetaOffsetDiv2, const uint8_t* betaOfQp, int maxQp )
+{
+  const int level       = av1FilterLevelByQ( sliceQp, true );
+  const int limitSharp1 = av1InsideLimit( level, 1 );
+  const int limitSharp3 = av1InsideLimit( level, 3 );
+  if( limitSharp3 == limitSharp1 )
+  {
+    return 0;
+  }
+  const auto   betaAt     = [&]( int offsetDiv2 ) { return double( betaOfQp[std::min( maxQp, std::max( 0, sliceQp + 2 * offsetDiv2 ) )] ); };
+  const double targetBeta = betaAt( configuredBetaOffsetDiv2 ) * limitSharp3 / limitSharp1;
+  // the target is below the configured beta: the search goes down to the syntax's minimum of -12
+  return nearestDeblockOffsetDiv2( configuredBetaOffsetDiv2, targetBeta, betaAt ) - configuredBetaOffsetDiv2;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Deblocking level range (Essential alt-dlf 1, deblocking_filter.c 1163-1246)
+// ---------------------------------------------------------------------------------------------------------------------
+
+// alt-dlf 1's level range (search_filter_level_facade, deblocking_filter.c 1235-1240): Essential searches the level
+// only within it, luma never below 4
+static constexpr int ALT_DLF_MIN_LUMA_LEVEL   = 4;
+static constexpr int ALT_DLF_MAX_LUMA_LEVEL   = 10;
+static constexpr int ALT_DLF_MIN_CHROMA_LEVEL = 0;
+static constexpr int ALT_DLF_MAX_CHROMA_LEVEL = 2;
+// the film recipe's loop-filter sharpness (Essential enc_settings.c 1264); its key pictures' 3 gives the same limits up
+// to level 13, above every level of the range
+static constexpr int ALT_DLF_SHARPNESS = 1;
+// the tc table index of an edge of bS 2 lies this far above bS 1's (VVC's DEFAULT_INTRA_TC_OFFSET, LoopFilter.cpp)
+static constexpr int TC_INDEX_OFFSET_BS2 = 2;
+
+// A plane's level estimate (chroma: from half the luma guess, deblocking_filter.c 1370) and that level kept within the
+// alt-dlf 1 range, 4..10 for luma and 0..2 for chroma (deblocking_filter.c 1235-1240)
+struct AltDlfLevels
+{
+  int estimate;
+  int capped;
+};
+
+static AltDlfLevels altDlfLevels( int sliceQp, bool keyPicture, bool chroma )
+{
+  // chroma's estimate is half the luma guess, taken before the guess is clamped (deblocking_filter.c 1370)
+  const int guess    = av1FilterGuessByQ( sliceQp, keyPicture );
+  const int estimate = clampAv1FilterLevel( chroma ? guess / 2 : guess );
+  const int minLevel = chroma ? ALT_DLF_MIN_CHROMA_LEVEL : ALT_DLF_MIN_LUMA_LEVEL;
+  const int maxLevel = chroma ? ALT_DLF_MAX_CHROMA_LEVEL : ALT_DLF_MAX_LUMA_LEVEL;
+  return { estimate, std::min( maxLevel, std::max( minLevel, estimate ) ) };
+}
+
+struct DeblockOffsets
+{
+  int betaDiv2 = 0;
+  int tcDiv2   = 0;
+  bool operator==( const DeblockOffsets& other ) const { return betaDiv2 == other.betaDiv2 && tcDiv2 == other.tcDiv2; }
+  bool operator!=( const DeblockOffsets& other ) const { return !( *this == other ); }
+};
+
+// The deblocking offsets of one component of a slice coded at sliceQp (keyPicture: an I slice) whose component is coded
+// at compQp: beta scaled as AV1's interior limit and tc as its edge limit scale from the estimated level to the level
+// in the range. configured: the slice's offsets before the rule, returned where nothing changes. betaOfQp: VVC's beta
+// table, maxQp + 1 entries; tcOfQp: its tc table, maxQp + 3 entries.
+// VVenC's stock deblocking at the component's QP is taken to stand where Essential's filter stands at its estimated
+// level; Essential filters at the level in the range instead. VVC's beta tests the flatness beside an edge, as AV1's
+// interior limit does; its tc gates and clips the correction across the edge, where AV1's edge limit gates it: each is
+// scaled by the ratio of its AV1 limit at the two levels, and the offset whose table value is nearest is coded.
+static DeblockOffsets altDlfOffsets( int sliceQp, int compQp, bool keyPicture, bool chroma, DeblockOffsets configured,
+                                     const uint8_t* betaOfQp, const uint16_t* tcOfQp, int maxQp )
+{
+  const AltDlfLevels levels = altDlfLevels( sliceQp, keyPicture, chroma );
+  // level 0 is AV1's filter switched off: no limits to scale from
+  if( levels.capped == levels.estimate || levels.estimate == 0 )
+  {
+    return configured;
+  }
+  // the table indices clipped as the filter clips them (LoopFilter.cpp xEdgeFilterLuma / xEdgeFilterChroma); tc at
+  // bS 2 on I slices (all their edges), at bS 1 on the others
+  const int  tcBsOffset = keyPicture ? TC_INDEX_OFFSET_BS2 : 0;
+  const auto betaAt     = [&]( int offsetDiv2 ) { return double( betaOfQp[std::min( maxQp, std::max( 0, compQp + 2 * offsetDiv2 ) )] ); };
+  const auto tcAt       = [&]( int offsetDiv2 )
+  {
+    return double( tcOfQp[std::min( maxQp + TC_INDEX_OFFSET_BS2, std::max( 0, compQp + tcBsOffset + 2 * offsetDiv2 ) )] );
+  };
+
+  DeblockOffsets offsets         = configured;
+  const int         insideEstimate  = av1InsideLimit( levels.estimate, ALT_DLF_SHARPNESS );
+  const int         insideCapped    = av1InsideLimit( levels.capped,   ALT_DLF_SHARPNESS );
+  if( insideCapped != insideEstimate )
+  {
+    const double targetBeta = betaAt( configured.betaDiv2 ) * insideCapped / insideEstimate;
+    offsets.betaDiv2        = nearestDeblockOffsetDiv2( configured.betaDiv2, targetBeta, betaAt );
+  }
+  const double targetTc = tcAt( configured.tcDiv2 ) * av1EdgeLimit( levels.capped, ALT_DLF_SHARPNESS )
+                          / av1EdgeLimit( levels.estimate, ALT_DLF_SHARPNESS );
+  offsets.tcDiv2        = nearestDeblockOffsetDiv2( configured.tcDiv2, targetTc, tcAt );
+  return offsets;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Variance boost (SVT-AV1-HDR rc_aq.c 82-217 av1_get_deltaq_sb_variance_boost, octile 5, curves 0 and 3; the 8x8
+// variances: pic_analysis_process.c 337-440)
+// ---------------------------------------------------------------------------------------------------------------------
+
+// what differs between SVT-AV1-HDR's default curve and its curve for PQ video (rc_aq.c 71-74, 139-205)
+struct VarBoostCurve
+{
+  double strengths[5];       // the exponent's factor of the strengths 0 to 4
+  double minVariance;
+  int    maxStepRatio;       // VAR_BOOST_MAX_(PQ_)QSTEP_RATIO_BOOST
+  int    maxQIndexBoost;     // VAR_BOOST_MAX_(PQ_)DELTAQ_RANGE
+  int    qIndexScaleOffset;  // the boost is x ( index + offset ) / ( 255 + offset ): smaller at low quantizer indices
+  bool   darkAttenuation;    // PQ: less boost the darker the block
+};
+static const VarBoostCurve varBoostCurveDefault = { { 0, 0.4,  0.8, 1.2, 1.8 }, 1.0,  8,  80,  200, false };
+static const VarBoostCurve varBoostCurvePq      = { { 0, 0.65, 1.1, 1.6, 2.5 }, 0.25, 14, 120, 2000, true };
+
+// the AV1 quantizer index of one 64x64 block after its boost; reorders stats.variances
+static int varBoostQIndex( VarBoostUnitStats& stats, int baseQIndex, int strength, int octile, const VarBoostCurve& curve )
+{
+  // the last 8x8 block of the octile and of its two neighbours in ascending order, weighted 1:2:1; SVT-AV1-HDR sorts all
+  // variances, selecting the three ranks gives the same values
+  const int    subblocksPerOctile = VAR_BOOST_SUBBLOCKS / 8;
+  const int    midIdx   = octile * subblocksPerOctile - 1;
+  const int    lowIdx   = std::max( subblocksPerOctile - 1, midIdx - subblocksPerOctile );
+  const int    uppIdx   = std::min( VAR_BOOST_SUBBLOCKS - 1, midIdx + subblocksPerOctile );
+  double* const v       = stats.variances;
+  std::nth_element( v, v + midIdx, v + VAR_BOOST_SUBBLOCKS );
+  if( lowIdx < midIdx )
+  {
+    std::nth_element( v, v + lowIdx, v + midIdx );
+  }
+  if( uppIdx > midIdx )
+  {
+    std::nth_element( v + midIdx + 1, v + uppIdx, v + VAR_BOOST_SUBBLOCKS );
+  }
+  const double variance = std::max( curve.minVariance, ( v[lowIdx] + 2 * v[midIdx] + v[uppIdx] ) / 4 );
+
+  // no boost at a variance of 256 and above, growing fast below
+  double stepRatio = std::pow( 1.018, curve.strengths[strength] * ( -10 * std::log2( variance ) + 80 ) );
+  if( curve.darkAttenuation )
+  {
+    // rc_aq.c 171-181: a block with a mean of up to 25000 / 256 (8-bit samples) keeps a quarter of its boost at black,
+    // all of it at that mean, unless the 64x64 block as a whole is of mixed variance
+    static constexpr double DARK_MEAN = 25000.0 / 256.0;
+    if( stats.mean <= DARK_MEAN && !( stats.variance > 256.0 ) )
+    {
+      const double attenuation = 0.25 + 0.75 * ( stats.mean * stats.mean ) / ( DARK_MEAN * DARK_MEAN );
+      stepRatio = ( stepRatio - 1.0 ) * attenuation + 1.0;
+    }
+  }
+  stepRatio = std::min<double>( curve.maxStepRatio, std::max( 1.0, stepRatio ) );
+
+  // The boost in AV1 quantizer indices, scaled down at low indices and capped. SVT-AV1-HDR compares quantizers in an
+  // 8.8 fixed point ( x 64 ) and truncates the target: the same here.
+  const int baseQuant   = g_av1AcQuant[baseQIndex] << 6;
+  const int targetQuant = int( baseQuant / stepRatio );
+  const int qIndexDelta = av1QIndexDelta( g_av1AcQuant[baseQIndex], targetQuant / 64.0 );
+  const int boost       = std::min( curve.maxQIndexBoost, ( baseQIndex + curve.qIndexScaleOffset ) * -qIndexDelta / ( 255 + curve.qIndexScaleOffset ) );
+  return std::min( AV1_NUM_QINDEX - 1, std::max( 1, baseQIndex - boost ) );
+}
+
+// A decrease only, and not compensated: SVT-AV1-HDR lowers each superblock's quantizer index by its boost and then
+// moves only the picture's index to the middle of the superblocks' range, a range of at most the largest boost (rc_aq.c
+// 289-320); every block keeps its own index. The moved index is what SVT-AV1-HDR's picture-level rules read
+// (recentredQIndex: the quantization-matrix level).
+static void buildVarBoostQpDrops( const int16_t* luma, ptrdiff_t stride, int width, int height, int bitDepth, int sliceQp, int strength,
+                                  int octile, int curve, std::vector<int8_t>& qpDrops, int& unitsPerRow, int& recentredQIndex )
+{
+  unitsPerRow              = ( width  + VAR_BOOST_UNIT - 1 ) >> TUNE_QP_UNIT_LOG2;
+  const int unitsPerColumn = ( height + VAR_BOOST_UNIT - 1 ) >> TUNE_QP_UNIT_LOG2;
+  const int baseQIndex     = av1QIndexOfVvcQp( sliceQp );
+  const VarBoostCurve& boostCurve = curve == 3 ? varBoostCurvePq : varBoostCurveDefault;
+  qpDrops.assign( size_t( unitsPerRow ) * unitsPerColumn, 0 );
+
+  VarBoostUnitStats stats;
+  int minQIndex = AV1_NUM_QINDEX - 1, maxQIndex = 0;
+  for( int unitY = 0; unitY < unitsPerColumn; unitY++ )
+  {
+    for( int unitX = 0; unitX < unitsPerRow; unitX++ )
+    {
+      measureVarBoostUnit( luma, stride, width, height, unitX, unitY, bitDepth, stats );
+      const int qIndex = varBoostQIndex( stats, baseQIndex, strength, octile, boostCurve );
+      minQIndex = std::min( minQIndex, qIndex );
+      maxQIndex = std::max( maxQIndex, qIndex );
+      // back to VVC: the QP difference of the two quantizer steps
+      qpDrops[size_t( unitY ) * unitsPerRow + unitX] = int8_t( std::max( 0, -vvcQpDiffOfAv1QIndices( baseQIndex, qIndex ) ) );
+    }
+  }
+  recentredQIndex = minQIndex + ( std::min( maxQIndex - minQIndex, boostCurve.maxQIndexBoost ) >> 1 );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Tune film: luminance QP bias (rc_crf_cqp.c 544-551) and the biases of noisy pictures
+// ---------------------------------------------------------------------------------------------------------------------
+
+// new_qindex += rint( -sqrt( ( 255 - avg_luma ) / ( 1024 / ( layer x 4 x 0.01 x bias ) ) ) x new_qindex / 8 ), clamped;
+// layer 0 divides by infinity: no change
+static int lumaBiasQIndex( int qIndex, int avgLuma8, int temporalId, int bias )
+{
+  if( temporalId == 0 || bias == 0 )
+  {
+    return qIndex;
+  }
+  const double change = std::rint( -std::sqrt( ( 255 - avgLuma8 ) / ( 1024.0 / ( temporalId * 4 * ( 0.01 * bias ) ) ) ) * ( qIndex / 8.0 ) );
+  return std::min( AV1_NUM_QINDEX - 1, std::max( 1, qIndex + int( change ) ) );
+}
+
+// SVT-AV1-HDR averages its 1 / 16 decimated plane (pic_analysis_process.c 531-593); every
+// sample here, under one level apart
+static int meanLuma8( const int16_t* luma, ptrdiff_t stride, int width, int height, int bitDepth )
+{
+  return int( g_pelBufOP.sumShifted( luma, stride, width, height, bitDepth - 8 ) / ( int64_t( width ) * height ) );
+}
+
+static int av1PictureQp( int sliceQp )
+{
+  return std::min( 63, std::max( 0, ( av1QIndexOfVvcQp( sliceQp ) + 2 ) >> 2 ) );
+}
+
+// uni_psy_bias (md_process.c 29-33): 85 for picture_qp 0-15, 95 for 16-47, 100 from 48
+static int uniPredBias100( int svtPictureQp )
+{
+  return svtPictureQp < 16 ? 85 : svtPictureQp < 48 ? 95 : 100;
+}
+
+// ifs_smooth_bias (enc_inter_prediction.c 2113-2116): 130, 120, 110, 100 for picture_qp 0-15, 16-31, 32-47, 48-63
+static int smoothFilterBias100( int svtPictureQp )
+{
+  return svtPictureQp < 16 ? 130 : svtPictureQp < 32 ? 120 : svtPictureQp < 48 ? 110 : 100;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Quantization matrices
+// ---------------------------------------------------------------------------------------------------------------------
+
+// SVT-AV1-HDR's aom_get_qmlevel (md_config_process.c 185-188): the quantizer indices spread evenly over the levels
+static int av1QmLevel( int qIndex, int firstLevel, int lastLevel )
+{
+  return std::min( lastLevel, std::max( firstLevel, firstLevel + ( qIndex * ( lastLevel + 1 - firstLevel ) ) / AV1_NUM_QINDEX ) );
+}
+
+// SVT-AV1-HDR takes the luma level from the picture's quantizer index and each chroma level from that plane's index
+// (md_config_process.c 338-366), within the configured level ranges. In VVC the chroma planes are quantized at their
+// own QPs (the chroma QP table and offsets): the caller passes the index of each plane's QP.
+static QmLevels qmLevelsOfQIndices( int lumaQIndex, int cbQIndex, int crQIndex, int lumaMinLevel, int lumaMaxLevel, int chromaMinLevel, int chromaMaxLevel )
+{
+  const auto inRange = []( int qIndex ) { return std::min( AV1_NUM_QINDEX - 1, std::max( 0, qIndex ) ); };
+  QmLevels levels;
+  levels.luma = av1QmLevel( inRange( lumaQIndex ), lumaMinLevel,   lumaMaxLevel );
+  levels.cb   = av1QmLevel( inRange( cbQIndex ),   chromaMinLevel, chromaMaxLevel );
+  levels.cr   = av1QmLevel( inRange( crQIndex ),   chromaMinLevel, chromaMaxLevel );
+  return levels;
+}
+
+
 void EncSlice::initPic( Picture* pic )
 {
   Slice* slice = pic->cs->slice;
@@ -330,8 +752,28 @@ void EncSlice::initPic( Picture* pic )
   const SliceType cabacTableIdx = ! slice->pps->cabacInitPresent || slice->pendingRasInit ? slice->sliceType : m_encCABACTableIdx;
   slice->encCABACTableIdx = cabacTableIdx;
 
+  // the AC bias of the tunes: the source's tile energies, once per picture, before its CTUs are coded
+  if( m_pcEncCfg->m_psyTune.acBias > 0.0 )
+  {
+    m_acRdCost.buildOrgAcEnergies( *pic );
+  }
+
+  // film's rules: the noisy gate MCTF set (film's noise gate), and the source's mean luma before the QP is set
+  // (--luminance-qp-bias: Essential measures the unfiltered input, pic_analysis_process.c)
+  pic->isNoisy   = pic->m_picShared->m_isNoisy;
+  pic->avgLuma8 = -1;
+  if( m_pcEncCfg->m_psyTune.lumaBias > 0 )
+  {
+    const CPelBuf luma = pic->getOrigBuf( COMP_Y );
+    pic->avgLuma8 = meanLuma8( luma.buf, luma.stride, luma.width, luma.height, slice->sps->bitDepths[ CH_L ] );
+  }
+
   // set QP and lambda values
   xInitSliceLambdaQP( slice );
+  if( m_pcEncCfg->useTuneBlockQps() || m_pcEncCfg->m_psyTune.qm || m_pcEncCfg->m_psyTune.uniPred || m_pcEncCfg->m_psyTune.ifs )
+  {
+    xInitPsyTunePicture( pic, slice );
+  }
 
   // Worker threads apply this state to their CU encoders when they reach the picture's CTUs. The id
   // tells pictures apart, also when this slice encoder is reused for the next picture.
@@ -359,6 +801,126 @@ void EncSlice::initPic( Picture* pic )
 }
 
 
+// the QP a chroma component of the slice is quantized at where the block QP is the slice QP
+static int sliceChromaQp( const Slice& slice, const ComponentID compID )
+{
+  const int minQP    = -slice.sps->qpBDOffset[CH_C];
+  const int mappedQP = slice.sps->chromaQpMappingTable.getMappedChromaQpValue( compID, Clip3( minQP, MAX_QP, slice.sliceQp ) );
+  return Clip3( minQP, MAX_QP, mappedQP + slice.pps->chromaQpOffset[compID] + slice.sliceChromaQpDelta[compID] );
+}
+
+// Film's alt-dlf: Essential's alt-dlf 1 searches the deblocking level of each plane only within 4..10
+// (luma) and 0..2 (chroma). Here: the slice's beta and tc offsets of Y, Cb and Cr, moved as far as AV1's limits move
+// from Essential's level estimate for the slice QP to that level kept in the range (altDlfOffsets),
+// on top of the offsets the slice has, through its deblocking override. The PPS lets slices override its offsets and
+// carries chroma offsets of its own with film's alt-dlf (EncGOP::xInitPPS), so the slice header can code Cb's and Cr's.
+static void applyAltDlf( Slice& slice )
+{
+  const bool key       = slice.isIntra();
+  const int  numComps  = slice.sps->chromaFormatIdc == CHROMA_400 ? 1 : MAX_NUM_COMP;
+  bool       changed   = false;
+  DeblockOffsets offsets[MAX_NUM_COMP];
+  for( int comp = 0; comp < MAX_NUM_COMP; comp++ )
+  {
+    const DeblockOffsets configured{ slice.deblockingFilterBetaOffsetDiv2[comp], slice.deblockingFilterTcOffsetDiv2[comp] };
+    offsets[comp] = configured;
+    if( comp < numComps )
+    {
+      const ComponentID compID = ComponentID( comp );
+      const int         compQp = compID == COMP_Y ? slice.sliceQp : sliceChromaQp( slice, compID );
+      offsets[comp] = altDlfOffsets( slice.sliceQp, compQp, key, compID != COMP_Y, configured, LoopFilter::betaTable(),
+                                     LoopFilter::tcTable(), MAX_QP );
+      changed |= offsets[comp] != configured;
+    }
+  }
+  if( !changed )
+  {
+    return;
+  }
+  slice.deblockingFilterOverride = true;
+  for( int comp = 0; comp < MAX_NUM_COMP; comp++ )
+  {
+    slice.deblockingFilterBetaOffsetDiv2[comp] = slice.picHeader->deblockingFilterBetaOffsetDiv2[comp] = offsets[comp].betaDiv2;
+    slice.deblockingFilterTcOffsetDiv2  [comp] = slice.picHeader->deblockingFilterTcOffsetDiv2  [comp] = offsets[comp].tcDiv2;
+  }
+}
+
+// The tunes' rules (PsyTune.h) that need the picture's QP: once per picture, after its QP is set
+// and before its CTUs are coded.
+//  - variance boost and the tune's TPL: the QP of every 64x64 block against the slice QP (EncCu::xCompressCU applies
+//    them). As in SVT-AV1-HDR the variance boost lowers the block's QP first (rc_aq.c 221-288, measured on the source
+//    the CTUs code), and the TPL offset is found from the lowered QP and added (rc_aq.c 586-603).
+//  - the levels of the tune's quantization matrices. SVT-AV1-HDR takes them from the picture's quantizer index
+//    after its variance boost has moved that index to the middle of the superblocks' range (rc_aq.c 289-307; the
+//    superblocks keep their quantizers): the same index here, and for a chroma component the index of its own QP,
+//    moved by as much.
+void EncSlice::xInitPsyTunePicture( Picture* pic, const Slice* slice ) const
+{
+  const PsyTuneCfg& psyTune     = m_pcEncCfg->m_psyTune;
+  const int         sliceQIndex = av1QIndexOfVvcQp( slice->sliceQp );
+  int               qmQIndex    = sliceQIndex;
+
+  pic->blockQpOffsets64.clear();
+  pic->blockQpUnitsPerRow = 0;
+  if( m_pcEncCfg->useTuneBlockQps() )
+  {
+    // SVT-AV1-HDR's variances come from the picture analysis, before its temporal filter
+    // (pic_analysis_process.c 616, 2071)
+    const CPelBuf org         = pic->getOrigBuf( COMP_Y );
+    const int     unitSize    = 1 << TUNE_QP_UNIT_LOG2;
+    const int     unitsPerRow = ( org.width  + unitSize - 1 ) >> TUNE_QP_UNIT_LOG2;
+    const int     unitsPerCol = ( org.height + unitSize - 1 ) >> TUNE_QP_UNIT_LOG2;
+    pic->blockQpUnitsPerRow = unitsPerRow;
+    pic->blockQpOffsets64.assign( size_t( unitsPerRow ) * unitsPerCol, 0 );
+
+    if( m_pcEncCfg->useVarianceBoost() )
+    {
+      // SVT-AV1-HDR's curve for PQ video where the configuration says the video is PQ (enc_handle.c 5409-5413)
+      const bool pqVideo = m_pcEncCfg->m_transferCharacteristics == 16 || m_pcEncCfg->m_HdrMode == VVENC_HDR_PQ || m_pcEncCfg->m_HdrMode == VVENC_HDR_PQ_BT2020;
+      const int  curve   = psyTune.varBoostCurve >= 0 ? psyTune.varBoostCurve : pqVideo ? 3 : 0;
+      std::vector<int8_t> qpDrops;
+      int                 dropUnitsPerRow = 0;
+      buildVarBoostQpDrops( org.buf, org.stride, org.width, org.height, slice->sps->bitDepths[CH_L], slice->sliceQp, psyTune.varBoost,
+                            psyTune.varBoostOctile, curve, qpDrops, dropUnitsPerRow, qmQIndex );
+      CHECK( qpDrops.size() != pic->blockQpOffsets64.size(), "the variance boost's grid is not the block QP grid" );
+      for( size_t i = 0; i < qpDrops.size(); i++ )
+      {
+        pic->blockQpOffsets64[i] = int8_t( -qpDrops[i] );
+      }
+    }
+    const PicShared& picShared = *pic->m_picShared;
+    if( m_pcEncCfg->useTplQps() && picShared.m_tplBetas.size() == pic->blockQpOffsets64.size() )
+    {
+      const int minQp = -slice->sps->qpBDOffset[CH_L];
+      for( size_t i = 0; i < pic->blockQpOffsets64.size(); i++ )
+      {
+        const int boostedQp = Clip3( minQp, MAX_QP, slice->sliceQp + pic->blockQpOffsets64[i] );
+        pic->blockQpOffsets64[i] = int8_t( boostedQp + tplBlockQpOffset( boostedQp, picShared.m_tplBetas[i], slice->isIntra() ) - slice->sliceQp );
+      }
+    }
+  }
+  if( psyTune.qm )
+  {
+    if( !psyTune.qmRecentre )
+    {
+      // Essential takes the level from the picture's own quantizer index (md_config_process.c 185-188)
+      qmQIndex = sliceQIndex;
+    }
+    const int  qIndexShift = qmQIndex - sliceQIndex;
+    const bool hasChroma   = slice->sps->chromaFormatIdc != CHROMA_400;
+    const int  cbQIndex    = hasChroma ? av1QIndexOfVvcQp( sliceChromaQp( *slice, COMP_Cb ) ) + qIndexShift : qmQIndex;
+    const int  crQIndex    = hasChroma ? av1QIndexOfVvcQp( sliceChromaQp( *slice, COMP_Cr ) ) + qIndexShift : qmQIndex;
+    pic->qmLevels = qmLevelsOfQIndices( qmQIndex, cbQIndex, crQIndex, psyTune.qmLumaMin, psyTune.qmLumaMax, psyTune.qmChromaMin, psyTune.qmChromaMax );
+    const int maxLog2TrDynamicRange[MAX_NUM_CH] = { slice->sps->getMaxLog2TrDynamicRange(), slice->sps->getMaxLog2TrDynamicRange() };
+    pic->qmTables = m_qmTableStore->tablesOf( pic->qmLevels, maxLog2TrDynamicRange, slice->sps->bitDepths );
+  }
+  // Essential's cost factors of noisy pictures, by its picture QP (md_process.c 29-33,
+  // enc_inter_prediction.c 2113-2116)
+  const int svtPictureQp = av1PictureQp( slice->sliceQp );
+  pic->uniPredBias      = psyTune.uniPred && pic->isNoisy ? uniPredBias100( svtPictureQp ) : 100;
+  pic->smoothFilterBias = psyTune.ifs     && pic->isNoisy ? smoothFilterBias100( svtPictureQp ) : 100;
+}
+
 // The slice chroma QP offset with which a chroma component of a slice at sliceQP is coded as in a slice at
 // sliceQP + lumaQpShift, the difference of the two mapped chroma QPs, where that makes chroma finer; else 0.
 static int getFinerChromaQpOffset( const Slice* slice, const ComponentID compID, const int sliceQP, const int lumaQpShift )
@@ -381,7 +943,9 @@ void EncSlice::xInitSliceLambdaQP( Slice* slice )
   // rate control gets the level back (EncGOP's first-pass statistics, RateCtrl::updateAfterPicEncRC), so its model
   // pairs levels with the bits coded at them, as x264's does with MB-tree.
   const int baseQP = (rcp ? slice->pic->picInitialQP - slice->pic->gopAdaptedQP : m_pcEncCfg->m_QP);
-  slice->pic->cuTreePicQpOffset = xGetCuTreePicQpOffset (slice, baseQP);
+  slice->pic->cuTreePicQpOffset = xGetCuTreePicQpOffset (slice, baseQP, rcp ? slice->pic->picInitialQP : -1);
+  // The tune's TPL in two-pass rate control: --sharpness's reference is the picture's level, not the sequence's
+  slice->pic->sharpRefQp = (rcp && m_pcEncCfg->useTplQps() ? slice->pic->picInitialQP : -1);
   if (rcp && slice->pic->cuTreePicQpOffset != 0)
   {
     const int levelQP = slice->pic->picInitialQP;
@@ -528,10 +1092,53 @@ void EncSlice::xInitSliceLambdaQP( Slice* slice )
 
   slice->sliceQp            = iQP;
   slice->chromaQpAdjEnabled = slice->pps->chromaQpOffsetListLen > 0;
+
+  // Grain's I-slice deblocking: SVT-AV1-HDR's tune raises the loop-filter sharpness of key pictures, which
+  // lowers the filter's edge-activity limit at high QP (intraBetaOffsetDiv2). Here: a lower beta
+  // offset on I slices through the slice's deblocking override, tc as configured. AV1's sharpness is one value for
+  // the picture's three planes: the chroma components' offsets move with luma's. (They must where the PPS carries no
+  // chroma offsets of its own: the decoder then takes the slice's luma offset for chroma.) Film's alt-dlf replaces it:
+  // within its level range (luma at most 10) the key pictures' sharpness changes no limit, and the two must not stack.
+  if( m_pcEncCfg->m_psyTune.iDeblock && !m_pcEncCfg->m_psyTune.altDlf && slice->isIntra() && slice->pps->deblockingFilterOverrideEnabled
+      && !slice->deblockingFilterDisable )
+  {
+    const int change = intraBetaOffsetDiv2( iQP, slice->deblockingFilterBetaOffsetDiv2[COMP_Y], LoopFilter::betaTable(), MAX_QP );
+    if( change != 0 )
+    {
+      slice->deblockingFilterOverride = true;
+      for( int comp = 0; comp < MAX_NUM_COMP; comp++ )
+      {
+        const int offset = std::max( -12, slice->deblockingFilterBetaOffsetDiv2[comp] + change );   // the syntax's lowest value
+        slice->deblockingFilterBetaOffsetDiv2[comp] = slice->picHeader->deblockingFilterBetaOffsetDiv2[comp] = offset;
+      }
+    }
+  }
+
+  if( m_pcEncCfg->m_psyTune.altDlf && slice->pps->deblockingFilterOverrideEnabled && !slice->deblockingFilterDisable )
+  {
+    applyAltDlf( *slice );
+  }
 }
 
 static constexpr int MAX_DEF_TL_QP_OFFSET = 5; // deeper temporal layers (GOP 64) use the last offset
 static constexpr int highTL[MAX_DEF_TL_QP_OFFSET + 1] = { -1, 0, 0, 2, 4, 5 };
+
+// The tune's TPL: the QP of the pictures nothing depends on, the QP cascade's QP of the highest
+// temporal layer for the base QP. SVT-AV1-HDR's constant-quality mode gives those pictures the configured quantizer and
+// every other picture a quantizer below it (rc_crf_cqp.c 281-304); here the same pictures keep the QP they have.
+int EncSlice::getTuneLeafQP( const VVEncCfg& encCfg, int qp, const int lumaQpBDOffset )
+{
+  int leafQp = -lumaQpBDOffset;
+  for( int i = 0; i < encCfg.m_GOPSize && i < VVENC_MAX_GOP; i++ )
+  {
+    GOPEntry entry;
+    entry.setDefaultGOPEntry();
+    entry.copyFromGopCfg( encCfg.m_GOPList[i] );
+    entry.m_vtl = std::min( 5, entry.m_temporalId );
+    leafQp = std::max( leafQp, getCascadeQP( encCfg, entry, false, qp, lumaQpBDOffset ) );
+  }
+  return leafQp;
+}
 
 // The picture QP before block QP offsets: the base QP plus the offset of the picture's temporal layer.
 int EncSlice::getCascadeQP( const VVEncCfg& encCfg, const GOPEntry& gopEntry, const bool isIntra, int qp, const int lumaQpBDOffset )
@@ -591,7 +1198,13 @@ int EncSlice::xGetQPForPicture( const Slice* slice, const int baseQP )
   {
     const bool hasBlockOffsets = m_pcEncCfg->hasBlockQpOffsets() && !slice->pic->m_picShared->m_ctuBimQpOffset.empty();
     // with CuTreePicStrength the CU tree's picture offset (m_picAuxQpOffset) takes the place of the QP cascade
-    qp = m_pcEncCfg->m_cuTreePicScale > 0.0 && hasBlockOffsets
+    const bool picQpFromCuTree = m_pcEncCfg->m_cuTreePicScale > 0.0 && hasBlockOffsets;
+    // the tune's TPL: SVT-AV1-HDR's picture QP, m_picAuxQpOffset below the QP of the pictures nothing
+    // depends on (CuTree::xSetTplQps), takes the place of the QP cascade
+    const bool picQpFromTpl = m_pcEncCfg->useTplQps() && hasBlockOffsets && slice->pic->m_picShared->m_tplAnalysed;
+    qp = picQpFromTpl
+           ? getTuneLeafQP( *m_pcEncCfg, baseQP + slice->pic->gopAdaptedQP, lumaQpBDOffset )
+       : picQpFromCuTree
            ? baseQP + slice->pic->gopAdaptedQP
            : getCascadeQP( *m_pcEncCfg, *slice->pic->gopEntry, slice->isIntra(), baseQP + slice->pic->gopAdaptedQP, lumaQpBDOffset );
 
@@ -607,16 +1220,58 @@ int EncSlice::xGetQPForPicture( const Slice* slice, const int baseQP )
       const int configuredQp = baseQP - ( m_pcEncCfg->m_QP - m_pcEncCfg->m_configuredQP ) + slice->pic->gopAdaptedQP;
       qp = std::min( qp, configuredQp + 1 );
     }
+
+    // --luminance-qp-bias: Essential's luminance QP bias, after the picture's quantizer is set
+    // (rc_crf_cqp.c 544-551), at constant QP as there (two-pass rate control adds it above the level
+    // instead, xGetCuTreePicQpOffset)
+    if( m_pcEncCfg->m_RCTargetBitrate == 0 )
+    {
+      qp += xLumaBiasQpDiff( slice, qp );
+    }
   }
   qp = Clip3( -lumaQpBDOffset, MAX_QP, qp );
   return qp;
 }
 
-// The QP that CuTreePicStrength adds to a picture coded from baseQP: the dependency model's picture offset, which
-// takes the place of the QP cascade, with the cap of an I picture at a change of content. 0 without CuTreePicStrength.
-int EncSlice::xGetCuTreePicQpOffset( const Slice* slice, const int baseQP )
+// --luminance-qp-bias: the QP change (<= 0) of Essential's luminance bias for a picture coded at qp
+int EncSlice::xLumaBiasQpDiff( const Slice* slice, const int qp ) const
+{
+  const int lumaBias = m_pcEncCfg->m_psyTune.lumaBias;
+  if( lumaBias <= 0 || slice->pic->avgLuma8 < 0 )
+  {
+    return 0;
+  }
+  // the bias only lowers the quantizer: Essential's clamp to index 1 would raise a QP that maps to index 0
+  const int qIndex = av1QIndexOfVvcQp( qp );
+  const int biased = std::min( qIndex, lumaBiasQIndex( qIndex, slice->pic->avgLuma8, slice->TLayer, lumaBias ) );
+  return vvcQpDiffOfAv1QIndices( qIndex, biased );
+}
+
+// The QP that CuTreePicStrength or the tune's TPL adds to a picture above its level: the dependency model's picture
+// offset, which takes the place of the QP cascade (CuTreePicStrength: with the cap of an I picture at a change of
+// content; TPL: with the luma bias). 0 without either. levelQP: the rate control's QP of the picture in the final pass
+// of two-pass rate control, else -1 (the offset is then that of the picture coded from baseQP, for the statistics).
+int EncSlice::xGetCuTreePicQpOffset( const Slice* slice, const int baseQP, const int levelQP )
 {
   const bool hasBlockOffsets = m_pcEncCfg->hasBlockQpOffsets() && !slice->pic->m_picShared->m_ctuBimQpOffset.empty();
+
+  // The tune's TPL, two-pass rate control only: the one-pass look-ahead encoder runs with this config too and must
+  // keep slice QPs in its statistics
+  if( m_pcEncCfg->useTplQps() && m_pcEncCfg->m_RCNumPasses == 2 && hasBlockOffsets && m_pcEncCfg->m_costMode != VVENC_COST_LOSSLESS_CODING )
+  {
+    const int lumaQpBDOffset = slice->sps->qpBDOffset[ CH_L ];
+    if( levelQP < 0 )
+    {
+      return xGetQPForPicture( slice, baseQP ) - getTuneLeafQP( *m_pcEncCfg, baseQP + slice->pic->gopAdaptedQP, lumaQpBDOffset );
+    }
+    // as xGetQPForPicture: the TPL offset below the leaf level, or for a picture the model did not analyse the
+    // cascade's distance to the leaf level; then the luma bias at the QP so reached
+    const int offset = slice->pic->m_picShared->m_tplAnalysed
+                         ? slice->pic->m_picShared->m_picAuxQpOffset
+                         : getCascadeQP( *m_pcEncCfg, *slice->pic->gopEntry, slice->isIntra(), m_pcEncCfg->m_QP, lumaQpBDOffset )
+                             - getTuneLeafQP( *m_pcEncCfg, m_pcEncCfg->m_QP, lumaQpBDOffset ) + slice->pic->m_picShared->m_picAuxQpOffset;
+    return offset + xLumaBiasQpDiff( slice, levelQP + offset );
+  }
 
   if( m_pcEncCfg->m_cuTreePicScale <= 0.0 || !hasBlockOffsets || m_pcEncCfg->m_costMode == VVENC_COST_LOSSLESS_CODING )
   {

@@ -46,6 +46,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #pragma once
 
 #include "vvenc/vvencCfg.h"
+#include "CommonLib/PsyTune.h"
 
 #define VVENC_MAX_NUM_INTENSITIES             256
 #define VVENC_MAX_NUM_MODEL_VALUES            6
@@ -86,6 +87,15 @@ struct VVEncCfg : public vvenc_config
   // MCTF (with CuTreePicStrength from its own look-ahead too) and the CTU offsets from its own look-ahead.
   bool hasBlockQpOffsets() const { return m_blockImportanceMapping > 0; }
   bool useCuTree()         const { return m_blockImportanceMapping == 1; }
+  // The tune's TPL: the picture QPs and block QP offsets of the forks' TPL rules, from the CU tree's dependency model
+  // (BIM 1) in place of its own QP offsets and of the QP cascade. At constant QP and in two-pass rate control, whose QP
+  // is the level of the pictures nothing depends on with the picture offset added after it
+  // (EncSlice::xGetCuTreePicQpOffset). The configuration checks keep every other source of block QPs off (QPA,
+  // LumaLevelToDeltaQP, CuTreePicStrength, one-pass rate control).
+  bool useTplQps()         const { return m_psyTune.tpl; }
+  // the variance boost and the TPL set the QP of every 64x64 block
+  bool useTuneBlockQps()   const { return m_psyTune.usesBlockQps(); }
+  bool useVarianceBoost()  const { return m_psyTune.varBoost > 0; }
 
   bool      m_stageParallelProc;
   bool      m_salienceBasedOpt;
@@ -110,6 +120,7 @@ struct VVEncCfg : public vvenc_config
   int       m_configuredQP;     // the QP as configured; m_QP is the coding QP (getCodingQp)
   double    m_QPFraction;       // m_QPFraction in QP units (0 <= value < 1)
   double    m_fgaStrength;      // Film grain strength as the fraction of the analysed strength (0 <= value <  4)
+  PsyTuneCfg m_psyTune;         // the rules of the tune (m_tune) and of its options (PsyTuneCfg::fromConfig)
 
 
 private:
