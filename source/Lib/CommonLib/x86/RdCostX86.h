@@ -3317,6 +3317,348 @@ static void bvBitsLine_SIMD( const Mv* predictors, const int x0, const int xStep
   bvBitsLine<BvOps128>( predictors, x0, xStep, count, y, useIMV, bits );
 }
 
+// Tune grain AC bias (RdCost::xAcEnergyGap, xAcTileEnergies): the AC energies of the reconstruction's tiles and, for
+// the picture's tables, of the source's, as acEnergy8x8 and acEnergy4x4 in RdCost.cpp.
+// Ranges: the source, and a reconstruction given without a residual (a prediction or a clipped reconstruction), are
+// 10-bit samples in [0, 1023] (the tunes code at an internal bit depth of 10 only). An 8x8 tile of them keeps 16-bit
+// values through four butterfly stages (at most 16 x 1023) and takes the fifth to 32 bits with madd, as
+// xCalcHAD8x8_AVX2 does with residuals of the same bound; a 4x4 tile stays within 4 x 1023. A reconstruction given as
+// prediction + residual is not clipped, and the residual may use the whole 16-bit range, so it runs on 32-bit values
+// (at most 64 x 65535 after the last stage).
+// The last butterfly stage is never computed: |a + b| + |a - b| = 2 * max( |a|, |b| ), and the sum of the absolute
+// values adds each pair's max once for each of its two values.
+
+// the three butterfly stages between eight rows (rows k and k + 4, k and k + 2, k and k + 1), in place
+template<typename T, typename Add, typename Sub>
+static inline void hadamardRowStages8( T r[8], const Add add, const Sub sub )
+{
+  for( int len = 4; len > 0; len >>= 1 )
+  {
+    for( int k = 0; k < 8; k++ )
+    {
+      if( ( k & len ) == 0 )
+      {
+        const T a  = r[k];
+        const T b  = r[k + len];
+        r[k]       = add( a, b );
+        r[k + len] = sub( a, b );
+      }
+    }
+  }
+}
+
+// each pair of 32-bit neighbours' max( |a|, |b| ), in both of its values
+static inline __m128i maxAbsOfNeighbours32_SSE( const __m128i x )
+{
+  const __m128i absX = _mm_abs_epi32( x );
+  return _mm_max_epi32( absX, _mm_shuffle_epi32( absX, 0xB1 ) );
+}
+
+static inline int sumOfValues32_SSE( __m128i x )
+{
+  x = _mm_add_epi32( x, _mm_shuffle_epi32( x, 0x4E ) );
+  x = _mm_add_epi32( x, _mm_shuffle_epi32( x, 0xB1 ) );
+  return _mm_cvtsi128_si32( x );
+}
+
+// the AC energy (acEnergy8x8) of an 8x8 tile of 10-bit samples: 16-bit values, one row per register
+static inline int acEnergy8x8Samples_SSE( const Pel* src, const ptrdiff_t stride )
+{
+  __m128i r[8];
+  for( int y = 0; y < 8; y++ )
+  {
+    r[y] = _mm_loadu_si128( ( const __m128i* ) ( src + y * stride ) );
+  }
+  hadamardRowStages8( r, []( const __m128i a, const __m128i b ) { return _mm_add_epi16( a, b ); },
+                    []( const __m128i a, const __m128i b ) { return _mm_sub_epi16( a, b ); } );
+
+  const __m128i negateHighHalf = _mm_setr_epi16( 1, 1, 1, 1, -1, -1, -1, -1 );
+  const __m128i plus           = _mm_set1_epi16( 1 );
+  const __m128i plusMinus      = _mm_setr_epi16( 1, -1, 1, -1, 1, -1, 1, -1 );
+  __m128i       absSum         = _mm_setzero_si128();
+  int           dc             = 0;
+  for( int y = 0; y < 8; y++ )
+  {
+    // columns c and c + 4: the halves of the row (sums in the low half, differences in the high half)
+    const __m128i x    = _mm_add_epi16( _mm_shuffle_epi32( r[y], 0x4E ), _mm_sign_epi16( r[y], negateHighHalf ) );
+    // columns c and c + 1: 16-bit neighbours, as madd's 32-bit sums and differences; columns c and c + 2, their 32-bit
+    // neighbours, are the last stage
+    const __m128i sums = _mm_madd_epi16( x, plus );
+    const __m128i difs = _mm_madd_epi16( x, plusMinus );
+    absSum = _mm_add_epi32( absSum, maxAbsOfNeighbours32_SSE( sums ) );
+    absSum = _mm_add_epi32( absSum, maxAbsOfNeighbours32_SSE( difs ) );
+    if( y == 0 )
+    {
+      dc = _mm_cvtsi128_si32( sums ) + _mm_extract_epi32( sums, 1 );   // row 0 holds the column sums
+    }
+  }
+  return ( ( sumOfValues32_SSE( absSum ) + 2 ) >> 2 ) - ( ( dc + 2 ) >> 2 );
+}
+
+// the AC energy (acEnergy8x8) of the 8x8 tile a + b, b an unclipped residual: 32-bit values, columns 0-3 of each row in
+// one register and 4-7 in another
+static inline int acEnergy8x8WithResi_SSE( const Pel* a, const ptrdiff_t aStride, const Pel* b, const ptrdiff_t bStride )
+{
+  __m128i lo[8], hi[8];
+  for( int y = 0; y < 8; y++ )
+  {
+    const __m128i rowA = _mm_loadu_si128( ( const __m128i* ) ( a + y * aStride ) );
+    const __m128i rowB = _mm_loadu_si128( ( const __m128i* ) ( b + y * bStride ) );
+    lo[y] = _mm_add_epi32( _mm_cvtepi16_epi32( rowA ), _mm_cvtepi16_epi32( rowB ) );
+    hi[y] = _mm_add_epi32( _mm_cvtepi16_epi32( _mm_unpackhi_epi64( rowA, rowA ) ), _mm_cvtepi16_epi32( _mm_unpackhi_epi64( rowB, rowB ) ) );
+  }
+  const auto add = []( const __m128i x, const __m128i y ) { return _mm_add_epi32( x, y ); };
+  const auto sub = []( const __m128i x, const __m128i y ) { return _mm_sub_epi32( x, y ); };
+  hadamardRowStages8( lo, add, sub );
+  hadamardRowStages8( hi, add, sub );
+
+  __m128i absSum = _mm_setzero_si128();
+  int     dc     = 0;
+  for( int y = 0; y < 8; y++ )
+  {
+    // columns c and c + 4: the two registers of the row
+    const __m128i sums  = add( lo[y], hi[y] );
+    const __m128i difs  = sub( lo[y], hi[y] );
+    // columns c and c + 2: the 64-bit halves, sums' and difs' low halves against their high halves
+    const __m128i evens = _mm_unpacklo_epi64( sums, difs );
+    const __m128i odds  = _mm_unpackhi_epi64( sums, difs );
+    const __m128i x     = add( evens, odds );
+    const __m128i z     = sub( evens, odds );
+    // columns c and c + 1, 32-bit neighbours, are the last stage
+    absSum = _mm_add_epi32( absSum, maxAbsOfNeighbours32_SSE( x ) );
+    absSum = _mm_add_epi32( absSum, maxAbsOfNeighbours32_SSE( z ) );
+    if( y == 0 )
+    {
+      dc = _mm_cvtsi128_si32( x ) + _mm_extract_epi32( x, 1 );   // row 0 holds the column sums
+    }
+  }
+  return ( ( sumOfValues32_SSE( absSum ) + 2 ) >> 2 ) - ( ( dc + 2 ) >> 2 );
+}
+
+// the AC energy (acEnergy4x4) of a 4x4 tile of 10-bit samples: 16-bit values, rows 0 and 1 in one register, 2 and 3
+// in the other. The first stage of each pass halves its sums and differences with an arithmetic shift, rounding down
+// as the C version's >> 1.
+static inline int acEnergy4x4Samples_SSE( const Pel* src, const ptrdiff_t stride )
+{
+  const __m128i rows01 = _mm_unpacklo_epi64( _vv_loadl_epi64( ( const __m128i* ) src ), _vv_loadl_epi64( ( const __m128i* ) ( src + stride ) ) );
+  const __m128i rows23 = _mm_unpacklo_epi64( _vv_loadl_epi64( ( const __m128i* ) ( src + 2 * stride ) ), _vv_loadl_epi64( ( const __m128i* ) ( src + 3 * stride ) ) );
+
+  // the vertical pass: rows 0 and 1, 2 and 3 (the halves of each register), halved; then rows 0 and 2, 1 and 3 (the
+  // registers)
+  const __m128i negateHighHalf = _mm_setr_epi16( 1, 1, 1, 1, -1, -1, -1, -1 );
+  const auto    halvesHalved   = [&]( const __m128i x ) { return _mm_srai_epi16( _mm_add_epi16( _mm_shuffle_epi32( x, 0x4E ), _mm_sign_epi16( x, negateHighHalf ) ), 1 ); };
+  const __m128i h01 = halvesHalved( rows01 );
+  const __m128i h23 = halvesHalved( rows23 );
+  const __m128i top    = _mm_add_epi16( h01, h23 );   // vertical coefficients 0 and 1
+  const __m128i bottom = _mm_sub_epi16( h01, h23 );   // vertical coefficients 2 and 3
+
+  // the horizontal pass: columns c and c + 1 (16-bit neighbours), halved; then columns c and c + 2 (the neighbouring
+  // 32-bit pairs), the last stage
+  const __m128i swapNeighbours = _mm_setr_epi8( 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13 );
+  const __m128i negateOdd      = _mm_setr_epi16( 1, -1, 1, -1, 1, -1, 1, -1 );
+  const auto    neighboursHalved = [&]( const __m128i x ) { return _mm_srai_epi16( _mm_add_epi16( _mm_shuffle_epi8( x, swapNeighbours ), _mm_sign_epi16( x, negateOdd ) ), 1 ); };
+  const auto    maxAbsOfPairs    = []( const __m128i x ) { const __m128i absX = _mm_abs_epi16( x ); return _mm_max_epi16( absX, _mm_shuffle_epi32( absX, 0xB1 ) ); };
+  const __m128i t = neighboursHalved( top );
+  const __m128i u = neighboursHalved( bottom );
+  const __m128i absSum = _mm_madd_epi16( _mm_add_epi16( maxAbsOfPairs( t ), maxAbsOfPairs( u ) ), _mm_set1_epi16( 1 ) );
+  const int     dc     = int16_t( _mm_extract_epi16( t, 0 ) ) + int16_t( _mm_extract_epi16( t, 2 ) );
+  return ( sumOfValues32_SSE( absSum ) << 1 ) - dc;
+}
+
+// the AC energy (acEnergy4x4) of the 4x4 tile a + b, b an unclipped residual: 32-bit values, one row per register
+static inline int acEnergy4x4WithResi_SSE( const Pel* a, const ptrdiff_t aStride, const Pel* b, const ptrdiff_t bStride )
+{
+  __m128i r[4];
+  for( int y = 0; y < 4; y++ )
+  {
+    r[y] = _mm_add_epi32( _mm_cvtepi16_epi32( _vv_loadl_epi64( ( const __m128i* ) ( a + y * aStride ) ) ),
+                          _mm_cvtepi16_epi32( _vv_loadl_epi64( ( const __m128i* ) ( b + y * bStride ) ) ) );
+  }
+  // the vertical pass: rows 0 and 1, 2 and 3, halved; then rows 0 and 2, 1 and 3
+  const __m128i h0 = _mm_srai_epi32( _mm_add_epi32( r[0], r[1] ), 1 );
+  const __m128i h1 = _mm_srai_epi32( _mm_sub_epi32( r[0], r[1] ), 1 );
+  const __m128i h2 = _mm_srai_epi32( _mm_add_epi32( r[2], r[3] ), 1 );
+  const __m128i h3 = _mm_srai_epi32( _mm_sub_epi32( r[2], r[3] ), 1 );
+  const __m128i v[4] = { _mm_add_epi32( h0, h2 ), _mm_add_epi32( h1, h3 ), _mm_sub_epi32( h0, h2 ), _mm_sub_epi32( h1, h3 ) };
+
+  // the horizontal pass: columns c and c + 1 (32-bit neighbours), halved; then columns c and c + 2 (the 64-bit
+  // halves), the last stage
+  const __m128i negateOdd = _mm_setr_epi32( 1, -1, 1, -1 );
+  __m128i       absSum    = _mm_setzero_si128();
+  int           dc        = 0;
+  for( int k = 0; k < 4; k++ )
+  {
+    const __m128i x    = _mm_srai_epi32( _mm_add_epi32( _mm_shuffle_epi32( v[k], 0xB1 ), _mm_sign_epi32( v[k], negateOdd ) ), 1 );
+    const __m128i absX = _mm_abs_epi32( x );
+    absSum = _mm_add_epi32( absSum, _mm_max_epi32( absX, _mm_shuffle_epi32( absX, 0x4E ) ) );
+    if( k == 0 )
+    {
+      dc = _mm_cvtsi128_si32( x ) + _mm_extract_epi32( x, 2 );
+    }
+  }
+  return ( sumOfValues32_SSE( absSum ) << 1 ) - dc;
+}
+
+#ifdef USE_AVX2
+// the AC energy (acEnergy8x8) of an 8x8 tile of 10-bit samples: 16-bit values, two rows per register, one per lane,
+// as xCalcHAD8x8_AVX2
+static inline int acEnergy8x8Samples_AVX2( const Pel* src, const ptrdiff_t stride )
+{
+  // r[k] holds the rows 2k and 2k + 1
+  __m256i r[4];
+  for( int k = 0; k < 4; k++ )
+  {
+    const Pel* row = src + 2 * k * stride;
+    r[k] = _mm256_inserti128_si256( _mm256_castsi128_si256( _mm_loadu_si128( ( const __m128i* ) row ) ),
+                                    _mm_loadu_si128( ( const __m128i* ) ( row + stride ) ), 1 );
+  }
+
+  // the vertical transform: the stages between the registers (rows k and k + 4, then k and k + 2), then the one
+  // between the lanes (k and k + 1); then the first horizontal stage, between the halves (columns c and c + 4)
+  const __m256i sum02 = _mm256_add_epi16( r[0], r[2] );
+  const __m256i sum13 = _mm256_add_epi16( r[1], r[3] );
+  const __m256i dif02 = _mm256_sub_epi16( r[0], r[2] );
+  const __m256i dif13 = _mm256_sub_epi16( r[1], r[3] );
+  r[0] = _mm256_add_epi16( sum02, sum13 );
+  r[1] = _mm256_sub_epi16( sum02, sum13 );
+  r[2] = _mm256_add_epi16( dif02, dif13 );
+  r[3] = _mm256_sub_epi16( dif02, dif13 );
+
+  // columns c and c + 1 as madd's 32-bit sums and differences of 16-bit neighbours; columns c and c + 2, their 32-bit
+  // neighbours, are the last stage
+  const __m256i plus      = _mm256_set1_epi16( 1 );
+  const __m256i plusMinus = _mm256_setr_epi16( 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1 );
+  __m256i       absSum    = _mm256_setzero_si256();
+  int           dc        = 0;
+  for( int k = 0; k < 4; k++ )
+  {
+    const __m256i x    = xHadamardHalfStage16_AVX2( xHadamardLaneStage16_AVX2( r[k] ) );
+    const __m256i sums = _mm256_madd_epi16( x, plus );
+    const __m256i difs = _mm256_madd_epi16( x, plusMinus );
+    absSum = _mm256_add_epi32( absSum, xMaxAbsOfNeighbours32_AVX2( sums ) );
+    absSum = _mm256_add_epi32( absSum, xMaxAbsOfNeighbours32_AVX2( difs ) );
+    if( k == 0 )
+    {
+      dc = _mm_cvtsi128_si32( _mm256_castsi256_si128( sums ) ) + _mm256_extract_epi32( sums, 1 );   // the column sums
+    }
+  }
+  return ( ( int( xSumOfValues32_AVX2( absSum ) ) + 2 ) >> 2 ) - ( ( dc + 2 ) >> 2 );
+}
+
+// the AC energy (acEnergy8x8) of the 8x8 tile a + b, b an unclipped residual: 32-bit values, one row per register
+static inline int acEnergy8x8WithResi_AVX2( const Pel* a, const ptrdiff_t aStride, const Pel* b, const ptrdiff_t bStride )
+{
+  __m256i r[8];
+  for( int y = 0; y < 8; y++ )
+  {
+    r[y] = _mm256_add_epi32( _mm256_cvtepi16_epi32( _mm_loadu_si128( ( const __m128i* ) ( a + y * aStride ) ) ),
+                             _mm256_cvtepi16_epi32( _mm_loadu_si128( ( const __m128i* ) ( b + y * bStride ) ) ) );
+  }
+  const auto add = []( const __m256i x, const __m256i y ) { return _mm256_add_epi32( x, y ); };
+  const auto sub = []( const __m256i x, const __m256i y ) { return _mm256_sub_epi32( x, y ); };
+  hadamardRowStages8( r, add, sub );
+
+  __m256i absSum = _mm256_setzero_si256();
+  int     dc     = 0;
+  for( int k = 0; k < 8; k += 2 )
+  {
+    // columns c and c + 4 (the lanes) of rows k and k + 1: their low lanes against their high lanes, row k in the low
+    // lane of the results and row k + 1 in the high lane
+    const __m256i lows  = _mm256_permute2x128_si256( r[k], r[k + 1], 0x20 );
+    const __m256i highs = _mm256_permute2x128_si256( r[k], r[k + 1], 0x31 );
+    const __m256i sums  = add( lows, highs );
+    const __m256i difs  = sub( lows, highs );
+    // columns c and c + 2: the 64-bit halves of each lane, sums' and difs' low halves against their high halves
+    const __m256i evens = _mm256_unpacklo_epi64( sums, difs );
+    const __m256i odds  = _mm256_unpackhi_epi64( sums, difs );
+    const __m256i x     = add( evens, odds );
+    const __m256i z     = sub( evens, odds );
+    // columns c and c + 1, 32-bit neighbours, are the last stage
+    absSum = _mm256_add_epi32( absSum, xMaxAbsOfNeighbours32_AVX2( x ) );
+    absSum = _mm256_add_epi32( absSum, xMaxAbsOfNeighbours32_AVX2( z ) );
+    if( k == 0 )
+    {
+      dc = _mm_cvtsi128_si32( _mm256_castsi256_si128( x ) ) + _mm256_extract_epi32( x, 1 );   // row 0: the column sums
+    }
+  }
+  return ( ( int( xSumOfValues32_AVX2( absSum ) ) + 2 ) >> 2 ) - ( ( dc + 2 ) >> 2 );
+}
+#endif
+
+template<X86_VEXT vext, int N>
+static inline int acEnergySamples_SIMD( const Pel* src, const ptrdiff_t stride )
+{
+#ifdef USE_AVX2
+  if( vext >= AVX2 && N == 8 )
+  {
+    return acEnergy8x8Samples_AVX2( src, stride );
+  }
+#endif
+  return N == 8 ? acEnergy8x8Samples_SSE( src, stride ) : acEnergy4x4Samples_SSE( src, stride );
+}
+
+template<X86_VEXT vext, int N>
+static inline int acEnergyWithResi_SIMD( const Pel* a, const ptrdiff_t aStride, const Pel* b, const ptrdiff_t bStride )
+{
+#ifdef USE_AVX2
+  if( vext >= AVX2 && N == 8 )
+  {
+    return acEnergy8x8WithResi_AVX2( a, aStride, b, bStride );
+  }
+#endif
+  return N == 8 ? acEnergy8x8WithResi_SSE( a, aStride, b, bStride ) : acEnergy4x4WithResi_SSE( a, aStride, b, bStride );
+}
+
+template<X86_VEXT vext, int N, bool withResi>
+static int64_t acEnergyGapTiles_SIMD( const int32_t* orgEnergies, const ptrdiff_t orgEnergyStride, const int orgEnergyStep, const Pel* rec, const ptrdiff_t recStride, const Pel* resi, const ptrdiff_t resiStride, const int width, const int height )
+{
+  int64_t energyGap = 0;
+  for( int y = 0; y + N <= height; y += N, orgEnergies += orgEnergyStride )
+  {
+    for( int x = 0, i = 0; x + N <= width; x += N, i += orgEnergyStep )
+    {
+      const int recEnergy = withResi ? acEnergyWithResi_SIMD<vext, N>( rec + y * recStride + x, recStride, resi + y * resiStride + x, resiStride )
+                                     : acEnergySamples_SIMD<vext, N>( rec + y * recStride + x, recStride );
+      energyGap += abs( orgEnergies[i] - recEnergy );
+    }
+  }
+  return energyGap;
+}
+
+template<X86_VEXT vext>
+static int64_t acEnergyGap_SIMD( const int32_t* orgEnergies, ptrdiff_t orgEnergyStride, int orgEnergyStep, const Pel* rec, ptrdiff_t recStride, const Pel* resi, ptrdiff_t resiStride, int width, int height )
+{
+  if( width >= 8 && height >= 8 )
+  {
+    return resi ? acEnergyGapTiles_SIMD<vext, 8, true >( orgEnergies, orgEnergyStride, orgEnergyStep, rec, recStride, resi, resiStride, width, height )
+                : acEnergyGapTiles_SIMD<vext, 8, false>( orgEnergies, orgEnergyStride, orgEnergyStep, rec, recStride, resi, resiStride, width, height );
+  }
+  return resi ? acEnergyGapTiles_SIMD<vext, 4, true >( orgEnergies, orgEnergyStride, orgEnergyStep, rec, recStride, resi, resiStride, width, height )
+              : acEnergyGapTiles_SIMD<vext, 4, false>( orgEnergies, orgEnergyStride, orgEnergyStep, rec, recStride, resi, resiStride, width, height );
+}
+
+template<X86_VEXT vext, int N>
+static void acTileEnergiesN_SIMD( const Pel* src, const ptrdiff_t stride, const int step, const int numTiles, int32_t* energies )
+{
+  for( int i = 0; i < numTiles; i++ )
+  {
+    energies[i] = acEnergySamples_SIMD<vext, N>( src + i * step, stride );
+  }
+}
+
+template<X86_VEXT vext>
+static void acTileEnergies_SIMD( const Pel* src, ptrdiff_t stride, int tile, int step, int numTiles, int32_t* energies )
+{
+  if( tile == 8 )
+  {
+    acTileEnergiesN_SIMD<vext, 8>( src, stride, step, numTiles, energies );
+  }
+  else
+  {
+    acTileEnergiesN_SIMD<vext, 4>( src, stride, step, numTiles, energies );
+  }
+}
+
 template <X86_VEXT vext>
 void RdCost::_initRdCostX86()
 {
@@ -3369,6 +3711,9 @@ void RdCost::_initRdCostX86()
 
   m_afpDistortFuncX5[0] = xGetSADX5_8xN_SIMD <vext>;
   m_afpDistortFuncX5[1] = xGetSADX5_16xN_SIMD_X86<vext>;
+
+  m_acEnergyGap    = acEnergyGap_SIMD<vext>;
+  m_acTileEnergies = acTileEnergies_SIMD<vext>;
 
 #ifdef USE_AVX2
   if( vext >= AVX2 )

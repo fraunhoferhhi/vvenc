@@ -297,6 +297,8 @@ public:
   virtual ~MCTF();
 
   void init( const VVEncCfg& encCfg, bool isFinalPass, NoMallocThreadPool* threadPool );
+  // The QP of the deepest layer, the base of the tune's SVT-AV1-style TF strength (--tf-strength).
+  void setTfLeafQp( int qp ) { m_tfLeafQp = qp; }
 
   void( *m_applyFrac[MAX_NUM_CH][2] )( const Pel* org, const ptrdiff_t origStride, Pel* dst, const ptrdiff_t dstStride, const int bsx, const int bsy, const int16_t* xFilter, const int16_t* yFilter, const int bitDepth );
 
@@ -337,6 +339,11 @@ private:
   bool                  m_lowResFltApply  = false;  // TODO: use this to select high/low-res filter (6/4 tap) for actual application
   double                m_filterStrength[VVENC_MAX_MCTF_FRAMES];   // the strength the encoding's filter uses, per MCTF index
   FgaRowKernels         m_fgaKernels;       // the temporal residual of the improved film grain analysis (--fga 2)
+  // The tune's noise estimate per component (fp16, -65536 = unknown) of the last picture Essential filters, its noisy
+  // gate (held for the pictures between, as Essential's sequence control holds it), and the leaf QP of the TF strength.
+  int                   m_noiseFp16[MAX_NUM_COMP] = { 0, 0, 0 };
+  bool                  m_noisyGate = false;
+  int                   m_tfLeafQp  = 0;
 
   // The temporal residual of the film grain for the improved analysis (--fga 2) of the picture orig with POC poc, from
   // its neighbours POC - 1 and POC + 1 in picFifo, motion compensated with the vectors estimated for the filter (their
@@ -347,9 +354,15 @@ private:
                             const std::deque<TemporalFilterSourcePicInfo>& srcFrameInfo,
                             PelStorage& residual ) const;
 
-  void bilateralFilter  (const PelStorage &orgPic, std::deque<TemporalFilterSourcePicInfo> &srcFrameInfo, PelStorage &newOrgPic, double overallStrength) const;
+  // sigmaSqOfComp, when set, replaces the filter's sigma squared per component (the tune's SVT-AV1-style strength).
+  void bilateralFilter  (const PelStorage &orgPic, std::deque<TemporalFilterSourcePicInfo> &srcFrameInfo, PelStorage &newOrgPic, double overallStrength, const double* sigmaSqOfComp = nullptr) const;
 
-  void xFinalizeBlkLine (const PelStorage &orgPic, std::deque<TemporalFilterSourcePicInfo> &srcFrameInfo, PelStorage &newOrgPic, int yStart, const double sigmaSqCh[MAX_NUM_CH], double overallStrenght) const;
+  void xFinalizeBlkLine (const PelStorage &orgPic, std::deque<TemporalFilterSourcePicInfo> &srcFrameInfo, PelStorage &newOrgPic, int yStart, const double sigmaSqCh[MAX_NUM_CH], double overallStrenght, const double* sigmaSqOfComp) const;
+
+  // The tune's noise estimate (film's noise gate) of the last picture Essential would filter, the noisy gate it sets,
+  // and the sigma squared per component of the SVT-AV1-style filter strength (--tf-strength) of picture pic.
+  void estimateNoise ( Picture& pic );
+  void tuneSigmaSq       ( Picture& pic, double sigmaSqOfComp[MAX_NUM_COMP] ) const;
 
   // The search pyramid of one reference picture: its subsampled lumas and the vectors of each level.
   struct ReferenceSearch

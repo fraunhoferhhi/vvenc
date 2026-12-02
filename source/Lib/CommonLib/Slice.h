@@ -947,6 +947,8 @@ public:
 
 };
 
+struct QmScalingLists;
+
 struct APS
 {
   uint32_t               apsId;                    // adaptation_parameter_set_id
@@ -958,6 +960,7 @@ struct APS
   bool                   hasPrefixNalUnitType;
   bool                   chromaPresent;
   int                    poc;
+  const QmScalingLists* qmScalingLists = nullptr;   // of a scaling-list APS (the tune's quantization matrices)
   APS() : apsId(MAX_UINT), temporalId( 0 ), layerId( 0 ), apsType(0), hasPrefixNalUnitType(false), chromaPresent( false ), poc(-1)
   { }
 };

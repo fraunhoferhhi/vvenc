@@ -113,7 +113,8 @@ namespace vvenc {
     bool            isLookAhead;
     bool            isIntraGOP;
     bool            isRateSavingMode;
-    bool            picQpFromCuTree; // CuTreePicStrength: picture QPs are levels, the QPs before the CU tree's picture offsets
+    bool            picQpFromCuTree; // CuTreePicStrength or the tune's TPL: picture QPs are levels, the QPs before the CU tree's picture offsets
+    uint64_t        gopQpCorrectionPrior { 0 }; // bits added to both sums of updateGopQpCorrection: damps its first steps
     double          frameRate;
     int             targetRate;
     int             maxGopRate;

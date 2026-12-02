@@ -376,7 +376,7 @@ private:
   Distortion xGetDistortionDb ( CodingStructure& cs, CPelBuf& org, CPelBuf& reco, const CompArea& compArea, bool beforeDb );
 
   void xCompressCU            ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm );
-  bool xCheckBestMode         ( CodingStructure*& tempCS, CodingStructure*& bestCS, const bool useEDO = false );
+  bool xCheckBestMode         ( CodingStructure*& tempCS, CodingStructure*& bestCS, const bool useEDO = false, const bool isSplit = false );
   void xRestoreStartCtx       ();
   void xSetStartCtx           ();
   void xEndPendingCtx         ();

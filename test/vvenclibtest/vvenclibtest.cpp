@@ -233,6 +233,99 @@ int testParamList( const std::string& w, T& testParam, vvenc_config& vvencParams
   return numFails == g_numFails ? 0 : 1;
 }
 
+// The options of the psychovisual tunes alone, without a tune
+static void testTuneOptionRanges( const vvenc_config& defaults )
+{
+  vvenc_config c = defaults;
+  c.m_usePerceptQPA   = false;
+  c.m_DepQuantEnabled = false;
+  testParamList( "AcBias",                c.m_acBiasVal,             c, { 0, (int)VVENC_SET_AC_BIAS( 1.0 ), (int)VVENC_SET_AC_BIAS( 8.0 ) } );
+  testParamList( "AcBias",                c.m_acBiasVal,             c, { VVENC_SET_AC_BIAS( 8.0 ) + 1 }, true );
+  testParamList( "TxBias",                c.m_txBias,                c, { 0, 1, 3 } );
+  testParamList( "TxBias",                c.m_txBias,                c, { -1, 4 }, true );
+  testParamList( "SharpTX",               c.m_sharpTx,               c, { 0, 1 } );
+  testParamList( "SharpTX",               c.m_sharpTx,               c, { -1, 2 }, true );
+  testParamList( "NoiseNormStrength",     c.m_noiseNormStrength,     c, { 0, 4 } );
+  testParamList( "NoiseNormStrength",     c.m_noiseNormStrength,     c, { -1, 5 }, true );
+  testParamList( "Sharpness",             c.m_sharpness,             c, { 0, 7 } );
+  testParamList( "Sharpness",             c.m_sharpness,             c, { -1, 8 }, true );
+  testParamList( "LuminanceQpBias",       c.m_luminanceQpBias,       c, { 0, 100 } );
+  testParamList( "LuminanceQpBias",       c.m_luminanceQpBias,       c, { -1, 101 }, true );
+  testParamList( "QpScaleCompressStrength", c.m_qpScaleCompressStrengthVal, c, { 0 } );
+  testParamList( "QpScaleCompressStrength", c.m_qpScaleCompressStrengthVal, c, { (int)VVENC_SET_QP_SCALE_COMPRESS_STRENGTH( 1.0 ) }, true );   // needs a tune
+  c.m_DepQuantEnabled = true;
+  testParamList( "DepQuant, SharpTX",           c.m_sharpTx,           c, { 1 }, true );
+  testParamList( "DepQuant, NoiseNormStrength", c.m_noiseNormStrength, c, { 1 }, true );
+
+  c = defaults;
+  c.m_qmMin = c.m_chromaQmMin = 4;
+  c.m_qmMax = c.m_chromaQmMax = 8;
+  testParamList( "MinQmLevel",            c.m_qmMin,                 c, { 0, 8 } );
+  testParamList( "MinQmLevel",            c.m_qmMin,                 c, { -1, 9 }, true );
+  testParamList( "MaxQmLevel",            c.m_qmMax,                 c, { 4, 15 } );
+  testParamList( "MaxQmLevel",            c.m_qmMax,                 c, { 3, 16 }, true );
+  testParamList( "MinChromaQmLevel",      c.m_chromaQmMin,           c, { 0, 8 } );
+  testParamList( "MinChromaQmLevel",      c.m_chromaQmMin,           c, { -1, 9 }, true );
+  testParamList( "MaxChromaQmLevel",      c.m_chromaQmMax,           c, { 4, 15 } );
+  testParamList( "MaxChromaQmLevel",      c.m_chromaQmMax,           c, { 3, 16 }, true );
+
+  c = defaults;
+  c.m_vvencMCTF.MCTF = 2;
+  testParamList( "TFStrength",            c.m_tfStrength,            c, { -1, 0, 4 } );
+  testParamList( "TFStrength",            c.m_tfStrength,            c, { -2, 5 }, true );
+  c.m_vvencMCTF.MCTF = 0;
+  testParamList( "MCTF=0, TFStrength",    c.m_tfStrength,            c, { 0 }, true );
+
+  // the variance boost replaces QPA, LumaLevelToDeltaQP and, without a tune, the CU tree's block QPs
+  c = defaults;
+  c.m_usePerceptQPA          = false;
+  c.m_blockImportanceMapping = 0;
+  testParamList( "VarianceBoostStrength", c.m_varianceBoostStrength, c, { 0, 1, 4 } );
+  testParamList( "VarianceBoostStrength", c.m_varianceBoostStrength, c, { -1, 5 }, true );
+  testParamList( "VarianceOctile",        c.m_varianceOctile,        c, { 1, 8 } );
+  testParamList( "VarianceOctile",        c.m_varianceOctile,        c, { 0, 9 }, true );
+  testParamList( "VarianceBoostCurve",    c.m_varianceBoostCurve,    c, { -1, 0, 3 } );
+  testParamList( "VarianceBoostCurve",    c.m_varianceBoostCurve,    c, { -2, 1, 4 }, true );
+  c.m_varianceBoostStrength = 1;
+  testParamList( "VarianceBoostStrength=1, BIM", c.m_blockImportanceMapping, c, { 0 } );
+  testParamList( "VarianceBoostStrength=1, BIM", c.m_blockImportanceMapping, c, { 1 }, true );
+  testParamList<bool, bool>( "VarianceBoostStrength=1, PerceptQPA", c.m_usePerceptQPA, c, { true }, true );
+  testParamList( "VarianceBoostStrength=1, LumaLevelToDeltaQPMode", c.m_lumaLevelToDeltaQPEnabled, c, { 1 }, true );
+}
+
+// vvenc_init_tune, and the settings the tunes refuse: each is checked to be valid with the tune's own setting first
+static void testTuneRanges( const vvenc_config& defaults )
+{
+  vvenc_config c = defaults;
+  TESTT( vvenc_init_tune( &c, (vvencTuneMode)3 ) == 0, "\nvvenc_init_tune( 3 ) expected failure" );
+  TESTT( vvenc_init_tune( &c, VVENC_TUNE_GRAIN ) != 0, "\nvvenc_init_tune( grain ) expected success" );
+  testParamList( "Tune grain, Tune",          c.m_tune,                   c, { (int)VVENC_TUNE_GRAIN } );
+  testParamList( "Tune grain, Tune",          c.m_tune,                   c, { -1, 3 }, true );
+  testParamList<bool, bool>( "Tune grain, PerceptQPA", c.m_usePerceptQPA, c, { true }, true );
+  testParamList( "Tune grain, BIM",           c.m_blockImportanceMapping, c, { 1 } );
+  testParamList( "Tune grain, BIM",           c.m_blockImportanceMapping, c, { 0, 2 }, true );
+  testParamList( "Tune grain, CuTreePicStrength", c.m_cuTreePicStrength,  c, { (int)VVENC_SET_CUTREE_PIC_STRENGTH( 2.0 ) }, true );
+  testParamList( "Tune grain, IntraPeriod",   c.m_IntraPeriod,            c, { 1 }, true );
+  testParamList<bool, bool>( "Tune grain, PicReordering", c.m_picReordering, c, { false }, true );
+  testParamList( "Tune grain, InternalBitDepth", c.m_internalBitDepth[0], c, { 10 } );
+  testParamList( "Tune grain, InternalBitDepth", c.m_internalBitDepth[0], c, { 8 }, true );
+  testParamList( "Tune grain, CostMode",      c.m_costMode,               c, { (int)VVENC_COST_LOSSLESS_CODING }, true );
+  c.m_RCTargetBitrate = 1000000;
+  testParamList( "Tune grain, bitrate, NumPasses", c.m_RCNumPasses,       c, { 2 } );
+  testParamList( "Tune grain, bitrate, NumPasses", c.m_RCNumPasses,       c, { 1 }, true );
+
+  c = defaults;
+  TESTT( vvenc_init_tune( &c, VVENC_TUNE_FILM ) != 0, "\nvvenc_init_tune( film ) expected success" );
+  testParamList( "Tune film, MCTF",           c.m_vvencMCTF.MCTF,         c, { 2 } );
+  testParamList( "Tune film, MCTF",           c.m_vvencMCTF.MCTF,         c, { 0 }, true );
+  testParamList<bool, bool>( "Tune film, LoopFilterDisable", c.m_bLoopFilterDisable, c, { true }, true );
+
+  // none: the tune's options back to off
+  TESTT( vvenc_init_tune( &c, VVENC_TUNE_NONE ) != 0, "\nvvenc_init_tune( none ) expected success" );
+  TESTT( c.m_tune != VVENC_TUNE_NONE || c.m_acBiasVal != 0 || c.m_txBias != 0 || c.m_varianceBoostStrength != 0 || c.m_qmMin != 15,
+         "\nvvenc_init_tune( none ) expected the tune's options off" );
+}
+
 int testLibParameterRanges()
 {
   vvenc_config vvencParams;
@@ -363,6 +456,10 @@ int testLibParameterRanges()
   vvencParams.m_RCMaxBitrate           = 2000000;
   testParamList( "CuTreePicStrength",                      vvencParams.m_cuTreePicStrength,          vvencParams, { 0, picStrength } );
   vvencParams = savedParams;
+
+  // the psychovisual tunes and their options
+  testTuneOptionRanges( vvencParams );
+  testTuneRanges( vvencParams );
 
   testParamList( "InputBitDepth",                          vvencParams.m_inputBitDepth[0],           vvencParams, { 8,10 } );
   testParamList( "InputBitDepth",                          vvencParams.m_inputBitDepth[0],           vvencParams, { 0,1,7,9,11 }, true );
@@ -1115,6 +1212,34 @@ int checkSDKStringApiPreset()
   return cfgString == refCfgString ? 0 : -1;
 }
 
+int checkSDKStringApiTune()
+{
+  // a preset set after the tune gives the same configuration as the preset set first: the tune's settings of the
+  // preset's tools are applied again, and an option given after the tune keeps its value
+  vvenc_config c, ref;
+  vvenc_init_default( &c,   176,144,60, 0, 32, vvencPresetMode::VVENC_MEDIUM );
+  vvenc_init_default( &ref, 176,144,60, 0, 32, vvencPresetMode::VVENC_FAST );
+
+  if( vvenc_set_param( &c, "tune", "grain" ) || vvenc_set_param( &c, "ac-bias", "2" ) || vvenc_set_param( &c, VVENC_OPT_PRESET, "fast" )
+      || vvenc_set_param( &ref, "tune", "grain" ) || vvenc_set_param( &ref, "ac-bias", "2" ) )
+  {
+    return -1;
+  }
+  if( c.m_acBiasVal != VVENC_SET_AC_BIAS( 2.0 ) || c.m_DepQuantEnabled || vvenc_set_param( &c, "tune", "cinema" ) == 0 )
+  {
+    return -1;
+  }
+  if( vvenc_init_config_parameter( &c ) || vvenc_init_config_parameter( &ref ) )
+  {
+    return -1;
+  }
+
+  // vvenc_get_config_as_string returns a shared buffer: copy each result before the next call
+  const std::string cfgString    = vvenc_get_config_as_string( &c,   VVENC_DETAILS );
+  const std::string refCfgString = vvenc_get_config_as_string( &ref, VVENC_DETAILS );
+  return cfgString == refCfgString ? 0 : -1;
+}
+
 int checkSDKStringApiInvalid()
 {
   vvenc_config c;
@@ -1468,6 +1593,7 @@ int testStringApiInterface()
   testfunc( "checkSDKStringApiDefault", &checkSDKStringApiDefault, false );
   testfunc( "checkSDKStringApiFractionalQP", &checkSDKStringApiFractionalQP, false );
   testfunc( "checkSDKStringApiPreset", &checkSDKStringApiPreset, false );
+  testfunc( "checkSDKStringApiTune", &checkSDKStringApiTune, false );
   testfunc( "checkSDKStringApiInvalid", &checkSDKStringApiInvalid, true );
   testfunc( "checkSDKStringApiNoValue", &checkSDKStringApiNoValue, false );
 

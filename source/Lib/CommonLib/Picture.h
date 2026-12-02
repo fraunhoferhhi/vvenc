@@ -51,10 +51,12 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "Slice.h"
 #include "CodingStructure.h"
 #include "BitStream.h"
+#include "PsyTune.h"
 
 #include <deque>
 #include <chrono>
 #include <atomic>
+#include <memory>
 
 //! \ingroup CommonLib
 //! \{
@@ -146,8 +148,34 @@ struct LostGrainSpectrum
   double reco[ 256 ] = {};
 };
 
+struct QmTables;
+
 struct Picture : public UnitArea
 {
+  // tune grain / film AC bias: the source's AC energies of the 8x8 [.][0] and 4x4 [.][1] tiles at every 4-sample grid
+  // position of each component (acGridW[comp] per row), of the source the CU search reads (the filtered one where MCTF
+  // made it); built by RdCost::buildOrgAcEnergies before the picture's CTUs are coded, empty when the AC bias is off
+  std::vector<int32_t> orgAcEnergy[MAX_NUM_COMP][2];
+  int                  acGridW[MAX_NUM_COMP] = {};
+  // The tunes' rules (PsyTune.h), set before the picture's CTUs are coded (EncSlice::xInitPsyTunePicture): the QP of
+  // each 64x64 block against the slice QP, from the variance boost and TPL, blockQpUnitsPerRow per row (empty when both
+  // are off); the levels of the quantization matrices the picture's scaling lists are made from, and the quantizer
+  // tables of those lists (QmTableStore), held until the picture's access unit is written
+  std::vector<int8_t>  blockQpOffsets64;
+  int                  blockQpUnitsPerRow = 0;
+  QmLevels             qmLevels;
+  std::shared_ptr<const QmTables> qmTables;
+  // Film's rules (EncSlice::initPic): the mean 8-bit luma of the source (-1: not measured; --luminance-qp-bias),
+  // Essential's noisy-picture gate (film's noise gate), and on noisy pictures the cost factors in percent of
+  // single-reference candidates and of the half-sample smoothing filter (film's single-reference and
+  // smoothing-filter factors); 100: no factor
+  int                  avgLuma8           = -1;
+  bool                 isNoisy            = false;
+  int                  uniPredBias        = 100;
+  int                  smoothFilterBias   = 100;
+  // Two-pass rate control with the tune's TPL: the picture's level, the reference QP of --sharpness in place of the
+  // sequence's (Quant::xSharpnessRounding512); -1 elsewhere
+  int                  sharpRefQp         = -1;
   uint32_t margin;
   Picture();
 

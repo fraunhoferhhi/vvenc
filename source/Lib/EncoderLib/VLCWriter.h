@@ -118,6 +118,7 @@ public:
   void  codePPS                 ( const PPS* pcPPS, const SPS* pcSPS );
   void  codeAPS                 ( const APS* pcAPS );
   void  codeAlfAps              ( const APS* pcAPS );
+  void  codeScalingListAps      ( const APS* pcAPS );
   void  codeVPS                 ( const VPS* pcVPS );
   void  codeDCI                 ( const DCI* dci );
   void  codePictureHeader       ( const PicHeader* picHeader, bool writeRbspTrailingBits );

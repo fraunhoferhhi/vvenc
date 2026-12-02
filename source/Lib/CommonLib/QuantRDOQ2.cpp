@@ -98,6 +98,15 @@ QuantRDOQ2::~QuantRDOQ2()
 }
 
 
+// the tune's quantization matrices: the tables of the quantizer that owns the picture's scaling lists
+void QuantRDOQ2::adoptScalingListsOf( const Quant* owner )
+{
+  const QuantRDOQ2* rdoq2 = dynamic_cast<const QuantRDOQ2*>( owner );
+  CHECK( !rdoq2, "The RDOQ cast must be successfull!" );
+  QuantRDOQ::adoptScalingListsOf( owner );
+  xInitScalingList( rdoq2 );
+}
+
 /** initialization process of scaling list array
 */
 void QuantRDOQ2::xInitScalingList( const QuantRDOQ2* other )
@@ -246,7 +255,9 @@ void QuantRDOQ2::setFlatScalingList(const int maxLog2TrDynamicRange[MAX_NUM_CH],
 
 void QuantRDOQ2::quant( TransformUnit &tu, const ComponentID compID, const CCoeffBuf &pSrc, TCoeff &uiAbsSum, const QpParam &cQP, const Ctx& ctx )
 {
-  if( m_RDOQ == 1 )
+  // the tunes' rules of the quantizers without dependent quantization are in QuantRDOQ::quant: a block they
+  // quantize goes there whatever the RDOQ version
+  if( m_RDOQ == 1 || ( m_levelTools.changeLevels() && xLevelToolsQuantize( tu, compID ) ) )
   {
     QuantRDOQ::quant( tu, compID, pSrc, uiAbsSum, cQP, ctx );
     return;

@@ -449,7 +449,7 @@ void HLSWriter::codeAPS( const APS* pcAPS )
   }
   else if( pcAPS->apsType == SCALING_LIST_APS )
   {
-    THROW("no support");
+    codeScalingListAps( pcAPS );
   }
   else
   {
@@ -457,6 +457,89 @@ void HLSWriter::codeAPS( const APS* pcAPS )
   }
   WRITE_FLAG(0, "aps_extension_flag");
   xWriteRbspTrailingBits();
+}
+
+// scaling_list_data() (H.266 7.3.2.21) of the tune's quantization matrices. A list equal to an earlier list of its
+// size is copied from it (AV1's matrices are the same for intra and inter blocks, so the inter lists always are; Cr is
+// where its level is Cb's), a list of neutral entries is copied from none, and every other list is coded entry by entry
+// in diagonal scan order as differences, starting from the syntax's value of 8.
+void HLSWriter::codeScalingListAps( const APS* pcAPS )
+{
+  CHECK( !pcAPS->qmScalingLists, "a scaling-list APS without lists" );
+  const QmScalingLists& lists = *pcAPS->qmScalingLists;
+  static constexpr int NEUTRAL = 1 << LOG2_SCALING_LIST_NEUTRAL_VALUE, START_VALUE = 8, FIRST_64x64_LIST = 26;
+  const auto dcOf       = [&]( int id ) { return id >= FIRST_SCALING_LIST_WITH_DC ? int( lists.dc[id - FIRST_SCALING_LIST_WITH_DC] ) : -1; };
+  const auto numEntries = []( int id ) { return QmScalingLists::matrixSize( id ) * QmScalingLists::matrixSize( id ); };
+  // the entries the syntax codes: not the high-frequency quarter of a 64x64 list, whose coefficients are always zero
+  const auto isCoded    = []( int id, const ScanElement& pos ) { return !( id >= FIRST_64x64_LIST && pos.x >= 4 && pos.y >= 4 ); };
+
+  // without chroma only the luma lists are sent
+  const auto isSent     = [&]( int id ) { return pcAPS->chromaPresent || id % 3 == 2 || id == NUM_QM_SCALING_LISTS - 1; };
+
+  for( int id = 0; id < NUM_QM_SCALING_LISTS; id++ )
+  {
+    if( !isSent( id ) )
+    {
+      continue;
+    }
+    const int          size      = QmScalingLists::matrixSize( id );
+    const ScanElement* scan      = getScanOrder( SCAN_UNGROUPED, Log2( size ), Log2( size ) );
+    const uint8_t*     entries   = lists.entries[id];
+    const int          firstOfSize = id < 2 ? 0 : id < 8 ? 2 : 8;
+    const bool         refIdCoded  = id != 0 && id != 2 && id != 8;
+
+    // the list this one equals in every coded entry: none (-1), the neutral list (refId = id), or an earlier list
+    const auto equalsList = [&]( const uint8_t* other, int otherDc )
+    {
+      bool equal = dcOf( id ) < 0 || dcOf( id ) == otherDc;
+      for( int i = 0; i < numEntries( id ) && equal; i++ )
+      {
+        equal = !isCoded( id, scan[i] ) || entries[scan[i].idx] == ( other ? other[scan[i].idx] : NEUTRAL );
+      }
+      return equal;
+    };
+    int refId = equalsList( nullptr, NEUTRAL ) ? id : -1;
+    for( int earlier = id - 1; refIdCoded && refId < 0 && earlier >= firstOfSize; earlier-- )
+    {
+      // an earlier list without a DC entry of its own passes its first entry on as the DC
+      const int earlierDc = dcOf( earlier ) >= 0 ? dcOf( earlier ) : lists.entries[earlier][0];
+      if( isSent( earlier ) && equalsList( lists.entries[earlier], earlierDc ) )
+      {
+        refId = earlier;
+      }
+    }
+
+    const bool copyMode = refId >= 0;
+    WRITE_FLAG( copyMode, "scaling_list_copy_mode_flag" );
+    if( copyMode )
+    {
+      if( refIdCoded )
+      {
+        WRITE_UVLC( id - refId, "scaling_list_pred_id_delta" );
+      }
+      continue;
+    }
+    WRITE_FLAG( 0, "scaling_list_pred_mode_flag" );
+    int nextCoef = START_VALUE;
+    // the difference to the value coded before, in the syntax's range of 8 bits (the decoder adds modulo 256)
+    const auto diffTo = [&]( int value )
+    {
+      const int diff = value - nextCoef;
+      nextCoef       = value;
+      return diff > 127 ? diff - 256 : diff < -128 ? diff + 256 : diff;
+    };
+    if( dcOf( id ) >= 0 )
+    {
+      WRITE_SVLC( diffTo( dcOf( id ) ), "scaling_list_dc_coef" );
+    }
+    for( int i = 0; i < numEntries( id ); i++ )
+    {
+      if( isCoded( id, scan[i] ) )
+      {
+        WRITE_SVLC( diffTo( entries[scan[i].idx] ), "scaling_list_delta_coef" );
+      }
+    }
+  }
 }
 
 void HLSWriter::codeAlfAps( const APS* pcAPS )

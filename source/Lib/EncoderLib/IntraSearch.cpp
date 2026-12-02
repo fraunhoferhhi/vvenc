@@ -356,6 +356,10 @@ void IntraSearch::xEstimateLumaRdModeList(int& numModesForFullRD,
         const uint64_t fracModeBits = fracModeBitsOfClass( lumaModeBitsClass( mode, mpmLst ) );
 
         double cost = ( double ) minSadHad + ( double ) fracModeBits * sqrtLambdaForFirstPass;
+        if( m_pcRdCost->useAcBiasFast() )   // the tunes' AC-bias term in the SATD ranking
+        {
+          cost += m_pcRdCost->getAcBiasFastCost( *cu.cs->picture, cu.Y(), piOrg, piPred, m_pcRdCost->getMotionLambda() );
+        }
         DTRACE( g_trace_ctx, D_INTRA_COST, "IntraHAD: %u, %llu, %f (%d)\n", minSadHad, fracModeBits, cost, mode );
 
         int insertPos = -1;
@@ -409,6 +413,10 @@ void IntraSearch::xEstimateLumaRdModeList(int& numModesForFullRD,
         m_CABACEstimator->getCtx() = SubCtx(CtxSet(Ctx::IntraLumaMpmFlag(), intra_ctx_size), ctxStartIntraCtx);
 
         double cost = (double) minSadHad + (double) fracModeBits * sqrtLambdaForFirstPass;
+        if( m_pcRdCost->useAcBiasFast() )   // the tunes' AC-bias term in the SATD ranking
+        {
+          cost += m_pcRdCost->getAcBiasFastCost( *cu.cs->picture, cu.Y(), piOrg, piPred, m_pcRdCost->getMotionLambda() );
+        }
 //        DTRACE(g_trace_ctx, D_INTRA_COST, "IntraMRL: %u, %llu, %f (%d)\n", minSadHad, fracModeBits, cost, cu.intraDir[0]);
 
         int insertPos = -1;
@@ -452,6 +460,10 @@ void IntraSearch::xEstimateLumaRdModeList(int& numModesForFullRD,
       const uint64_t fracModeBits = fracModeBitsOfClass( mipModeBitsClass( uiMode, transpOff ) );
 
       double cost = double(minSadHad) + double(fracModeBits) * sqrtLambdaForFirstPass;
+      if( m_pcRdCost->useAcBiasFast() )   // the tunes' AC-bias term in the SATD ranking
+      {
+        cost += m_pcRdCost->getAcBiasFastCost( *cu.cs->picture, cu.Y(), piOrg, piPred, m_pcRdCost->getMotionLambda() );
+      }
       mipHadCost[uiModeFull] = cost;
       DTRACE(g_trace_ctx, D_INTRA_COST, "IntraMIP: %u, %llu, %f (%d)\n", minSadHad, fracModeBits, cost, uiModeFull);
 
@@ -1603,12 +1615,17 @@ void IntraSearch::xIntraCodingTUBlock(TransformUnit &tu, const ComponentID compI
 
 
   //===== update distortion =====
-  ruiDist += m_pcRdCost->getDistPart( piOrg, piReco, bitDepth, compID, DF_SSE );
+  // the tunes' rules: every intra decision of luma and chroma reads this distortion, so the TX-bias factors and the
+  // AC-bias term of the reconstructed block go in here (SVT-AV1-HDR: full_loop.c 2756-2820 and the luma loops)
+  const bool psyTuneDist = m_pcRdCost->usePsyTuneDist();
+  Distortion dist    = m_pcRdCost->getDistPart( piOrg, piReco, bitDepth, compID, DF_SSE );
+  ruiDist += psyTuneDist ? m_pcRdCost->getPsyTuneDist( dist, cu, area, piOrg, piReco ) : dist;
   if( jointCbCr )
   {
     CPelBuf         crOrg  = cs.getOrgBuf  ( COMP_Cr );
     PelBuf          crReco = cs.getRecoBuf ( COMP_Cr );
-    ruiDist += m_pcRdCost->getDistPart( crOrg, crReco, bitDepth, COMP_Cr, DF_SSE );
+    dist     = m_pcRdCost->getDistPart( crOrg, crReco, bitDepth, COMP_Cr, DF_SSE );
+    ruiDist += psyTuneDist ? m_pcRdCost->getPsyTuneDist( dist, cu, tu.blocks[COMP_Cr], crOrg, crReco ) : dist;
   }
 }
 

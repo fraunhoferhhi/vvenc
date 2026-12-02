@@ -755,6 +755,9 @@ static void invResDPCMVer_SIMD( const TCoeffSig* coef, const ptrdiff_t coefStrid
   }
 }
 
+// for each position in the coefficient scan of a 4x4 sub-block, the raster position it holds (row x 4 + column)
+static const uint8_t g_sbbScanToRasterPos[16] = { 0, 4, 1, 8, 5, 2, 12, 9, 6, 3, 13, 10, 7, 14, 11, 15 };
+
 // Quant::xFindFirstPos (moved from DepQuant, which keeps using it)
 template<X86_VEXT vext>
 static void findFirstPosSIMD( int& firstTestPos, const TCoeff* tCoeff, const ScanElement* scan, int width, int log2SbbWidth, int log2SbbHeight,
@@ -768,14 +771,12 @@ static void findFirstPosSIMD( int& firstTestPos, const TCoeff* tCoeff, const Sca
     firstTestPos -= ( sbbSize - 1 );
 
     const __m128i xdfTh = _mm_set1_epi32( defaultTh );
-    // for each position in the coefficient scan of a subblock, the raster position it holds
-    static const uint8_t scanToRasterPos[16] = { 0, 4, 1, 8, 5, 2, 12, 9, 6, 3, 13, 10, 7, 14, 11, 15 };
-    const __m128i scanToRaster = _mm_loadu_si128( ( const __m128i* ) scanToRasterPos );
+    const __m128i scanToRaster = _mm_loadu_si128( ( const __m128i* ) g_sbbScanToRasterPos );
 #if _DEBUG
     for( int i = 0; i < sbbSize; i++ )
     {
       const int base = scan[firstTestPos].idx;
-      CHECKD( scan[firstTestPos + i].idx != base + ( scanToRasterPos[i] >> 2 ) * width + ( scanToRasterPos[i] & 3 ), "not the scan of a subblock" );
+      CHECKD( scan[firstTestPos + i].idx != base + ( g_sbbScanToRasterPos[i] >> 2 ) * width + ( g_sbbScanToRasterPos[i] & 3 ), "not the scan of a subblock" );
     }
 #endif
 
@@ -841,12 +842,449 @@ static bool allZeroLevels4x4SIMD( const TCoeff* src, ptrdiff_t stride, int quant
   return _mm_testz_si128( vAny, vAny );
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Scaling lists: every coefficient has its own (de)quantization scale (Quant.h, xDeQuantScaled, xQuantScaled,
+// xNeedRdoqScaled)
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Dequantization of 4 / 8 levels. The levels are clipped in 16 bits and widened to 32 (sign in the high half); a scale
+// fits 15 bits (zero high half), so madd_epi16 of the two gives their exact 32-bit product in one instruction.
+template<bool isLeftShift>
+static inline __m128i deQuantScaled4_SSE( __m128i level16, const int* dequantCoef, __m128i inMin, __m128i inMax, __m128i add,
+                                          __m128i shift, __m128i outMin, __m128i outMax )
+{
+  level16   = _mm_min_epi16( _mm_max_epi16( level16, inMin ), inMax );
+  __m128i v = _mm_madd_epi16( _mm_cvtepi16_epi32( level16 ), _mm_loadu_si128( ( const __m128i* ) dequantCoef ) );
+  v         = isLeftShift ? _mm_sll_epi32( v, shift ) : _mm_sra_epi32( _mm_add_epi32( v, add ), shift );
+  return _mm_min_epi32( _mm_max_epi32( v, outMin ), outMax );
+}
+
+template<X86_VEXT vext, bool isLeftShift>
+static void deQuantScaledRows( const TCoeffSig* level, const int* dequantCoef, TCoeff* coef, int numCoeff, int shift,
+                               int inputMaximum, TCoeff transformMaximum )
+{
+  const __m128i inMin  = _mm_set1_epi16( short( -inputMaximum - 1 ) );
+  const __m128i inMax  = _mm_set1_epi16( short( inputMaximum ) );
+  const __m128i vshift = _mm_cvtsi32_si128( shift );
+  const int     add    = isLeftShift ? 0 : 1 << ( shift - 1 );
+  int n = 0;
+#ifdef USE_AVX2
+  if( vext >= AVX2 )
+  {
+    const __m256i vadd   = _mm256_set1_epi32( add );
+    const __m256i outMin = _mm256_set1_epi32( -transformMaximum - 1 );
+    const __m256i outMax = _mm256_set1_epi32( transformMaximum );
+    for( ; n + 8 <= numCoeff; n += 8 )
+    {
+      const __m128i level16 = _mm_min_epi16( _mm_max_epi16( _mm_loadu_si128( ( const __m128i* ) &level[n] ), inMin ), inMax );
+      __m256i v = _mm256_madd_epi16( _mm256_cvtepi16_epi32( level16 ), _mm256_loadu_si256( ( const __m256i* ) &dequantCoef[n] ) );
+      v         = isLeftShift ? _mm256_sll_epi32( v, vshift ) : _mm256_sra_epi32( _mm256_add_epi32( v, vadd ), vshift );
+      _mm256_storeu_si256( ( __m256i* ) &coef[n], _mm256_min_epi32( _mm256_max_epi32( v, outMin ), outMax ) );
+    }
+  }
+#endif
+  const __m128i vadd   = _mm_set1_epi32( add );
+  const __m128i outMin = _mm_set1_epi32( -transformMaximum - 1 );
+  const __m128i outMax = _mm_set1_epi32( transformMaximum );
+  for( ; n < numCoeff; n += 4 )
+  {
+    const __m128i level16 = _vv_loadl_epi64( ( const __m128i* ) &level[n] );
+    _mm_storeu_si128( ( __m128i* ) &coef[n], deQuantScaled4_SSE<isLeftShift>( level16, &dequantCoef[n], inMin, inMax, vadd, vshift, outMin, outMax ) );
+  }
+}
+
+template<X86_VEXT vext>
+static void deQuantScaledSIMD( const TCoeffSig* level, const int* dequantCoef, TCoeff* coef, int numCoeff, int rightShift,
+                               int inputMaximum, TCoeff transformMaximum )
+{
+  CHECKD( numCoeff % 4 != 0, "blocks have 4, 8, 16 ... coefficients" );
+  if( rightShift > 0 )
+    deQuantScaledRows<vext, false>( level, dequantCoef, coef, numCoeff, rightShift, inputMaximum, transformMaximum );
+  else
+    deQuantScaledRows<vext, true>( level, dequantCoef, coef, numCoeff, -rightShift, inputMaximum, transformMaximum );
+}
+
+// The magnitudes ( |coef| x quantCoef + add ) >> qBits of 4 coefficients, each the low 32 bits of the 64-bit value as the
+// C code's TCoeff. mul_epi32 multiplies the even 32-bit lanes into 64 bits, so the odd lanes are shifted down for a second
+// one; scaledEven / scaledOdd keep those products for the remainders. The sums are not negative, so the logical
+// shift is exact.
+static inline __m128i quantMagnitudes4_SSE( __m128i absCoef, __m128i quantCoef, __m128i add, __m128i qBits, __m128i& scaledEven, __m128i& scaledOdd )
+{
+  scaledEven = _mm_mul_epi32( absCoef, quantCoef );
+  scaledOdd  = _mm_mul_epi32( _mm_srli_epi64( absCoef, 32 ), _mm_srli_epi64( quantCoef, 32 ) );
+  const __m128i even = _mm_srl_epi64( _mm_add_epi64( scaledEven, add ), qBits );
+  const __m128i odd  = _mm_srl_epi64( _mm_add_epi64( scaledOdd, add ), qBits );
+  return _mm_blend_epi16( even, _mm_slli_epi64( odd, 32 ), 0xCC );   // the odd results into the odd 32-bit lanes
+}
+
+static inline TCoeff sumOfLanes_epi32( __m128i v )
+{
+  v = _mm_add_epi32( v, _mm_shuffle_epi32( v, 0x4E ) );
+  v = _mm_add_epi32( v, _mm_shuffle_epi32( v, 0xB1 ) );
+  return _mm_cvtsi128_si32( v );
+}
+
+#ifdef USE_AVX2
+static inline __m256i quantMagnitudes8_AVX2( __m256i absCoef, __m256i quantCoef, __m256i add, __m128i qBits, __m256i& scaledEven, __m256i& scaledOdd )
+{
+  scaledEven = _mm256_mul_epi32( absCoef, quantCoef );
+  scaledOdd  = _mm256_mul_epi32( _mm256_srli_epi64( absCoef, 32 ), _mm256_srli_epi64( quantCoef, 32 ) );
+  const __m256i even = _mm256_srl_epi64( _mm256_add_epi64( scaledEven, add ), qBits );
+  const __m256i odd  = _mm256_srl_epi64( _mm256_add_epi64( scaledOdd, add ), qBits );
+  return _mm256_blend_epi32( even, _mm256_slli_epi64( odd, 32 ), 0xAA );
+}
+#endif
+
+// Quant::xNeedRdoqScaled. As NeedRdoqSIMD, it stops at the first group of coefficients with a level: that is mostly the
+// first one (the low frequencies come first), where a full pass would cost up to 1024 coefficients.
+template<X86_VEXT vext>
+static bool needRdoqScaledSIMD( const TCoeff* coef, const int* quantCoef, int numCoeff, int64_t add, int qBits )
+{
+  CHECKD( numCoeff % 4 != 0, "blocks have 4, 8, 16 ... coefficients" );
+  const __m128i vqBits = _mm_cvtsi32_si128( qBits );
+  int n = 0;
+#ifdef USE_AVX2
+  if( vext >= AVX2 )
+  {
+    const __m256i vadd = _mm256_set1_epi64x( add );
+    __m256i scaledEven, scaledOdd;
+    for( ; n + 16 <= numCoeff; n += 16 )
+    {
+      const __m256i mag0 = quantMagnitudes8_AVX2( _mm256_abs_epi32( _mm256_loadu_si256( ( const __m256i* ) &coef[n] ) ),
+                                                  _mm256_loadu_si256( ( const __m256i* ) &quantCoef[n] ), vadd, vqBits, scaledEven, scaledOdd );
+      const __m256i mag1 = quantMagnitudes8_AVX2( _mm256_abs_epi32( _mm256_loadu_si256( ( const __m256i* ) &coef[n + 8] ) ),
+                                                  _mm256_loadu_si256( ( const __m256i* ) &quantCoef[n + 8] ), vadd, vqBits, scaledEven, scaledOdd );
+      const __m256i any  = _mm256_or_si256( mag0, mag1 );
+      if( !_mm256_testz_si256( any, any ) )
+      {
+        return true;
+      }
+    }
+  }
+#endif
+  const __m128i vadd = _mm_set1_epi64x( add );
+  __m128i scaledEven, scaledOdd;
+  for( ; n < numCoeff; n += 4 )
+  {
+    const __m128i mag = quantMagnitudes4_SSE( _mm_abs_epi32( _mm_loadu_si128( ( const __m128i* ) &coef[n] ) ),
+                                              _mm_loadu_si128( ( const __m128i* ) &quantCoef[n] ), vadd, vqBits, scaledEven, scaledOdd );
+    if( !_mm_testz_si128( mag, mag ) )
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Quant::xQuantScaled. Per coefficient: the magnitude (quantMagnitudes), the remainder ( scaled - magnitude << qBits )
+// >> ( qBits - 8 ), the signed level clipped and packed to 16 bits. The remainder is negative where the rounding raised
+// the magnitude; a logical 64-bit shift differs from the C code's arithmetic one only in its top qBits - 8 bits, so
+// the low 32 bits stored agree (qBits - 8 <= 32).
+template<X86_VEXT vext>
+static TCoeff quantScaledSIMD( const TCoeff* coef, const int* quantCoef, ptrdiff_t stride, int width, int height, int qBits,
+                               int64_t add, TCoeff entropyCodingMaximum, TCoeffSig* level, TCoeff* deltaU )
+{
+  if( width == stride )   // rows without gaps: one long row
+  {
+    width *= height;
+    height = 1;
+  }
+  CHECKD( width % 4 != 0, "rows of 4, 8, 16 ... coefficients" );
+  CHECKD( entropyCodingMaximum > 32767, "levels fit 16 bits" );
+  CHECKD( qBits - 8 > 32, "the remainders' low 32 bits depend on the shift's kind" );
+  const __m128i vqBits   = _mm_cvtsi32_si128( qBits );
+  const __m128i vqBits8  = _mm_cvtsi32_si128( qBits - 8 );
+  const __m128i vadd     = _mm_set1_epi64x( add );
+  const __m128i levelMin = _mm_set1_epi32( -entropyCodingMaximum - 1 );
+  const __m128i levelMax = _mm_set1_epi32( entropyCodingMaximum );
+  __m128i       absSum   = _mm_setzero_si128();
+#ifdef USE_AVX2
+  const __m256i vadd256     = _mm256_set1_epi64x( add );
+  const __m256i levelMin256 = _mm256_set1_epi32( -entropyCodingMaximum - 1 );
+  const __m256i levelMax256 = _mm256_set1_epi32( entropyCodingMaximum );
+  __m256i       absSum256   = _mm256_setzero_si256();
+#endif
+  for( int y = 0; y < height; y++, coef += stride, quantCoef += stride, level += stride, deltaU += stride )
+  {
+    int x = 0;
+#ifdef USE_AVX2
+    if( vext >= AVX2 )
+    {
+      for( ; x + 8 <= width; x += 8 )
+      {
+        const __m256i c = _mm256_loadu_si256( ( const __m256i* ) &coef[x] );
+        __m256i scaledEven, scaledOdd;
+        const __m256i mag = quantMagnitudes8_AVX2( _mm256_abs_epi32( c ), _mm256_loadu_si256( ( const __m256i* ) &quantCoef[x] ), vadd256, vqBits, scaledEven, scaledOdd );
+        absSum256 = _mm256_add_epi32( absSum256, mag );
+
+        const __m256i magEven = _mm256_and_si256( mag, _mm256_set1_epi64x( 0xffffffff ) );
+        const __m256i magOdd  = _mm256_srli_epi64( mag, 32 );
+        const __m256i remEven = _mm256_srl_epi64( _mm256_sub_epi64( scaledEven, _mm256_sll_epi64( magEven, vqBits ) ), vqBits8 );
+        const __m256i remOdd  = _mm256_srl_epi64( _mm256_sub_epi64( scaledOdd, _mm256_sll_epi64( magOdd, vqBits ) ), vqBits8 );
+        _mm256_storeu_si256( ( __m256i* ) &deltaU[x], _mm256_blend_epi32( remEven, _mm256_slli_epi64( remOdd, 32 ), 0xAA ) );
+
+        const __m256i negative = _mm256_srai_epi32( c, 31 );   // -magnitude where coef < 0: ( mag ^ -1 ) + 1
+        __m256i lev = _mm256_sub_epi32( _mm256_xor_si256( mag, negative ), negative );
+        lev         = _mm256_min_epi32( _mm256_max_epi32( lev, levelMin256 ), levelMax256 );
+        _mm_storeu_si128( ( __m128i* ) &level[x], _mm_packs_epi32( _mm256_castsi256_si128( lev ), _mm256_extracti128_si256( lev, 1 ) ) );
+      }
+    }
+#endif
+    for( ; x < width; x += 4 )
+    {
+      const __m128i c = _mm_loadu_si128( ( const __m128i* ) &coef[x] );
+      __m128i scaledEven, scaledOdd;
+      const __m128i mag = quantMagnitudes4_SSE( _mm_abs_epi32( c ), _mm_loadu_si128( ( const __m128i* ) &quantCoef[x] ), vadd, vqBits, scaledEven, scaledOdd );
+      absSum = _mm_add_epi32( absSum, mag );
+
+      const __m128i magEven = _mm_and_si128( mag, _mm_set1_epi64x( 0xffffffff ) );
+      const __m128i magOdd  = _mm_srli_epi64( mag, 32 );
+      const __m128i remEven = _mm_srl_epi64( _mm_sub_epi64( scaledEven, _mm_sll_epi64( magEven, vqBits ) ), vqBits8 );
+      const __m128i remOdd  = _mm_srl_epi64( _mm_sub_epi64( scaledOdd, _mm_sll_epi64( magOdd, vqBits ) ), vqBits8 );
+      _mm_storeu_si128( ( __m128i* ) &deltaU[x], _mm_blend_epi16( remEven, _mm_slli_epi64( remOdd, 32 ), 0xCC ) );
+
+      const __m128i negative = _mm_srai_epi32( c, 31 );
+      __m128i lev = _mm_sub_epi32( _mm_xor_si128( mag, negative ), negative );
+      lev         = _mm_min_epi32( _mm_max_epi32( lev, levelMin ), levelMax );
+      _vv_storel_epi64( ( __m128i* ) &level[x], _mm_packs_epi32( lev, lev ) );
+    }
+  }
+#ifdef USE_AVX2
+  absSum = _mm_add_epi32( absSum, _mm_add_epi32( _mm256_castsi256_si128( absSum256 ), _mm256_extracti128_si256( absSum256, 1 ) ) );
+#endif
+  return sumOfLanes_epi32( absSum );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The tunes grain and film (Quant.h: xQuantNearest, xLastLevelScanPos, xRaisableLevels)
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Quant::xQuantNearest: quantMagnitudes with half a step for the rounding, clipped to maxLevel (the magnitudes fit 31
+// bits, so their low 32 bits compare as the C code's 64-bit values), the signed levels packed to 16 bits. perPosScale:
+// a scale per coefficient (quantCoef) or the flat one.
+template<X86_VEXT vext, bool perPosScale>
+static TCoeff quantNearestRows( const TCoeff* coef, const int* quantCoef, int scale, ptrdiff_t stride, int width, int height,
+                                int shift, TCoeff maxLevel, TCoeffSig* level )
+{
+  if( width == stride )   // rows without gaps: one long row
+  {
+    width *= height;
+    height = 1;
+  }
+  CHECKD( width % 4 != 0, "rows of 4, 8, 16 ... coefficients" );
+  CHECKD( maxLevel > 32767, "levels fit 16 bits" );
+  const int64_t add    = int64_t( 1 ) << ( shift - 1 );
+  const __m128i vshift = _mm_cvtsi32_si128( shift );
+  const __m128i vadd   = _mm_set1_epi64x( add );
+  const __m128i vscale = _mm_set1_epi32( scale );
+  const __m128i vmax   = _mm_set1_epi32( maxLevel );
+  __m128i       absSum = _mm_setzero_si128();
+#ifdef USE_AVX2
+  const __m256i vadd256   = _mm256_set1_epi64x( add );
+  const __m256i vscale256 = _mm256_set1_epi32( scale );
+  const __m256i vmax256   = _mm256_set1_epi32( maxLevel );
+  __m256i       absSum256 = _mm256_setzero_si256();
+#endif
+  for( int y = 0; y < height; y++, coef += stride, level += stride )
+  {
+    const int* rowScale = perPosScale ? quantCoef + y * stride : nullptr;
+    int x = 0;
+#ifdef USE_AVX2
+    if( vext >= AVX2 )
+    {
+      for( ; x + 8 <= width; x += 8 )
+      {
+        const __m256i c = _mm256_loadu_si256( ( const __m256i* ) &coef[x] );
+        const __m256i q = perPosScale ? _mm256_loadu_si256( ( const __m256i* ) &rowScale[x] ) : vscale256;
+        __m256i scaledEven, scaledOdd;
+        const __m256i mag = _mm256_min_epi32( quantMagnitudes8_AVX2( _mm256_abs_epi32( c ), q, vadd256, vshift, scaledEven, scaledOdd ), vmax256 );
+        absSum256 = _mm256_add_epi32( absSum256, mag );
+
+        const __m256i negative = _mm256_srai_epi32( c, 31 );   // -magnitude where coef < 0: ( mag ^ -1 ) + 1
+        const __m256i lev      = _mm256_sub_epi32( _mm256_xor_si256( mag, negative ), negative );
+        _mm_storeu_si128( ( __m128i* ) &level[x], _mm_packs_epi32( _mm256_castsi256_si128( lev ), _mm256_extracti128_si256( lev, 1 ) ) );
+      }
+    }
+#endif
+    for( ; x < width; x += 4 )
+    {
+      const __m128i c = _mm_loadu_si128( ( const __m128i* ) &coef[x] );
+      const __m128i q = perPosScale ? _mm_loadu_si128( ( const __m128i* ) &rowScale[x] ) : vscale;
+      __m128i scaledEven, scaledOdd;
+      const __m128i mag = _mm_min_epi32( quantMagnitudes4_SSE( _mm_abs_epi32( c ), q, vadd, vshift, scaledEven, scaledOdd ), vmax );
+      absSum = _mm_add_epi32( absSum, mag );
+
+      const __m128i negative = _mm_srai_epi32( c, 31 );
+      const __m128i lev      = _mm_sub_epi32( _mm_xor_si128( mag, negative ), negative );
+      _vv_storel_epi64( ( __m128i* ) &level[x], _mm_packs_epi32( lev, lev ) );
+    }
+  }
+#ifdef USE_AVX2
+  absSum = _mm_add_epi32( absSum, _mm_add_epi32( _mm256_castsi256_si128( absSum256 ), _mm256_extracti128_si256( absSum256, 1 ) ) );
+#endif
+  return sumOfLanes_epi32( absSum );
+}
+
+template<X86_VEXT vext>
+static TCoeff quantNearestSIMD( const TCoeff* coef, const int* quantCoef, int scale, ptrdiff_t stride, int width, int height,
+                                int shift, TCoeff maxLevel, TCoeffSig* level )
+{
+  return quantCoef ? quantNearestRows<vext, true >( coef, quantCoef, scale, stride, width, height, shift, maxLevel, level )
+                   : quantNearestRows<vext, false>( coef, quantCoef, scale, stride, width, height, shift, maxLevel, level );
+}
+
+// Quant::xLastLevelScanPos. A 4x4 sub-block's 16 levels are packed to one byte each (the saturation keeps them apart
+// from 0), compared with 0 and put in scan order (g_sbbScanToRasterPos), so the highest bit of the inverted byte mask is
+// the sub-block's last level. AVX2 tests two sub-blocks at a time, the later one in the upper half. Like the
+// C code's backward search, it returns at the first sub-block (from the end) that has a level.
+static inline __m128i sbbLevelsAsBytes( const TCoeffSig* sbb, int width )
+{
+  const __m128i rows01 = _mm_unpacklo_epi64( _vv_loadl_epi64( ( const __m128i* ) sbb ), _vv_loadl_epi64( ( const __m128i* ) ( sbb + width ) ) );
+  const __m128i rows23 = _mm_unpacklo_epi64( _vv_loadl_epi64( ( const __m128i* ) ( sbb + 2 * width ) ), _vv_loadl_epi64( ( const __m128i* ) ( sbb + 3 * width ) ) );
+  return _mm_packs_epi16( rows01, rows23 );
+}
+
+template<X86_VEXT vext>
+static int lastLevelScanPosSIMD( const TCoeffSig* level, int width, const ScanElement* scan, int numScanPos, int log2SbbWidth, int log2SbbHeight )
+{
+  if( log2SbbWidth != 2 || log2SbbHeight != 2 )
+  {
+    return Quant::lastLevelScanPosCore( level, width, scan, numScanPos, log2SbbWidth, log2SbbHeight );
+  }
+  CHECKD( numScanPos % 16 != 0, "whole 4x4 sub-blocks" );
+  const __m128i scanToRaster = _mm_loadu_si128( ( const __m128i* ) g_sbbScanToRasterPos );
+  int sbbStart = numScanPos - 16;
+#ifdef USE_AVX2
+  if( vext >= AVX2 )
+  {
+    const __m256i scanToRaster256 = _mm256_broadcastsi128_si256( scanToRaster );
+    for( ; sbbStart >= 16; sbbStart -= 32 )
+    {
+      const __m256i bytes   = _mm256_inserti128_si256( _mm256_castsi128_si256( sbbLevelsAsBytes( level + scan[sbbStart - 16].idx, width ) ),
+                                                       sbbLevelsAsBytes( level + scan[sbbStart].idx, width ), 1 );
+      const __m256i isZero  = _mm256_cmpeq_epi8( _mm256_shuffle_epi8( bytes, scanToRaster256 ), _mm256_setzero_si256() );
+      const uint32_t nonZero = ~uint32_t( _mm256_movemask_epi8( isZero ) );
+      if( nonZero )
+      {
+        return sbbStart - 16 + Log2( nonZero );
+      }
+    }
+  }
+#endif
+  for( ; sbbStart >= 0; sbbStart -= 16 )
+  {
+    const __m128i  isZero  = _mm_cmpeq_epi8( _mm_shuffle_epi8( sbbLevelsAsBytes( level + scan[sbbStart].idx, width ), scanToRaster ), _mm_setzero_si128() );
+    const uint32_t nonZero = ~uint32_t( _mm_movemask_epi8( isZero ) ) & 0xffff;
+    if( nonZero )
+    {
+      return sbbStart + Log2( nonZero );
+    }
+  }
+  return -1;
+}
+
+// Quant::xRaisableLevels. In 64 bits per coefficient (the even and odd 32-bit lanes apart, as in quantMagnitudes):
+// w = 16 x ( scaled - ( |level| << shift ) ) - low lies in [ 0, span ] (span = high - low) exactly when neither w nor
+// span - w is negative, i.e. when the sign bit of their OR is clear. Returns that OR; absLevel is zero-extended.
+static inline __m128i outsideRaiseRange_SSE( __m128i scaled, __m128i absLevel, __m128i shift, __m128i low, __m128i span )
+{
+  const __m128i w = _mm_sub_epi64( _mm_slli_epi64( _mm_sub_epi64( scaled, _mm_sll_epi64( absLevel, shift ) ), 4 ), low );
+  return _mm_or_si128( w, _mm_sub_epi64( span, w ) );
+}
+
+#ifdef USE_AVX2
+static inline __m256i outsideRaiseRange_AVX2( __m256i scaled, __m256i absLevel, __m128i shift, __m256i low, __m256i span )
+{
+  const __m256i w = _mm256_sub_epi64( _mm256_slli_epi64( _mm256_sub_epi64( scaled, _mm256_sll_epi64( absLevel, shift ) ), 4 ), low );
+  return _mm256_or_si256( w, _mm256_sub_epi64( span, w ) );
+}
+#endif
+
+template<X86_VEXT vext, bool perPosScale>
+static void raisableLevelsRows( const TCoeff* coef, const int* quantCoef, int scale, const TCoeffSig* level, ptrdiff_t stride,
+                                int width, int height, int shift, int threshold16, TCoeffSig* mask )
+{
+  if( width == stride )   // rows without gaps: one long row
+  {
+    width *= height;
+    height = 1;
+  }
+  CHECKD( width % 4 != 0, "rows of 4, 8, 16 ... coefficients" );
+  CHECKD( threshold16 <= 0 || threshold16 >= 16, "0 < threshold16 < 16" );
+  const int64_t low     = int64_t( threshold16 ) << shift;
+  const int64_t span    = int64_t( 32 - 2 * threshold16 ) << shift;
+  const __m128i vshift  = _mm_cvtsi32_si128( shift );
+  const __m128i vlow    = _mm_set1_epi64x( low );
+  const __m128i vspan   = _mm_set1_epi64x( span );
+  const __m128i vscale  = _mm_set1_epi32( scale );
+  const __m128i evenLow = _mm_set1_epi64x( 0xffffffff );
+  const __m128i allOnes = _mm_set1_epi32( -1 );
+#ifdef USE_AVX2
+  const __m256i vlow256    = _mm256_set1_epi64x( low );
+  const __m256i vspan256   = _mm256_set1_epi64x( span );
+  const __m256i vscale256  = _mm256_set1_epi32( scale );
+  const __m256i evenLow256 = _mm256_set1_epi64x( 0xffffffff );
+#endif
+  for( int y = 0; y < height; y++, coef += stride, level += stride, mask += stride )
+  {
+    const int* rowScale = perPosScale ? quantCoef + y * stride : nullptr;
+    int x = 0;
+#ifdef USE_AVX2
+    if( vext >= AVX2 )
+    {
+      for( ; x + 8 <= width; x += 8 )
+      {
+        const __m256i absCoef  = _mm256_abs_epi32( _mm256_loadu_si256( ( const __m256i* ) &coef[x] ) );
+        const __m256i q        = perPosScale ? _mm256_loadu_si256( ( const __m256i* ) &rowScale[x] ) : vscale256;
+        const __m256i absLevel = _mm256_abs_epi32( _mm256_cvtepi16_epi32( _mm_loadu_si128( ( const __m128i* ) &level[x] ) ) );
+        const __m256i outEven  = outsideRaiseRange_AVX2( _mm256_mul_epi32( absCoef, q ), _mm256_and_si256( absLevel, evenLow256 ), vshift, vlow256, vspan256 );
+        const __m256i outOdd   = outsideRaiseRange_AVX2( _mm256_mul_epi32( _mm256_srli_epi64( absCoef, 32 ), _mm256_srli_epi64( q, 32 ) ),
+                                                         _mm256_srli_epi64( absLevel, 32 ), vshift, vlow256, vspan256 );
+        // the sign of each 64-bit result (its upper 32 bits) into the lane of its coefficient, then over the whole lane
+        const __m256i outside  = _mm256_srai_epi32( _mm256_blend_epi32( _mm256_srli_epi64( outEven, 32 ), outOdd, 0xAA ), 31 );
+        const __m256i reject   = _mm256_or_si256( outside, _mm256_cmpeq_epi32( absLevel, _mm256_setzero_si256() ) );
+        const __m128i reject16 = _mm_packs_epi32( _mm256_castsi256_si128( reject ), _mm256_extracti128_si256( reject, 1 ) );
+        _mm_storeu_si128( ( __m128i* ) &mask[x], _mm_xor_si128( reject16, allOnes ) );
+      }
+    }
+#endif
+    for( ; x < width; x += 4 )
+    {
+      const __m128i absCoef  = _mm_abs_epi32( _mm_loadu_si128( ( const __m128i* ) &coef[x] ) );
+      const __m128i q        = perPosScale ? _mm_loadu_si128( ( const __m128i* ) &rowScale[x] ) : vscale;
+      const __m128i absLevel = _mm_abs_epi32( _mm_cvtepi16_epi32( _vv_loadl_epi64( ( const __m128i* ) &level[x] ) ) );
+      const __m128i outEven  = outsideRaiseRange_SSE( _mm_mul_epi32( absCoef, q ), _mm_and_si128( absLevel, evenLow ), vshift, vlow, vspan );
+      const __m128i outOdd   = outsideRaiseRange_SSE( _mm_mul_epi32( _mm_srli_epi64( absCoef, 32 ), _mm_srli_epi64( q, 32 ) ),
+                                                      _mm_srli_epi64( absLevel, 32 ), vshift, vlow, vspan );
+      const __m128i outside  = _mm_srai_epi32( _mm_blend_epi16( _mm_srli_epi64( outEven, 32 ), outOdd, 0xCC ), 31 );
+      const __m128i reject   = _mm_or_si128( outside, _mm_cmpeq_epi32( absLevel, _mm_setzero_si128() ) );
+      _vv_storel_epi64( ( __m128i* ) &mask[x], _mm_xor_si128( _mm_packs_epi32( reject, reject ), allOnes ) );
+    }
+  }
+}
+
+template<X86_VEXT vext>
+static void raisableLevelsSIMD( const TCoeff* coef, const int* quantCoef, int scale, const TCoeffSig* level, ptrdiff_t stride,
+                                int width, int height, int shift, int threshold16, TCoeffSig* mask )
+{
+  if( quantCoef )
+    raisableLevelsRows<vext, true >( coef, quantCoef, scale, level, stride, width, height, shift, threshold16, mask );
+  else
+    raisableLevelsRows<vext, false>( coef, quantCoef, scale, level, stride, width, height, shift, threshold16, mask );
+}
+
 template<X86_VEXT vext>
 void Quant::_initQuantX86()
 {
   xDeQuant       = DeQuantCoreSIMD<vext>;
   xQuant         = QuantCoreSIMD  <vext>;
   xNeedRdoq      = NeedRdoqSIMD   <vext>;
+  xDeQuantScaled  = deQuantScaledSIMD <vext>;
+  xQuantScaled    = quantScaledSIMD   <vext>;
+  xNeedRdoqScaled = needRdoqScaledSIMD<vext>;
+  xQuantNearest     = quantNearestSIMD    <vext>;
+  xLastLevelScanPos = lastLevelScanPosSIMD<vext>;
+  xRaisableLevels   = raisableLevelsSIMD  <vext>;
   xFindFirstPos  = findFirstPosSIMD<vext>;
   xAllZeroLevels4x4 = allZeroLevels4x4SIMD<vext>;
   xFwdResDPCM    = fwdResDPCM_SIMD<vext>;
