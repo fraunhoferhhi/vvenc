@@ -327,6 +327,26 @@ void RateCtrl::init( const VVEncCfg& encCfg )
                     m_pcEncCfg->m_IntraPeriod, m_pcEncCfg->m_GOPSize, m_pcEncCfg->m_internalBitDepth[CH_L], getFirstPassStats() );
 }
 
+// Second pass: the first-pass CTU QP memory block for the I picture at poc, -1 if none. The first pass stores a block
+// at each I picture after POC 0 with the QP reductions of the period ending there (BitAllocation::applyQPAdaptationSlice),
+// so the I picture reads the block of the next first-pass I picture: the period it starts.
+int RateCtrl::getIntraPQPAIndex( const int poc ) const
+{
+  int index = 0;
+  for( const auto& stats : m_listRCFirstPassStats ) // sorted by POC in xProcessFirstPassData
+  {
+    if( stats.isIntra && stats.poc > 0 )
+    {
+      if( stats.poc > poc )
+      {
+        return index;
+      }
+      index++;
+    }
+  }
+  return -1;
+}
+
 int RateCtrl::getBaseQP()
 {
   // estimate near-optimal base QP for PPS in second RC pass

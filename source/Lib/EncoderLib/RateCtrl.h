@@ -180,6 +180,7 @@ namespace vvenc {
     std::list<std::shared_ptr<EncRCPic>>& getPicList() { return m_listRCPictures; }
     std::list<TRCPassStats>& getFirstPassStats() { return m_listRCFirstPassStats; }
     std::vector<uint8_t>*    getIntraPQPAStats() { return &m_listRCIntraPQPAStats; }
+    int                      getIntraPQPAIndex( const int poc ) const;
     const uint8_t*           getMinNoiseLevels() { return m_minNoiseLevels; }
     int                      lastPOCInCache()    { CHECK(m_firstPassCache.empty(), "Accessing empty cache"); return m_firstPassCache.back().poc; }
 
