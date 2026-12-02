@@ -1445,8 +1445,8 @@ static void padHorizontal_neon( Pel* src, const ptrdiff_t stride, const int widt
     // other threads may still be writing the opposite edge
     const Pel lftPel = marginLeft > 0 ? src[0] : 0;
     const Pel rgtPel = marginRight > 0 ? src[width - 1] : 0;
-    fillRun_neon( src - marginLeft, marginLeft, lftPel );
-    fillRun_neon( src + width, marginRight, rgtPel );
+    if( marginLeft > 0 )  fillRun_neon( src - marginLeft, marginLeft, lftPel );
+    if( marginRight > 0 ) fillRun_neon( src + width, marginRight, rgtPel );
   }
 }
 
