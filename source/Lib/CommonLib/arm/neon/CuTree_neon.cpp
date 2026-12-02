@@ -381,6 +381,113 @@ static void tplCodeBlock16x16_neon( const Pel* org, ptrdiff_t orgStride, const P
   }
 }
 
+// ====================================================================================================================
+// Per-unit sums of the tune grain and film block QPs
+// ====================================================================================================================
+
+#if REAL_TARGET_AARCH64
+
+// The NEON version of tplUnitSumsCore, two units per vector: lane 0 holds unit u, lane 1 unit u + 1. Each lane starts
+// from 0.0 and adds its unit's blocks in raster order, as the C code does, so the double sums are the same.
+
+// adds one row of blocks of units u and u + 1 (2 x BPU values at src) to sum, lane 0 unit u, lane 1 unit u + 1, each
+// unit's blocks in order
+template<int BPU> static inline void addUnitRows_f64( const double* src, float64x2_t& sum );
+template<int BPU> static inline void addUnitRows_f32( const float* src, float64x2_t& sum );
+
+// BPU 2
+template<>
+inline void addUnitRows_f64<2>( const double* src, float64x2_t& sum )
+{
+  const float64x2_t unit0 = vld1q_f64( src );
+  const float64x2_t unit1 = vld1q_f64( src + 2 );
+  sum = vaddq_f64( sum, vzip1q_f64( unit0, unit1 ) );
+  sum = vaddq_f64( sum, vzip2q_f64( unit0, unit1 ) );
+}
+
+// BPU 4
+template<>
+inline void addUnitRows_f64<4>( const double* src, float64x2_t& sum )
+{
+  const float64x2_t unit0Lo = vld1q_f64( src );
+  const float64x2_t unit0Hi = vld1q_f64( src + 2 );
+  const float64x2_t unit1Lo = vld1q_f64( src + 4 );
+  const float64x2_t unit1Hi = vld1q_f64( src + 6 );
+  sum = vaddq_f64( sum, vzip1q_f64( unit0Lo, unit1Lo ) );
+  sum = vaddq_f64( sum, vzip2q_f64( unit0Lo, unit1Lo ) );
+  sum = vaddq_f64( sum, vzip1q_f64( unit0Hi, unit1Hi ) );
+  sum = vaddq_f64( sum, vzip2q_f64( unit0Hi, unit1Hi ) );
+}
+
+// the float versions: each float widened to double (exact) before its add; BPU 2
+template<>
+inline void addUnitRows_f32<2>( const float* src, float64x2_t& sum )
+{
+  const float32x4_t units = vld1q_f32( src );
+  const float32x2_t block0 = vzip1_f32( vget_low_f32( units ), vget_high_f32( units ) );
+  const float32x2_t block1 = vzip2_f32( vget_low_f32( units ), vget_high_f32( units ) );
+  sum = vaddq_f64( sum, vcvt_f64_f32( block0 ) );
+  sum = vaddq_f64( sum, vcvt_f64_f32( block1 ) );
+}
+
+// BPU 4
+template<>
+inline void addUnitRows_f32<4>( const float* src, float64x2_t& sum )
+{
+  const float32x4_t unit0 = vld1q_f32( src );
+  const float32x4_t unit1 = vld1q_f32( src + 4 );
+  const float32x4_t blocks01 = vzip1q_f32( unit0, unit1 );
+  const float32x4_t blocks23 = vzip2q_f32( unit0, unit1 );
+  sum = vaddq_f64( sum, vcvt_f64_f32( vget_low_f32( blocks01 ) ) );
+  sum = vaddq_f64( sum, vcvt_high_f64_f32( blocks01 ) );
+  sum = vaddq_f64( sum, vcvt_f64_f32( vget_low_f32( blocks23 ) ) );
+  sum = vaddq_f64( sum, vcvt_high_f64_f32( blocks23 ) );
+}
+
+// the sums of units u and u + 1
+template<int BPU>
+static inline void tplUnitPairSums_neon( const double* propDist, const double* propRate, const float* distRec,
+                                         ptrdiff_t stride, int u, double* propDistSum, double* propRateSum,
+                                         double* distSum )
+{
+  float64x2_t sumPropDist = vdupq_n_f64( 0.0 );
+  float64x2_t sumPropRate = vdupq_n_f64( 0.0 );
+  float64x2_t sumDist     = vdupq_n_f64( 0.0 );
+  for( int y = 0; y < BPU; y++ )
+  {
+    const ptrdiff_t row = y * stride + u * BPU;
+    addUnitRows_f64<BPU>( propDist + row, sumPropDist );
+    addUnitRows_f64<BPU>( propRate + row, sumPropRate );
+    addUnitRows_f32<BPU>( distRec + row, sumDist );
+  }
+  vst1q_f64( propDistSum + u, sumPropDist );
+  vst1q_f64( propRateSum + u, sumPropRate );
+  vst1q_f64( distSum + u, sumDist );
+}
+
+template<int BPU>
+static void tplUnitSums_neon( const double* propDist, const double* propRate, const float* distRec, ptrdiff_t stride,
+                              int numUnits, double* propDistSum, double* propRateSum, double* distSum )
+{
+  if( numUnits < 2 )
+  {
+    tplUnitSumsCore<BPU>( propDist, propRate, distRec, stride, numUnits, propDistSum, propRateSum, distSum );
+    return;
+  }
+  int u = 0;
+  for( ; u + 2 <= numUnits; u += 2 )
+  {
+    tplUnitPairSums_neon<BPU>( propDist, propRate, distRec, stride, u, propDistSum, propRateSum, distSum );
+  }
+  if( u < numUnits )
+  {
+    // an odd count: the last pair overlaps the one before, recomputing its second unit to the same sums
+    tplUnitPairSums_neon<BPU>( propDist, propRate, distRec, stride, numUnits - 2, propDistSum, propRateSum, distSum );
+  }
+}
+
+#endif // REAL_TARGET_AARCH64
+
 template<>
 void CuTree::_initCuTreeARM<NEON>()
 {
@@ -388,6 +495,10 @@ void CuTree::_initCuTreeARM<NEON>()
   m_codeBlock[TPL_BLK_16] = tplCodeBlock16x16_neon;
   m_predBlock[TPL_BLK_8]  = tplPredBlock8x8_neon;
   m_predBlock[TPL_BLK_16] = tplPredBlock16x16_neon;
+#if REAL_TARGET_AARCH64
+  m_unitSums[TPL_BLK_8]   = tplUnitSums_neon<4>;
+  m_unitSums[TPL_BLK_16]  = tplUnitSums_neon<2>;
+#endif
 }
 
 } // namespace vvenc
