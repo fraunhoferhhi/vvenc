@@ -2115,6 +2115,277 @@ Distortion xGetSSE_NxN_neon( const DistParam& rcDtParam )
   return Distortion( horizontal_add_long_u32x4( vreinterpretq_u32_s32( lanes ) ) ) >> shift;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// The tunes' AC bias (RdCost::m_acEnergyGap, m_acTileEnergies): the AC energies of 8x8 and 4x4 tiles, as acEnergy8x8
+// and acEnergy4x4 in RdCost.cpp.
+// The 8x8 transform has no rounding, so its passes may run in either order. The 4x4 transform halves the first stage of
+// each pass, rounding down (vhadd / vhsub, as the C code's >> 1), so its vertical pass comes first, as in the C code.
+// The last stage of either is never computed: | a + b | + | a - b | = 2 max( | a |, | b | ).
+// Ranges: the source, and a reconstruction given without a residual (a prediction or a clipped reconstruction), are
+// 10-bit samples in [0, 1023]: five stages of an 8x8 tile stay within 32 x 1023, in 16 bits. A reconstruction plus a
+// residual is not clipped, and the residual may use the whole 16-bit range, so it runs on 32-bit values.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// the first two butterfly stages between eight vectors (k and k + 4, then k and k + 2), the sums at the lower index
+static inline void butterflyStages12_s16( const int16x8_t* v, int16x8_t* b )
+{
+  const int16x8_t a0 = vaddq_s16( v[0], v[4] );
+  const int16x8_t a1 = vaddq_s16( v[1], v[5] );
+  const int16x8_t a2 = vaddq_s16( v[2], v[6] );
+  const int16x8_t a3 = vaddq_s16( v[3], v[7] );
+  const int16x8_t a4 = vsubq_s16( v[0], v[4] );
+  const int16x8_t a5 = vsubq_s16( v[1], v[5] );
+  const int16x8_t a6 = vsubq_s16( v[2], v[6] );
+  const int16x8_t a7 = vsubq_s16( v[3], v[7] );
+
+  b[0] = vaddq_s16( a0, a2 );
+  b[1] = vaddq_s16( a1, a3 );
+  b[2] = vsubq_s16( a0, a2 );
+  b[3] = vsubq_s16( a1, a3 );
+  b[4] = vaddq_s16( a4, a6 );
+  b[5] = vaddq_s16( a5, a7 );
+  b[6] = vsubq_s16( a4, a6 );
+  b[7] = vsubq_s16( a5, a7 );
+}
+
+// the three butterfly stages between eight vectors (k and k + 4, k and k + 2, k and k + 1), in place
+static inline void butterflies8_s32( int32x4_t* v )
+{
+  const int32x4_t a0 = vaddq_s32( v[0], v[4] );
+  const int32x4_t a1 = vaddq_s32( v[1], v[5] );
+  const int32x4_t a2 = vaddq_s32( v[2], v[6] );
+  const int32x4_t a3 = vaddq_s32( v[3], v[7] );
+  const int32x4_t a4 = vsubq_s32( v[0], v[4] );
+  const int32x4_t a5 = vsubq_s32( v[1], v[5] );
+  const int32x4_t a6 = vsubq_s32( v[2], v[6] );
+  const int32x4_t a7 = vsubq_s32( v[3], v[7] );
+
+  const int32x4_t b0 = vaddq_s32( a0, a2 );
+  const int32x4_t b1 = vaddq_s32( a1, a3 );
+  const int32x4_t b2 = vsubq_s32( a0, a2 );
+  const int32x4_t b3 = vsubq_s32( a1, a3 );
+  const int32x4_t b4 = vaddq_s32( a4, a6 );
+  const int32x4_t b5 = vaddq_s32( a5, a7 );
+  const int32x4_t b6 = vsubq_s32( a4, a6 );
+  const int32x4_t b7 = vsubq_s32( a5, a7 );
+
+  v[0] = vaddq_s32( b0, b1 );
+  v[1] = vsubq_s32( b0, b1 );
+  v[2] = vaddq_s32( b2, b3 );
+  v[3] = vsubq_s32( b2, b3 );
+  v[4] = vaddq_s32( b4, b5 );
+  v[5] = vsubq_s32( b4, b5 );
+  v[6] = vaddq_s32( b6, b7 );
+  v[7] = vsubq_s32( b6, b7 );
+}
+
+// the AC energy (acEnergy8x8) of an 8x8 tile of 10-bit samples, on 16-bit values
+static inline int acEnergy8x8Samples_neon( const Pel* src, const ptrdiff_t stride )
+{
+  int16x8_t r[8];
+  for( int y = 0; y < 8; y++ )
+  {
+    r[y] = vld1q_s16( src + y * stride );
+  }
+
+  // the vertical pass: afterwards r[0] holds the column sums
+  int16x8_t b[8];
+  butterflyStages12_s16( r, b );
+  r[0] = vaddq_s16( b[0], b[1] );
+  r[1] = vsubq_s16( b[0], b[1] );
+  r[2] = vaddq_s16( b[2], b[3] );
+  r[3] = vsubq_s16( b[2], b[3] );
+  r[4] = vaddq_s16( b[4], b[5] );
+  r[5] = vsubq_s16( b[4], b[5] );
+  r[6] = vaddq_s16( b[6], b[7] );
+  r[7] = vsubq_s16( b[6], b[7] );
+  const int dc = horizontal_add_long_s16x8( r[0] );
+
+  // the horizontal pass on the columns, one per vector: columns c and c + 4, c and c + 2, then the last stage, columns
+  // c and c + 1, as the max of their magnitudes (within 32 x 1023)
+  transpose_8x8_s16( r );
+  butterflyStages12_s16( r, b );
+  const int16x8_t max01 = vmaxq_s16( vabsq_s16( b[0] ), vabsq_s16( b[1] ) );
+  const int16x8_t max23 = vmaxq_s16( vabsq_s16( b[2] ), vabsq_s16( b[3] ) );
+  const int16x8_t max45 = vmaxq_s16( vabsq_s16( b[4] ), vabsq_s16( b[5] ) );
+  const int16x8_t max67 = vmaxq_s16( vabsq_s16( b[6] ), vabsq_s16( b[7] ) );
+  // two maxima (each at most 32 x 1023) add up within 16 unsigned bits
+  const uint16x8_t sum0123 = vaddq_u16( vreinterpretq_u16_s16( max01 ), vreinterpretq_u16_s16( max23 ) );
+  const uint16x8_t sum4567 = vaddq_u16( vreinterpretq_u16_s16( max45 ), vreinterpretq_u16_s16( max67 ) );
+  const uint32x4_t acc     = vpadalq_u16( vpaddlq_u16( sum0123 ), sum4567 );
+
+  const int satd = 2 * int( horizontal_add_u32x4( acc ) );
+  return ( ( satd + 2 ) >> 2 ) - ( ( dc + 2 ) >> 2 );
+}
+
+// the max of the magnitudes of each pair of a row's last-stage inputs, for the row of an 8x8 tile in lo (columns 0-3)
+// and hi (columns 4-7) after the vertical pass: columns c and c + 4 are the two vectors, columns c and c + 2 the
+// 64-bit halves, and columns c and c + 1, neighbours, the pairs of the last stage
+static inline int32x4_t rowMaxAbs8_s32( const int32x4_t lo, const int32x4_t hi )
+{
+  const int32x4_t sums  = vaddq_s32( lo, hi );
+  const int32x4_t difs  = vsubq_s32( lo, hi );
+  const int32x4_t evens = vcombine_s32( vget_low_s32( sums ), vget_low_s32( difs ) );
+  const int32x4_t odds  = vcombine_s32( vget_high_s32( sums ), vget_high_s32( difs ) );
+  const int32x4_t x     = vaddq_s32( evens, odds );
+  const int32x4_t z     = vsubq_s32( evens, odds );
+  return pairwise_max_s32x4( vabsq_s32( x ), vabsq_s32( z ) );
+}
+
+// the AC energy (acEnergy8x8) of the 8x8 tile a + b, b an unclipped residual, on 32-bit values
+static inline int acEnergy8x8WithResi_neon( const Pel* a, const ptrdiff_t aStride, const Pel* b, const ptrdiff_t bStride )
+{
+  int32x4_t lo[8], hi[8];
+  for( int y = 0; y < 8; y++ )
+  {
+    const int16x8_t rowA = vld1q_s16( a + y * aStride );
+    const int16x8_t rowB = vld1q_s16( b + y * bStride );
+    lo[y] = vaddl_s16( vget_low_s16( rowA ), vget_low_s16( rowB ) );
+    hi[y] = vvenc_vaddl_high_s16( rowA, rowB );
+  }
+
+  // the vertical pass: afterwards lo[0] and hi[0] hold the column sums
+  butterflies8_s32( lo );
+  butterflies8_s32( hi );
+  const int dc = horizontal_add_s32x4( vaddq_s32( lo[0], hi[0] ) );
+
+  int32x4_t acc0 = rowMaxAbs8_s32( lo[0], hi[0] );
+  int32x4_t acc1 = rowMaxAbs8_s32( lo[1], hi[1] );
+  acc0 = vaddq_s32( acc0, rowMaxAbs8_s32( lo[2], hi[2] ) );
+  acc1 = vaddq_s32( acc1, rowMaxAbs8_s32( lo[3], hi[3] ) );
+  acc0 = vaddq_s32( acc0, rowMaxAbs8_s32( lo[4], hi[4] ) );
+  acc1 = vaddq_s32( acc1, rowMaxAbs8_s32( lo[5], hi[5] ) );
+  acc0 = vaddq_s32( acc0, rowMaxAbs8_s32( lo[6], hi[6] ) );
+  acc1 = vaddq_s32( acc1, rowMaxAbs8_s32( lo[7], hi[7] ) );
+
+  const int satd = 2 * horizontal_add_s32x4( vaddq_s32( acc0, acc1 ) );
+  return ( ( satd + 2 ) >> 2 ) - ( ( dc + 2 ) >> 2 );
+}
+
+// the AC energy (acEnergy4x4) of a 4x4 tile of 10-bit samples, on 16-bit values
+static inline int acEnergy4x4Samples_neon( const Pel* src, const ptrdiff_t stride )
+{
+  const int16x4_t row0 = vld1_s16( src );
+  const int16x4_t row1 = vld1_s16( src + stride );
+  const int16x4_t row2 = vld1_s16( src + 2 * stride );
+  const int16x4_t row3 = vld1_s16( src + 3 * stride );
+
+  // the vertical pass: rows 0 and 1, 2 and 3, halved; then rows 0 and 2, 1 and 3, into v0 = coefficient rows 0 and 1,
+  // v1 = coefficient rows 2 and 3
+  const int16x8_t rows02 = vcombine_s16( row0, row2 );
+  const int16x8_t rows13 = vcombine_s16( row1, row3 );
+  const int16x8_t h02    = vhaddq_s16( rows02, rows13 );
+  const int16x8_t h13    = vhsubq_s16( rows02, rows13 );
+  const int16x8_t h01    = vcombine_s16( vget_low_s16( h02 ), vget_low_s16( h13 ) );
+  const int16x8_t h23    = vcombine_s16( vget_high_s16( h02 ), vget_high_s16( h13 ) );
+  const int16x8_t v0     = vaddq_s16( h01, h23 );
+  const int16x8_t v1     = vsubq_s16( h01, h23 );
+
+  // the horizontal pass within each coefficient row: columns 0 and 1, 2 and 3 (the even and odd lanes), halved, giving
+  // per row the first-stage outputs b0 b2 in g02 and b1 b3 in g13; then the last stage, b0 with b2 and b1 with b3, as
+  // the max of the magnitudes of the neighbouring lanes
+  const int16x8x2_t evenOdd = vuzpq_s16( v0, v1 );
+  const int16x8_t   g02     = vhaddq_s16( evenOdd.val[0], evenOdd.val[1] );
+  const int16x8_t   g13     = vhsubq_s16( evenOdd.val[0], evenOdd.val[1] );
+  const int16x8_t   maxs    = pairwise_max_s16x8( vabsq_s16( g02 ), vabsq_s16( g13 ) );
+  const int         satd    = 2 * horizontal_add_long_s16x8( maxs );
+  // the DC: the last stage's b0 + b2 of coefficient row 0
+  const int         dc      = vgetq_lane_s16( g02, 0 ) + vgetq_lane_s16( g02, 1 );
+  return ( satd << 1 ) - dc;
+}
+
+// the AC energy (acEnergy4x4) of the 4x4 tile a + b, b an unclipped residual, on 32-bit values
+static inline int acEnergy4x4WithResi_neon( const Pel* a, const ptrdiff_t aStride, const Pel* b, const ptrdiff_t bStride )
+{
+  int16x8_t ra[2];
+  int16x8_t rb[2];
+  load_s16x4x4( a, aStride, ra );
+  load_s16x4x4( b, bStride, rb );
+  const int32x4_t row0 = vaddl_s16( vget_low_s16( ra[0] ), vget_low_s16( rb[0] ) );
+  const int32x4_t row1 = vvenc_vaddl_high_s16( ra[0], rb[0] );
+  const int32x4_t row2 = vaddl_s16( vget_low_s16( ra[1] ), vget_low_s16( rb[1] ) );
+  const int32x4_t row3 = vvenc_vaddl_high_s16( ra[1], rb[1] );
+
+  // the vertical pass: rows 0 and 1, 2 and 3, halved; then rows 0 and 2, 1 and 3
+  const int32x4_t h0 = vhaddq_s32( row0, row1 );
+  const int32x4_t h1 = vhsubq_s32( row0, row1 );
+  const int32x4_t h2 = vhaddq_s32( row2, row3 );
+  const int32x4_t h3 = vhsubq_s32( row2, row3 );
+  const int32x4_t c0 = vaddq_s32( h0, h2 );
+  const int32x4_t c1 = vaddq_s32( h1, h3 );
+  const int32x4_t c2 = vsubq_s32( h0, h2 );
+  const int32x4_t c3 = vsubq_s32( h1, h3 );
+
+  // the horizontal pass within each row, as in acEnergy4x4Samples_neon: the even and odd lanes of two rows, halved
+  // sums and differences, then the max of the magnitudes of neighbouring lanes
+  const int32x4x2_t evenOdd01 = vuzpq_s32( c0, c1 );
+  const int32x4x2_t evenOdd23 = vuzpq_s32( c2, c3 );
+  const int32x4_t   g02Rows01 = vhaddq_s32( evenOdd01.val[0], evenOdd01.val[1] );
+  const int32x4_t   g13Rows01 = vhsubq_s32( evenOdd01.val[0], evenOdd01.val[1] );
+  const int32x4_t   g02Rows23 = vhaddq_s32( evenOdd23.val[0], evenOdd23.val[1] );
+  const int32x4_t   g13Rows23 = vhsubq_s32( evenOdd23.val[0], evenOdd23.val[1] );
+  const int32x4_t   maxRows01 = pairwise_max_s32x4( vabsq_s32( g02Rows01 ), vabsq_s32( g13Rows01 ) );
+  const int32x4_t   maxRows23 = pairwise_max_s32x4( vabsq_s32( g02Rows23 ), vabsq_s32( g13Rows23 ) );
+  const int         satd      = 2 * horizontal_add_s32x4( vaddq_s32( maxRows01, maxRows23 ) );
+  const int         dc        = vgetq_lane_s32( g02Rows01, 0 ) + vgetq_lane_s32( g02Rows01, 1 );
+  return ( satd << 1 ) - dc;
+}
+
+template<int N, bool withResi>
+static int64_t acEnergyGapTiles_neon( const int32_t* orgEnergies, const ptrdiff_t orgEnergyStride, const int orgEnergyStep,
+                                      const Pel* rec, const ptrdiff_t recStride, const Pel* resi, const ptrdiff_t resiStride,
+                                      const int width, const int height )
+{
+  int64_t energyGap = 0;
+  for( int y = 0; y + N <= height; y += N, orgEnergies += orgEnergyStride )
+  {
+    for( int x = 0, i = 0; x + N <= width; x += N, i += orgEnergyStep )
+    {
+      const Pel* tile = rec + y * recStride + x;
+      int        recEnergy;
+      if( withResi )
+      {
+        const Pel* tileResi = resi + y * resiStride + x;
+        recEnergy = N == 8 ? acEnergy8x8WithResi_neon( tile, recStride, tileResi, resiStride )
+                           : acEnergy4x4WithResi_neon( tile, recStride, tileResi, resiStride );
+      }
+      else
+      {
+        recEnergy = N == 8 ? acEnergy8x8Samples_neon( tile, recStride ) : acEnergy4x4Samples_neon( tile, recStride );
+      }
+      energyGap += std::abs( orgEnergies[i] - recEnergy );
+    }
+  }
+  return energyGap;
+}
+
+static int64_t acEnergyGap_neon( const int32_t* orgEnergies, ptrdiff_t orgEnergyStride, int orgEnergyStep, const Pel* rec,
+                                 ptrdiff_t recStride, const Pel* resi, ptrdiff_t resiStride, int width, int height )
+{
+  const bool tile8    = width >= 8 && height >= 8;
+  const auto gapTiles = tile8 ? ( resi ? acEnergyGapTiles_neon<8, true> : acEnergyGapTiles_neon<8, false> )
+                              : ( resi ? acEnergyGapTiles_neon<4, true> : acEnergyGapTiles_neon<4, false> );
+  return gapTiles( orgEnergies, orgEnergyStride, orgEnergyStep, rec, recStride, resi, resiStride, width, height );
+}
+
+static void acTileEnergies_neon( const Pel* src, ptrdiff_t stride, int tile, int step, int numTiles, int32_t* energies )
+{
+  if( tile == 8 )
+  {
+    for( int i = 0; i < numTiles; i++ )
+    {
+      energies[i] = acEnergy8x8Samples_neon( src + i * step, stride );
+    }
+  }
+  else
+  {
+    for( int i = 0; i < numTiles; i++ )
+    {
+      energies[i] = acEnergy4x4Samples_neon( src + i * step, stride );
+    }
+  }
+}
+
 template<>
 void RdCost::_initRdCostARM<NEON>()
 {
@@ -2169,6 +2440,9 @@ void RdCost::_initRdCostARM<NEON>()
   m_afpDistortFunc[0][DF_SSE32] = xGetSSE_NxN_neon<32>;
   m_afpDistortFunc[0][DF_SSE64] = xGetSSE_NxN_neon<64>;
   m_afpDistortFunc[0][DF_SSE128] = xGetSSE_NxN_neon<128>;
+
+  m_acEnergyGap    = acEnergyGap_neon;
+  m_acTileEnergies = acTileEnergies_neon;
 }
 
 #endif  // defined( TARGET_SIMD_ARM )
