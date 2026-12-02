@@ -1292,7 +1292,7 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
     {
       if (c->m_internalBitDepth[ch]>10)
       {
-        c->m_log2SaoOffsetScale[ch]=uint32_t(vvenc::Clip3<int>(0, c->m_internalBitDepth[ch]-10, int(c->m_internalBitDepth[ch]-10 + 0.165*vvenc::getCodingQp( *c ) - 3.22 + 0.5) ) );
+        c->m_log2SaoOffsetScale[ch]=uint32_t(vvenc::Clip3<int>(0, c->m_internalBitDepth[ch]-10, int(c->m_internalBitDepth[ch]-10 + 0.165*c->m_QP - 3.22 + 0.5) ) );
       }
       else
       {
@@ -1549,14 +1549,14 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
   {
     const int log2GopSize = std::min<int>( 6, vvenc::floorLog2( c->m_GOPSize ) );
 
-    c->m_vvencMCTF.numFrames = c->m_vvencMCTF.numStrength = std::max( 1, log2GopSize - ( ( vvenc::getCodingQp( *c ) - ( c->m_RCTargetBitrate > 0 ? 1 : 0 ) ) >> 4 ) );
+    c->m_vvencMCTF.numFrames = c->m_vvencMCTF.numStrength = std::max( 1, log2GopSize - ( ( c->m_QP - ( c->m_RCTargetBitrate > 0 ? 1 : 0 ) ) >> 4 ) );
 
     for ( int i = 0; i < c->m_vvencMCTF.numFrames; i++ )
     {
       c->m_vvencMCTF.MCTFFrames[i] = c->m_GOPSize >> ( c->m_vvencMCTF.numFrames - i - 1 );
-      c->m_vvencMCTF.MCTFStrengths[i] = vvenc::Clip3( 0.0, 2.0, ( vvenc::getCodingQp( *c ) + c->m_QPFractionVal / 256.0 - 4.0 ) / 8.0 ) / double ( c->m_vvencMCTF.numFrames - i );
+      c->m_vvencMCTF.MCTFStrengths[i] = vvenc::Clip3( 0.0, 2.0, ( c->m_QP + c->m_QPFractionVal / 256.0 - 4.0 ) / 8.0 ) / double ( c->m_vvencMCTF.numFrames - i );
     }
-    c->m_vvencMCTF.MCTFStrengths[c->m_vvencMCTF.numFrames - 1] = vvenc::Clip3( 0.0, 1.5, ( vvenc::getCodingQp( *c ) + c->m_QPFractionVal / 256.0 - 4.0 ) * 3.0 / 32.0 );
+    c->m_vvencMCTF.MCTFStrengths[c->m_vvencMCTF.numFrames - 1] = vvenc::Clip3( 0.0, 1.5, ( c->m_QP + c->m_QPFractionVal / 256.0 - 4.0 ) * 3.0 / 32.0 );
   }
 
   if( c->m_cuTreeBlockSize == -1 )
@@ -1581,7 +1581,7 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
     }
   }
   if ( c->m_usePerceptQPATempFiltISlice == 2
-      && ( vvenc::getCodingQp( *c ) <= 27 || vvenc::getCodingQp( *c ) > vvenc::MAX_QP_INIT_QPA || c->m_GOPSize <= 8 || c->m_IntraPeriod < 2 * c->m_GOPSize ) )
+      && ( c->m_QP <= 27 || c->m_QP > vvenc::MAX_QP_INIT_QPA || c->m_GOPSize <= 8 || c->m_IntraPeriod < 2 * c->m_GOPSize ) )
   {
     c->m_usePerceptQPATempFiltISlice = 1; // disable temporal pumping reduction aspect
   }
@@ -1599,7 +1599,7 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
   {
     c->m_cuQpDeltaSubdiv = 0;
     if ( c->m_usePerceptQPA
-        && vvenc::getCodingQp( *c ) <= vvenc::MAX_QP_INIT_QPA
+        && c->m_QP <= vvenc::MAX_QP_INIT_QPA
         && ( c->m_CTUSize == 128 || ( c->m_CTUSize == 64 && std::min( c->m_SourceWidth, c->m_SourceHeight ) < 720 ) )
         && std::min( c->m_SourceWidth, c->m_SourceHeight ) <= 1280 )
     {
@@ -1634,7 +1634,7 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
     }
     if( c->m_maxDeltaQP == -2 )
     {
-      c->m_maxDeltaQP = 15 - (vvenc::getCodingQp( *c ) >> 2);
+      c->m_maxDeltaQP = 15 - (c->m_QP >> 2);
     }
   }
 
