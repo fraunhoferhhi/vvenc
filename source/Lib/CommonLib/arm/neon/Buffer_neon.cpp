@@ -2267,6 +2267,149 @@ static uint64_t sumSquaredError_neon( const Pel* src0, const ptrdiff_t stride0, 
   return sumSquaredError_common<SquareSumNeon>( src0, stride0, src1, stride1, width, height );
 }
 
+// sum( p >> shift ) over a block (the tune film's mean luma: whole pictures). Two values p >> shift of up to 10 bits
+// add up within 16 bits; per row the 32-bit pair sums cannot overflow ( width x 2^11 ), and they are widened to 64 bits
+// per row. The last width % 8 samples of a row are added one by one.
+static int64_t sumShifted_neon( const Pel* src, const ptrdiff_t stride, const int width, const int height, const int shift )
+{
+  const int16x8_t negShift = vdupq_n_s16( -shift );
+  int64x2_t       acc      = vdupq_n_s64( 0 );
+  int64_t         tail     = 0;
+  for( int y = 0; y < height; y++, src += stride )
+  {
+    int32x4_t rowSum = vdupq_n_s32( 0 );
+    int       x      = 0;
+    for( ; x + 16 <= width; x += 16 )
+    {
+      const int16x8_t p0 = vld1q_s16( &src[x] );
+      const int16x8_t p1 = vld1q_s16( &src[x + 8] );
+      rowSum = vpadalq_s16( rowSum, vaddq_s16( vshlq_s16( p0, negShift ), vshlq_s16( p1, negShift ) ) );
+    }
+    if( x + 8 <= width )
+    {
+      const int16x8_t p = vld1q_s16( &src[x] );
+      rowSum = vpadalq_s16( rowSum, vshlq_s16( p, negShift ) );
+      x += 8;
+    }
+    acc = vpadalq_s32( acc, rowSum );
+    for( ; x < width; x++ )
+    {
+      tail += src[x] >> shift;
+    }
+  }
+  return tail + horizontal_add_s64x2( acc );
+}
+
+// Per 8x8 block of a row of numBlocks blocks, the sum of p >> shift and of its squares (the tune grain's variance
+// boost). For values p >> shift of up to 10 bits the column sums of the 8 rows fit 16 bits and the squares' sums 32 bits.
+static void blockSumsShifted8x8_neon( const Pel* src, const ptrdiff_t stride, const int numBlocks, const int shift, int* sum, int* sumSquares )
+{
+  const int16x8_t negShift = vdupq_n_s16( -shift );
+  for( int b = 0; b < numBlocks; b++, src += 8 )
+  {
+    int16x8_t cols = vdupq_n_s16( 0 );
+    int32x4_t sqLo = vdupq_n_s32( 0 );
+    int32x4_t sqHi = vdupq_n_s32( 0 );
+    for( int h = 0; h < 8; h++ )
+    {
+      const int16x8_t v = vld1q_s16( &src[h * stride] );
+      const int16x8_t p = vshlq_s16( v, negShift );
+      cols = vaddq_s16( cols, p );
+      sqLo = vmlal_s16( sqLo, vget_low_s16( p ), vget_low_s16( p ) );
+      sqHi = vmlal_s16( sqHi, vget_high_s16( p ), vget_high_s16( p ) );
+    }
+    sum[b]        = horizontal_add_long_s16x8( cols );
+    sumSquares[b] = horizontal_add_s32x4( vaddq_s32( sqLo, sqHi ) );
+  }
+}
+
+// One vector of Immerkaer's noise estimate below, 8 samples: the Laplacian's magnitude rounded to 8 bits, and in smooth
+// all ones where the gradient | gx | + | gy | is below limit. With a, r, b the rows above, at and below the sample and
+// L, C, R the columns left of, at and right of it: gx = ( aL + bL + 2 rL ) - ( aR + bR + 2 rR ),
+// gy = ( aL + aR + 2 aC ) - ( bL + bR + 2 bC ) and L = ( 4 rC + aL + bL + aR + bR ) - 2 ( rL + rR + aC + bC ), each the
+// difference of two non-negative sums of up to 8 x 1023, so their magnitudes are absolute differences in 16 bits.
+// vrshlq_u16 by -shift is the rounding ( v + half ) >> shift.
+static inline uint16x8_t smoothLaplacian8_neon( const Pel* above, const Pel* row, const Pel* below, const int16x8_t limit,
+                                                const int16x8_t negShift, uint16x8_t& smooth )
+{
+  const int16x8_t aL = vld1q_s16( above - 1 );
+  const int16x8_t aC = vld1q_s16( above );
+  const int16x8_t aR = vld1q_s16( above + 1 );
+  const int16x8_t rL = vld1q_s16( row - 1 );
+  const int16x8_t rC = vld1q_s16( row );
+  const int16x8_t rR = vld1q_s16( row + 1 );
+  const int16x8_t bL = vld1q_s16( below - 1 );
+  const int16x8_t bC = vld1q_s16( below );
+  const int16x8_t bR = vld1q_s16( below + 1 );
+
+  const int16x8_t colL = vaddq_s16( aL, bL );
+  const int16x8_t colR = vaddq_s16( aR, bR );
+  const int16x8_t rowA = vaddq_s16( aL, aR );
+  const int16x8_t rowB = vaddq_s16( bL, bR );
+  const int16x8_t gxL  = vmlaq_n_s16( colL, rL, 2 );
+  const int16x8_t gxR  = vmlaq_n_s16( colR, rR, 2 );
+  const int16x8_t gyA  = vmlaq_n_s16( rowA, aC, 2 );
+  const int16x8_t gyB  = vmlaq_n_s16( rowB, bC, 2 );
+  const int16x8_t gradient = vabaq_s16( vabdq_s16( gxL, gxR ), gyA, gyB );
+  smooth = vcltq_s16( gradient, limit );
+
+  const int16x8_t ring   = vaddq_s16( vaddq_s16( rL, rR ), vaddq_s16( aC, bC ) );
+  const int16x8_t centre = vmlaq_n_s16( vaddq_s16( colL, colR ), rC, 4 );
+  const int16x8_t absLap = vabdq_s16( centre, vaddq_s16( ring, ring ) );
+  return vrshlq_u16( vreinterpretq_u16_s16( absLap ), negShift );
+}
+
+// Immerkaer's noise estimate (the tune film's noise gate, PelBufferOps::smoothLaplacianSums). For samples of up to 10
+// bits the gradient and the Laplacian fit 16 bits. The gradient's rounding to 8 bits is folded into the threshold:
+// ( g + half ) >> shift < t  <=>  g < ( t << shift ) - half. Per row, 16-bit lanes count the smooth samples (at most
+// width / 8 + 1 per lane) and 32-bit lanes add the rounded Laplacians' pair sums; the sums are widened to 64 bits per
+// row. The last vector of a row ends at column width - 2 and overlaps the one before it; its lanes for the columns
+// already summed are masked out (all of them when ( width - 2 ) % 8 is 0).
+static void smoothLaplacianSums_neon( const Pel* src, const ptrdiff_t stride, const int width, const int height, const int bitDepth,
+                                      const int edgeThreshold, int64_t& sum, int64_t& count )
+{
+  if( bitDepth > 10 || width < 10 )
+  {
+    smoothLaplacianSumsCore( src, stride, width, height, bitDepth, edgeThreshold, sum, count );
+    return;
+  }
+  static const int16_t laneIndex[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+  const int        shift     = bitDepth - 8;
+  const int        half      = ( 1 << shift ) >> 1;
+  const int16x8_t  limit     = vdupq_n_s16( int16_t( Clip3( -32768, 32767, ( edgeThreshold << shift ) - half ) ) );
+  const int16x8_t  negShift  = vdupq_n_s16( -shift );
+  const int        xLast     = width - 9;
+  const int        lastDrop  = 8 - ( width - 2 ) % 8;   // the lanes of the last vector that the loop has summed
+  const uint16x8_t lastKeep  = vcgeq_s16( vld1q_s16( laneIndex ), vdupq_n_s16( int16_t( lastDrop ) ) );
+  uint64x2_t       accSum    = vdupq_n_u64( 0 );
+  uint32x4_t       accCount  = vdupq_n_u32( 0 );
+  for( int y = 1; y < height - 1; y++ )
+  {
+    const Pel* above    = src + ( y - 1 ) * stride;
+    const Pel* row      = src + y * stride;
+    const Pel* below    = src + ( y + 1 ) * stride;
+    uint32x4_t rowSum   = vdupq_n_u32( 0 );
+    uint16x8_t rowCount = vdupq_n_u16( 0 );
+    for( int x = 1; x + 8 < width; x += 8 )
+    {
+      uint16x8_t       smooth;
+      const uint16x8_t lap = smoothLaplacian8_neon( above + x, row + x, below + x, limit, negShift, smooth );
+      rowSum   = vpadalq_u16( rowSum, vandq_u16( lap, smooth ) );
+      rowCount = vsubq_u16( rowCount, smooth );
+    }
+    uint16x8_t       smooth;
+    const uint16x8_t lap  = smoothLaplacian8_neon( above + xLast, row + xLast, below + xLast, limit, negShift, smooth );
+    const uint16x8_t keep = vandq_u16( smooth, lastKeep );
+    rowSum   = vpadalq_u16( rowSum, vandq_u16( lap, keep ) );
+    rowCount = vsubq_u16( rowCount, keep );
+
+    accSum   = vpadalq_u32( accSum, rowSum );
+    accCount = vpadalq_u16( accCount, rowCount );
+  }
+  sum   = int64_t( horizontal_add_u64x2( accSum ) );
+  count = int64_t( horizontal_add_u32x4( accCount ) );
+}
+
 template<>
 void PelBufferOps::_initPelBufOpsARM<NEON>()
 {
@@ -2322,6 +2465,10 @@ void PelBufferOps::_initPelBufOpsARM<NEON>()
   geoRunSads    = geoRunSads_neon;
 
   sumSquaredError = sumSquaredError_neon;
+
+  sumShifted          = sumShifted_neon;
+  blockSumsShifted8x8 = blockSumsShifted8x8_neon;
+  smoothLaplacianSums = smoothLaplacianSums_neon;
 }
 
 } // namespace vvenc
