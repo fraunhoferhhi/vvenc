@@ -487,7 +487,8 @@ void EncSlice::xInitSliceLambdaQP( Slice* slice )
   // would follow it: coarser in the pictures of the lowest temporal layer, and with them, as the other layers predict
   // their chroma from those, in every layer. So chroma is never coarser than at the QP the picture would get without
   // CuTreePicStrength, the QP cascade's QP for the configured QP plus MCTF's picture offset and the CU tree's mean
-  // (PicShared::m_picQpOffsetNoPicStrength): where the picture QP is above it, the slice chroma QP offsets take the
+  // (PicShared::m_picQpOffsetNoPicStrength) where they lower it; a raise is left out, as it cost chroma more than it
+  // saved (measured, mostly in fast motion): where the picture QP is above it, the slice chroma QP offsets take the
   // difference of the mapped chroma QPs. Where it is below, chroma keeps the finer QP: the pictures of the higher
   // layers then gain in chroma as in luma, which holding them at the cascade's chroma QP gave back (measured).
   // The offsets add to those above, which that picture carries as well. QPA's change of the slice QP is kept, the
@@ -500,7 +501,7 @@ void EncSlice::xInitSliceLambdaQP( Slice* slice )
     const int codingQpOffset = m_pcEncCfg->m_QP - m_pcEncCfg->m_configuredQP;
     const int ditherRaise    = picQP - xGetQPForPicture (slice, baseQP);
     const int cascadeQP      = getCascadeQP (*m_pcEncCfg, *slice->pic->gopEntry, slice->isIntra(), baseQP - codingQpOffset + slice->pic->gopAdaptedQP + ditherRaise, lumaQpBDOffset);
-    const int targetQP       = Clip3 (-lumaQpBDOffset, MAX_QP, cascadeQP + slice->pic->m_picShared->m_picQpOffsetNoPicStrength);
+    const int targetQP       = Clip3 (-lumaQpBDOffset, MAX_QP, cascadeQP + std::min (0, slice->pic->m_picShared->m_picQpOffsetNoPicStrength));
     const int lumaQpShift    = targetQP - (picQP + iQP - qpBelowNoiseFloor);
 
     // the sum of the PPS and the slice chroma QP offset has to stay in the range of -12 to 12 as well
