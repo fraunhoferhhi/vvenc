@@ -103,6 +103,18 @@ typedef void ( *TplDownsampleRowFn )( const Pel* src, ptrdiff_t srcStride, Pel* 
 
 void tplDownsampleRowCore( const Pel* src, ptrdiff_t srcStride, Pel* dst, int dstWidth );
 
+// For each of numUnits units of BPU x BPU analysis blocks side by side, from the first block of the block arrays (rows
+// stride blocks apart): the sums over its blocks of the propagated distortion propDist, the propagated rate propRate
+// and the coding distortion distRec, each added in raster order. Additions only: a multiply-add may be fused into one
+// rounding by some compilers and not by others, so the caller applies lambda to the sums. Indexed by TplBlkSize: BPU 4
+// for 8x8 blocks, 2 for 16x16.
+typedef void ( *TplUnitSumsFn )( const double* propDist, const double* propRate, const float* distRec, ptrdiff_t stride,
+                                 int numUnits, double* propDistSum, double* propRateSum, double* distSum );
+
+template<int BPU>
+void tplUnitSumsCore( const double* propDist, const double* propRate, const float* distRec, ptrdiff_t stride,
+                      int numUnits, double* propDistSum, double* propRateSum, double* distSum );
+
 // ====================================================================================================================
 // CU-tree adaptive quantization
 //
@@ -158,6 +170,7 @@ public:
   TplPredBlockFn     m_predBlock[NUM_TPL_BLK_SIZES];
   TplPredErrorFn     m_predError[NUM_TPL_BLK_SIZES];   // AVX2 only; elsewhere the search predicts, then measures
   TplDownsampleRowFn m_downsampleRow;
+  TplUnitSumsFn      m_unitSums[NUM_TPL_BLK_SIZES];    // per-unit sums of the tune grain and film block QPs
 
 #if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_OPT
   void initCuTree_X86();
@@ -213,6 +226,7 @@ private:
   void   xDistribute         ( Frame& ref, int bx, int by, const MotionVector& mv, double dist, double rate ) const;
   void   xSetPicQpOffsets    ( const std::vector<Picture*>& codingOrder, int batchEndPoc );
   void   xSetQpOffsets       ( const Frame& frame, Picture* pic ) const;
+  void   xSetTplQps       ( const Frame& frame, Picture* pic ) const;
 };
 
 } // namespace vvenc

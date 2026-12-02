@@ -65,6 +65,7 @@ class EncAdaptiveLoopFilter;
 class EncPicture;
 class NoMallocThreadPool;
 struct WaitCounter;
+class QmTableStore;
 
 // ====================================================================================================================
 // Class definition
@@ -123,6 +124,7 @@ private:
   const VVEncCfg*              m_pcEncCfg;                           ///< encoder configuration class
 
   ThreadRsrcPool*              m_threadRsrc;
+  QmTableStore*                m_qmTableStore;                       ///< the tune's scaling-list tables (EncGOP)
   PicEncState                  m_picEncState;                        ///< state that worker threads apply to their CU encoders
   std::vector<int>*            m_globalCtuQpVector;
   std::vector<TileLineEncRsrc*>m_TileLineEncRsrc;
@@ -151,6 +153,7 @@ private:
   std::vector<SAOStatData**>   m_saoStatData;
   SaoPreFilterEdges            m_saoPreFilterEdges;
   std::vector<CtuEncParam>     ctuEncParams;
+  RdCost                       m_acRdCost;                           ///< builds each picture's source energies of the tunes' AC bias
   std::vector<int>             m_ctuAddrMap;
 
 public:
@@ -168,6 +171,7 @@ public:
                                 RateCtrl& rateCtrl,
                                 NoMallocThreadPool* threadPool,
                                 ThreadRsrcPool& threadRsrc,
+                                QmTableStore& qmTableStore,
                                 WaitCounter* ctuTasksDoneCounter );
 
   void    initPic             ( Picture* pic );
@@ -188,10 +192,13 @@ private:
 
   double  xGetQPForPicture    ( const Slice* slice );
   int     xGetQPForPicture    ( const Slice* slice, const int baseQP );
-  int     xGetCuTreePicQpOffset( const Slice* slice, const int baseQP );
+  int     xGetCuTreePicQpOffset( const Slice* slice, const int baseQP, const int levelQP );
+  int     xLumaBiasQpDiff  ( const Slice* slice, const int qp ) const;
+  void    xInitPsyTunePicture     ( Picture* pic, const Slice* slice ) const;
 
 public:
   static int getCascadeQP     ( const VVEncCfg& encCfg, const GOPEntry& gopEntry, const bool isIntra, int qp, const int lumaQpBDOffset );
+  static int getTuneLeafQP     ( const VVEncCfg& encCfg, int qp, const int lumaQpBDOffset );
 };
 
 } // namespace vvenc

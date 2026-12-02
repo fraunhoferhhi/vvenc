@@ -102,6 +102,7 @@ void VVEncCfg::xInitCfgMembers()
   m_bimCtuSize          = m_CTUSize;
   m_QPFraction          = m_QPFractionVal / 256.0;
   m_fgaStrength         = m_fgaStrengthVal / 64.0;
+  m_psyTune                 = PsyTuneCfg::fromConfig( *this );
   m_MaxQT[0]            =
   m_MaxQT[1]            = 
   m_MaxQT[2]            = m_CTUSize;

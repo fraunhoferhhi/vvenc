@@ -2364,6 +2364,11 @@ void EncAdaptiveLoopFilter::resetFrameStats( bool ccAlfEnabled )
 
 void EncAdaptiveLoopFilter::initDerivation( Slice& slice )
 {
+  // also for a picture without ALF: its APS id start is handed on to the pictures that take their APSs from it
+  // (EncPicture::finalizeReference), so it must be this picture's, not the one this encoder's last picture left
+  m_apsMap     = &slice.pic->picApsMap;
+  m_apsIdStart = slice.pic->picApsMap.getApsIdStart();
+
   if( isSkipAlfForFrame( *slice.pic ) )
   {
     return;
@@ -2373,9 +2378,6 @@ void EncAdaptiveLoopFilter::initDerivation( Slice& slice )
 
   m_apsIds.clear();
   m_apsIdsChroma.clear();
-
-  m_apsMap     = &slice.pic->picApsMap;
-  m_apsIdStart = slice.pic->picApsMap.getApsIdStart();
 
   // On TL0 and pending RAS: reset APS
   int layerIdx = slice.vps == nullptr ? 0 : slice.vps->generalLayerIdx[slice.pic->layerId];
@@ -2508,6 +2510,12 @@ double EncAdaptiveLoopFilter::xCodeAlfAsuAlternative( CodingStructure& cs, int a
 bool EncAdaptiveLoopFilter::isSkipAlfForFrame( const Picture& pic ) const
 {
   if( !pic.cs->sps->alfEnabled || ( pic.cs->sps->maxTLayers > 1 && pic.cs->sps->maxTLayers - m_encCfg->m_alfSpeed <= pic.TLayer ) )
+  {
+    return true;
+  }
+  // tune film: no ALF and no CCALF on a noisy picture, as Essential switches its loop
+  // restoration off there (noise_adaptive_filtering 4: Globals/enc_handle.c 3484-3487)
+  if( m_encCfg->m_psyTune.noisyAlfOff && pic.isNoisy )
   {
     return true;
   }

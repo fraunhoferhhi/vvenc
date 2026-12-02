@@ -3278,6 +3278,236 @@ void blockStats4x4_SIMD( const Pel* src, const ptrdiff_t stride, const int numBl
   blockStats4x4Core( src, stride, numBlocks - b, bitDepth, sum + b, absDev + b );
 }
 
+// sum( p >> shift ) over a block (the tune film's mean luma: whole pictures). Per row the 32-bit pair sums cannot
+// overflow ( width x 2^15 ); they are widened to 64 bit per row.
+template<X86_VEXT vext>
+int64_t sumShifted_SIMD( const Pel* src, const ptrdiff_t stride, const int width, const int height, const int shift )
+{
+  const __m128i vShift = _mm_cvtsi32_si128( shift );
+  const __m128i ones   = _mm_set1_epi16( 1 );
+  __m128i       acc    = _mm_setzero_si128();
+  int64_t       tail   = 0;
+  for( int y = 0; y < height; y++, src += stride )
+  {
+    __m128i rowSum = _mm_setzero_si128();
+    int     x      = 0;
+#if USE_AVX2
+    if( vext >= AVX2 )
+    {
+      const __m256i ones256   = _mm256_set1_epi16( 1 );
+      __m256i       rowSum256 = _mm256_setzero_si256();
+      for( ; x + 16 <= width; x += 16 )
+      {
+        const __m256i v = _mm256_sra_epi16( _mm256_loadu_si256( ( const __m256i* ) &src[x] ), vShift );
+        rowSum256 = _mm256_add_epi32( rowSum256, _mm256_madd_epi16( v, ones256 ) );
+      }
+      rowSum = _mm_add_epi32( _mm256_castsi256_si128( rowSum256 ), _mm256_extracti128_si256( rowSum256, 1 ) );
+    }
+#endif
+    for( ; x + 8 <= width; x += 8 )
+    {
+      const __m128i v = _mm_sra_epi16( _mm_loadu_si128( ( const __m128i* ) &src[x] ), vShift );
+      rowSum = _mm_add_epi32( rowSum, _mm_madd_epi16( v, ones ) );
+    }
+    acc = _vv_addSigned32To64( acc, rowSum );
+    for( ; x < width; x++ )
+    {
+      tail += src[x] >> shift;
+    }
+  }
+  return tail + _vv_sum_epi64( acc );
+}
+
+// Per 8x8 block of a row of numBlocks blocks, the sum of p >> shift and of its squares (the tune grain's variance boost).
+// For values p >> shift of up to 10 bits the column sums of the 8 rows fit 16 bits and the squares' pair sums 32 bits. One
+// horizontal reduction for four blocks (AVX2) or two (SSE): hadd of the sums and squares of each block, then of two
+// blocks, leaves [ S Q S' Q' ] per 128-bit lane.
+template<X86_VEXT vext>
+void blockSumsShifted8x8_SIMD( const Pel* src, const ptrdiff_t stride, const int numBlocks, const int shift, int* sum, int* sumSquares )
+{
+  const __m128i vShift = _mm_cvtsi32_si128( shift );
+  int b = 0;
+#if USE_AVX2
+  if( vext >= AVX2 )
+  {
+    const __m256i ones = _mm256_set1_epi16( 1 );
+    for( ; b + 4 <= numBlocks; b += 4, src += 32 )
+    {
+      // blocks 0 and 1 in the two lanes of the first vector, blocks 2 and 3 in those of the second
+      __m256i cols01 = _mm256_setzero_si256(), cols23 = _mm256_setzero_si256();
+      __m256i sq01   = _mm256_setzero_si256(), sq23   = _mm256_setzero_si256();
+      for( int h = 0; h < 8; h++ )
+      {
+        const __m256i p01 = _mm256_sra_epi16( _mm256_loadu_si256( ( const __m256i* ) &src[h * stride] ), vShift );
+        const __m256i p23 = _mm256_sra_epi16( _mm256_loadu_si256( ( const __m256i* ) &src[h * stride + 16] ), vShift );
+        cols01 = _mm256_add_epi16( cols01, p01 );
+        cols23 = _mm256_add_epi16( cols23, p23 );
+        sq01   = _mm256_add_epi32( sq01, _mm256_madd_epi16( p01, p01 ) );
+        sq23   = _mm256_add_epi32( sq23, _mm256_madd_epi16( p23, p23 ) );
+      }
+      const __m256i h01 = _mm256_hadd_epi32( _mm256_madd_epi16( cols01, ones ), sq01 );
+      const __m256i h23 = _mm256_hadd_epi32( _mm256_madd_epi16( cols23, ones ), sq23 );
+      const __m256i sq  = _mm256_hadd_epi32( h01, h23 );   // [ S0 Q0 S2 Q2 | S1 Q1 S3 Q3 ]
+      const __m128i lo  = _mm256_castsi256_si128( sq );
+      const __m128i hi  = _mm256_extracti128_si256( sq, 1 );
+      const __m128i s01 = _mm_unpacklo_epi32( lo, hi );    // [ S0 S1 Q0 Q1 ]
+      const __m128i s23 = _mm_unpackhi_epi32( lo, hi );    // [ S2 S3 Q2 Q3 ]
+      _mm_storeu_si128( ( __m128i* ) &sum[b], _mm_unpacklo_epi64( s01, s23 ) );
+      _mm_storeu_si128( ( __m128i* ) &sumSquares[b], _mm_unpackhi_epi64( s01, s23 ) );
+    }
+  }
+#endif
+  const __m128i ones = _mm_set1_epi16( 1 );
+  for( ; b < numBlocks; b += 2, src += 16 )
+  {
+    // the second block only where there is one
+    const bool two = b + 1 < numBlocks;
+    __m128i cols0 = _mm_setzero_si128(), cols1 = _mm_setzero_si128();
+    __m128i sq0   = _mm_setzero_si128(), sq1   = _mm_setzero_si128();
+    for( int h = 0; h < 8; h++ )
+    {
+      const __m128i p0 = _mm_sra_epi16( _mm_loadu_si128( ( const __m128i* ) &src[h * stride] ), vShift );
+      const __m128i p1 = two ? _mm_sra_epi16( _mm_loadu_si128( ( const __m128i* ) &src[h * stride + 8] ), vShift ) : _mm_setzero_si128();
+      cols0 = _mm_add_epi16( cols0, p0 );
+      cols1 = _mm_add_epi16( cols1, p1 );
+      sq0   = _mm_add_epi32( sq0, _mm_madd_epi16( p0, p0 ) );
+      sq1   = _mm_add_epi32( sq1, _mm_madd_epi16( p1, p1 ) );
+    }
+    const __m128i h0 = _mm_hadd_epi32( _mm_madd_epi16( cols0, ones ), sq0 );
+    const __m128i h1 = _mm_hadd_epi32( _mm_madd_epi16( cols1, ones ), sq1 );
+    const __m128i sq = _mm_shuffle_epi32( _mm_hadd_epi32( h0, h1 ), 0xd8 );   // [ S0 Q0 S1 Q1 ] -> [ S0 S1 Q0 Q1 ]
+    if( two )
+    {
+      _vv_storel_epi64( ( __m128i* ) &sum[b], sq );
+      _vv_storel_epi64( ( __m128i* ) &sumSquares[b], _mm_unpackhi_epi64( sq, sq ) );
+    }
+    else
+    {
+      sum[b]        = _mm_cvtsi128_si32( sq );
+      sumSquares[b] = _mm_extract_epi32( sq, 2 );
+    }
+  }
+}
+
+// One vector of the noise estimate below: per lane the Laplacian rounded to 8 bits where the sample is smooth, else 0,
+// and smooth all ones where it is. gx = ( aL + bL + 2 rL ) - ( aR + bR + 2 rR ), gy = ( aL - bL ) + ( aR - bR ) +
+// 2 ( aC - bC ) and L = 4 rC - 2 ( rL + rR + aC + bC ) + aL + bL + aR + bR, with a, r, b the rows above, at and below
+// and L, C, R the columns left of, at and right of the sample.
+static inline __m128i _vv_smoothLaplacian( const Pel* above, const Pel* row, const Pel* below, const __m128i limit, const __m128i half, const __m128i shift, __m128i& smooth )
+{
+  const __m128i aL = _mm_loadu_si128( ( const __m128i* ) ( above - 1 ) );
+  const __m128i aC = _mm_loadu_si128( ( const __m128i* ) above );
+  const __m128i aR = _mm_loadu_si128( ( const __m128i* ) ( above + 1 ) );
+  const __m128i rL = _mm_loadu_si128( ( const __m128i* ) ( row - 1 ) );
+  const __m128i rC = _mm_loadu_si128( ( const __m128i* ) row );
+  const __m128i rR = _mm_loadu_si128( ( const __m128i* ) ( row + 1 ) );
+  const __m128i bL = _mm_loadu_si128( ( const __m128i* ) ( below - 1 ) );
+  const __m128i bC = _mm_loadu_si128( ( const __m128i* ) below );
+  const __m128i bR = _mm_loadu_si128( ( const __m128i* ) ( below + 1 ) );
+  const __m128i sL = _mm_add_epi16( aL, bL );
+  const __m128i sR = _mm_add_epi16( aR, bR );
+  const __m128i dC = _mm_sub_epi16( aC, bC );
+  const __m128i gx = _mm_sub_epi16( _mm_add_epi16( sL, _mm_add_epi16( rL, rL ) ), _mm_add_epi16( sR, _mm_add_epi16( rR, rR ) ) );
+  const __m128i gy = _mm_add_epi16( _mm_add_epi16( _mm_sub_epi16( aL, bL ), _mm_sub_epi16( aR, bR ) ), _mm_add_epi16( dC, dC ) );
+  smooth = _mm_cmpgt_epi16( limit, _mm_add_epi16( _mm_abs_epi16( gx ), _mm_abs_epi16( gy ) ) );
+  const __m128i ring = _mm_add_epi16( _mm_add_epi16( rL, rR ), _mm_add_epi16( aC, bC ) );
+  const __m128i lap  = _mm_add_epi16( _mm_sub_epi16( _mm_slli_epi16( rC, 2 ), _mm_add_epi16( ring, ring ) ), _mm_add_epi16( sL, sR ) );
+  return _mm_and_si128( smooth, _mm_srl_epi16( _mm_add_epi16( _mm_abs_epi16( lap ), half ), shift ) );
+}
+
+#if USE_AVX2
+static inline __m256i _vv_smoothLaplacian( const Pel* above, const Pel* row, const Pel* below, const __m256i limit, const __m256i half, const __m128i shift, __m256i& smooth )
+{
+  const __m256i aL = _mm256_loadu_si256( ( const __m256i* ) ( above - 1 ) );
+  const __m256i aC = _mm256_loadu_si256( ( const __m256i* ) above );
+  const __m256i aR = _mm256_loadu_si256( ( const __m256i* ) ( above + 1 ) );
+  const __m256i rL = _mm256_loadu_si256( ( const __m256i* ) ( row - 1 ) );
+  const __m256i rC = _mm256_loadu_si256( ( const __m256i* ) row );
+  const __m256i rR = _mm256_loadu_si256( ( const __m256i* ) ( row + 1 ) );
+  const __m256i bL = _mm256_loadu_si256( ( const __m256i* ) ( below - 1 ) );
+  const __m256i bC = _mm256_loadu_si256( ( const __m256i* ) below );
+  const __m256i bR = _mm256_loadu_si256( ( const __m256i* ) ( below + 1 ) );
+  const __m256i sL = _mm256_add_epi16( aL, bL );
+  const __m256i sR = _mm256_add_epi16( aR, bR );
+  const __m256i dC = _mm256_sub_epi16( aC, bC );
+  const __m256i gx = _mm256_sub_epi16( _mm256_add_epi16( sL, _mm256_add_epi16( rL, rL ) ), _mm256_add_epi16( sR, _mm256_add_epi16( rR, rR ) ) );
+  const __m256i gy = _mm256_add_epi16( _mm256_add_epi16( _mm256_sub_epi16( aL, bL ), _mm256_sub_epi16( aR, bR ) ), _mm256_add_epi16( dC, dC ) );
+  smooth = _mm256_cmpgt_epi16( limit, _mm256_add_epi16( _mm256_abs_epi16( gx ), _mm256_abs_epi16( gy ) ) );
+  const __m256i ring = _mm256_add_epi16( _mm256_add_epi16( rL, rR ), _mm256_add_epi16( aC, bC ) );
+  const __m256i lap  = _mm256_add_epi16( _mm256_sub_epi16( _mm256_slli_epi16( rC, 2 ), _mm256_add_epi16( ring, ring ) ), _mm256_add_epi16( sL, sR ) );
+  return _mm256_and_si256( smooth, _mm256_srl_epi16( _mm256_add_epi16( _mm256_abs_epi16( lap ), half ), shift ) );
+}
+#endif
+
+// Immerkaer's noise estimate (the tune film's noise gate, PelBufferOps::smoothLaplacianSums). For samples of up to 10
+// bits the gradient ( | gx | + | gy | <= 8 x 1023 ) and the Laplacian ( | L | <= 8 x 1023 ) fit 16 bits. The gradient's
+// rounding to 8 bits is folded into the threshold: ( g + half ) >> shift < t  <=>  g < ( t << shift ) - half. Per row,
+// 16-bit lanes count the smooth samples (at most width / 8 + 1 per lane) and 32-bit lanes add the rounded Laplacians'
+// pair sums; both are widened to 64 bit per row. The last ( width - 2 ) % 8 columns use the C code.
+template<X86_VEXT vext>
+void smoothLaplacianSums_SIMD( const Pel* src, const ptrdiff_t stride, const int width, const int height, const int bitDepth, const int edgeThreshold, int64_t& sum, int64_t& count )
+{
+  if( bitDepth > 10 )
+  {
+    smoothLaplacianSumsCore( src, stride, width, height, bitDepth, edgeThreshold, sum, count );
+    return;
+  }
+  const int     shift    = bitDepth - 8;
+  const int     half     = ( 1 << shift ) >> 1;
+  const int     limit    = std::min( 32767, std::max( -32768, ( edgeThreshold << shift ) - half ) );
+  const __m128i vShift   = _mm_cvtsi32_si128( shift );
+  const __m128i ones     = _mm_set1_epi16( 1 );
+  __m128i       accSum   = _mm_setzero_si128();
+  __m128i       accCount = _mm_setzero_si128();
+  int           xEnd     = 1;   // the first column left to the C code, the same in every row
+  for( int y = 1; y < height - 1; y++ )
+  {
+    const Pel* above    = src + ( y - 1 ) * stride;
+    const Pel* row      = src + y * stride;
+    const Pel* below    = src + ( y + 1 ) * stride;
+    __m128i    rowSum   = _mm_setzero_si128();
+    __m128i    rowCount = _mm_setzero_si128();
+    int        x        = 1;
+#if USE_AVX2
+    if( vext >= AVX2 )
+    {
+      const __m256i limit256 = _mm256_set1_epi16( int16_t( limit ) );
+      const __m256i half256  = _mm256_set1_epi16( int16_t( half ) );
+      const __m256i ones256  = _mm256_set1_epi16( 1 );
+      __m256i       sum256   = _mm256_setzero_si256();
+      __m256i       count256 = _mm256_setzero_si256();
+      for( ; x + 16 < width; x += 16 )
+      {
+        __m256i       smooth;
+        const __m256i lap = _vv_smoothLaplacian( above + x, row + x, below + x, limit256, half256, vShift, smooth );
+        sum256   = _mm256_add_epi32( sum256, _mm256_madd_epi16( lap, ones256 ) );
+        count256 = _mm256_sub_epi16( count256, smooth );
+      }
+      rowSum   = _mm_add_epi32( _mm256_castsi256_si128( sum256 ), _mm256_extracti128_si256( sum256, 1 ) );
+      rowCount = _mm_add_epi16( _mm256_castsi256_si128( count256 ), _mm256_extracti128_si256( count256, 1 ) );
+    }
+#endif
+    const __m128i limit128 = _mm_set1_epi16( int16_t( limit ) );
+    const __m128i half128  = _mm_set1_epi16( int16_t( half ) );
+    for( ; x + 8 < width; x += 8 )
+    {
+      __m128i       smooth;
+      const __m128i lap = _vv_smoothLaplacian( above + x, row + x, below + x, limit128, half128, vShift, smooth );
+      rowSum   = _mm_add_epi32( rowSum, _mm_madd_epi16( lap, ones ) );
+      rowCount = _mm_sub_epi16( rowCount, smooth );
+    }
+    accSum   = _vv_addUnsigned32To64( accSum, rowSum );
+    accCount = _vv_addUnsigned32To64( accCount, _mm_madd_epi16( rowCount, ones ) );
+    xEnd     = x;
+  }
+
+  // the columns xEnd ... width - 2: the interior of the strip from column xEnd - 1 on
+  int64_t tailSum = 0, tailCount = 0;
+  smoothLaplacianSumsCore( src + xEnd - 1, stride, width - xEnd + 1, height, bitDepth, edgeThreshold, tailSum, tailCount );
+  sum   = tailSum + _vv_sum_epi64( accSum );
+  count = tailCount + _vv_sum_epi64( accCount );
+}
+
 // Sums of the absolute differences between neighbouring samples of a block in four directions (the content based
 // split decision of EncModeCtrl::initCULevel), over the ( width - 1 ) x ( height - 1 ) top-left positions:
 // sums[0] horizontal, sums[1] vertical, sums[2] down-left diagonal, sums[3] down-right diagonal. For samples in
@@ -3594,6 +3824,9 @@ void PelBufferOps::_initPelBufOpsX86()
   blockStats4x4       = blockStats4x4_SIMD<vext>;
   absGradientSums     = absGradientSums_SIMD<vext>;
   sumAbsDeviation     = sumAbsDeviation_SIMD<vext>;
+  sumShifted          = sumShifted_SIMD<vext>;
+  blockSumsShifted8x8 = blockSumsShifted8x8_SIMD<vext>;
+  smoothLaplacianSums = smoothLaplacianSums_SIMD<vext>;
   pictureChecksum     = pictureChecksum_SIMD<vext>;
 
   weightCiip = weightCiip_SSE<vext>;

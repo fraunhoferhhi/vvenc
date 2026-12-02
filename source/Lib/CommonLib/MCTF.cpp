@@ -45,7 +45,38 @@ POSSIBILITY OF SUCH DAMAGE.
 \brief    MCTF class
 */
 
+// Portions of this file are ported from SVT-AV1-HDR (https://github.com/juliobbv-p/SVT-AV1-HDR, as carried in
+// https://github.com/Uranite/svt-av1-tritium at 6ae295f8) and SVT-AV1-Essential
+// (https://github.com/nekotrix/SVT-AV1-Essential at 9f7ebdc); the comments name the source file and lines of each
+// part. The notices of those files:
+//   temporal_filtering.h: Copyright(c) 2019 Netflix, Inc.; Copyright(c) 2019 Intel Corporation; Copyright (c) 2016, Alliance for Open Media. All rights reserved
+//   definitions.h: Copyright(c) 2019 Intel Corporation; Copyright (c) 2016, Alliance for Open Media. All rights reserved
+//   md_process.c: Copyright(c) 2019 Intel Corporation
+// subject to the terms of the BSD 2 Clause License and the Alliance for Open Media Patent License 1.0
+// (https://www.aomedia.org/license/software-license, https://www.aomedia.org/license/patent-license):
+//   Redistribution and use in source and binary forms, with or without modification, are permitted provided that the
+//   following conditions are met:
+//   1. Redistributions of source code must retain the above copyright notice, this list of conditions and the
+//      following disclaimer.
+//   2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the
+//      following disclaimer in the documentation and/or other materials provided with the distribution.
+//   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+//   INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+//   DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+//   SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+//   SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+//   WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
+//   USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//   temporal_filtering.c: Copyright(c) 2019 Netflix, Inc.; Copyright(c) 2019 Intel Corporation; Copyright (c) 2016, Alliance for Open Media. All rights reserved
+//   pd_process.c: Copyright(c) 2019 Intel Corporation; Copyright(c) 2019 Netflix, Inc.
+//   pic_analysis_process.c: Copyright(c) 2019 Intel Corporation
+// subject to the terms of the BSD 3-Clause Clear License (https://www.aomedia.org/license; the conditions and
+// disclaimer of this file's licence above) and the Alliance for Open Media Patent License 1.0
+// (https://www.aomedia.org/license/patent-license).
+
 #include "MCTF.h"
+#include <algorithm>
+#include <cmath>
 #include <math.h>
 #include "CommonLib/Picture.h"
 #include "CommonLib/dtrace_buffer.h"
@@ -403,8 +434,11 @@ void applyFrac8Core_4Tap( const Pel* org, const ptrdiff_t origStride, Pel* dst, 
 
 inline static float fastExp( float n, float d )
 {
-  // using the e^x ~= ( 1 + x/n )^n for n -> inf
-  float x = 1.0f + n / ( d * 1024 );
+  // using the e^x ~= ( 1 + x/n )^n for n -> inf. The base is clamped at 0, e^x's limit: from x = -1024 on it would turn
+  // negative and its even power grow without bound (inf from about x = -2140, then a NaN sample stored as 0, a black
+  // dot). VVenC's own sigmas keep x above about -710 (luma) and -910 (chroma, sigma^2 900); the tune's small SVT-AV1
+  // sigma reached it at bright moving edges.
+  float x = std::max( 0.0f, 1.0f + n / ( d * 1024 ) );
   x *= x; x *= x; x *= x; x *= x;
   x *= x; x *= x; x *= x; x *= x;
   x *= x; x *= x;
@@ -638,6 +672,8 @@ void MCTF::init( const VVEncCfg& encCfg, bool isFinalPass, NoMallocThreadPool* t
   m_threadPool  = threadPool;
   m_isFinalPass = isFinalPass;
   m_filterPoc   = 0;
+  m_noisyGate     = false;
+  std::fill( m_noiseFp16, m_noiseFp16 + MAX_NUM_COMP, 0 );
   m_area        = Area( 0, 0, m_encCfg->m_PadSourceWidth, m_encCfg->m_PadSourceHeight );
 
   // TLayer (TL) dependent definition of drop frames: TL = 4,  TL = 3,  TL = 2,  TL = 1,  TL = 0
@@ -847,6 +883,103 @@ void MCTF::motionEstimationMCTF(const std::vector<Picture*>& refPics, std::deque
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Tune film: noise gate and temporal filter (SVT-AV1-Essential, Source/Lib/Codec)
+// ---------------------------------------------------------------------------------------------------------------------
+
+// A picture is noisy when the luma estimate is at least this. Essential tests log1p( noise ) in 16.16 >= 16000
+// (pd_process.c 3864, svt_aom_noise_log1p_fp16 temporal_filtering.c 571-589): its table of ln( x ) x 65536 in steps of
+// 1 / 32 has 14623 and 16242 at the entries 40 and 41 (x = 1.25, 1.28125), the interpolation 14623 + rest x 1619 / 2048
+// reaches 16000 from rest 1742, so noise >= 81920 + 1742 - 65536 = 18126 (0.2766 of an 8-bit level). An unreliable
+// estimate (-65536) is not noisy.
+static constexpr int NOISY_LEVEL_FP16 = 18126;
+
+// Essential's flat-picture limit of its noisy rule (definitions.h 88: VQ_PIC_AVG_VARIANCE_TH)
+static constexpr int VQ_PIC_AVG_VARIANCE = 1000;
+
+// svt_estimate_noise_highbd_fp16_c (temporal_filtering.c 3591-3621), over the interior samples: where the
+// Sobel gradient is below EDGE_THRESHOLD (8-bit units) the Laplacian's magnitude is summed; the mean x sqrt(
+// pi / 2 ) / 6 is the noise's standard deviation (Immerkaer's estimator). Both measures are rounded to 8-bit
+// units sample by sample, as there.
+static int noiseLevelFp16( const int16_t* plane, ptrdiff_t stride, int width, int height, int bitDepth )
+{
+  static constexpr int     EDGE_THRESHOLD    = 50;      // temporal_filtering.h 19
+  static constexpr int64_t SQRT_PI_BY_2_FP16 = 82137;   // temporal_filtering.h 20
+  static constexpr int     SMOOTH_THRESHOLD  = 16;      // temporal_filtering.h 21: fewer smooth samples, no estimate
+  int64_t sum = 0, num = 0;
+  g_pelBufOP.smoothLaplacianSums( plane, stride, width, height, bitDepth, EDGE_THRESHOLD, sum, num );
+  return num < SMOOTH_THRESHOLD ? -65536 : int( ( sum * SQRT_PI_BY_2_FP16 ) / ( 6 * num ) );
+}
+
+// the pictures Essential's temporal filter processes under the recipe: no key pictures (enable_tf_key 0), layers 0 and
+// 1 only (pd_process.c 4512-4525); the noise is estimated on them alone
+static bool vqFiltersPicture( bool intraPicture, int temporalId )
+{
+  return !intraPicture && temporalId <= 1;
+}
+
+// Essential's luma decay control is 3, + 1 when filt_to_unfilt_diff x 100 / log1p( noise ) > 150 on a non-I picture
+// (temporal_filtering.c 2697-2711). filt_to_unfilt_diff is measured only on a filtered I picture and starts at
+// ( uint32_t ) ~0 (pd_process.c 5147); no I picture is filtered under the recipe, so the unsigned product wraps to
+// 4294967196 and the ratio, an int, depends on log1p( noise ) in 16.16 alone, ( noise x 2016 ) >> 11 for small noise
+// (temporal_filtering.c 571-589): 0 for noise 1 (ratio 0), 1 for noise 2 (ratio -100), from noise 3 on 2 or more (ratio
+// above 150). The by-the-book value would stay 3.
+static int tfDecayControl( int lumaNoiseFp16 )
+{
+  return lumaNoiseFp16 >= 3 ? 4 : 3;
+}
+
+// temporal_filtering.c 2714-2741: the configured quantizer's index less percents[ hierarchical levels <= 4 ][ offset ]
+// % of its quantizer (md_process.c 24-26), offset 0 for a key picture, else min( layer + 1, 5 ); found with
+// svt_av1_compute_qdelta_fp (av1QIndexDelta). Essential's quantizers are fp8: the target is not rounded to an integer.
+static int tfQIndex( int leafQp, bool intraPicture, int temporalId, int maxTemporalId )
+{
+  static const int PERCENTS[2][6] = { { 75, 70, 60, 20, 15, 0 }, { 76, 60, 30, 15, 8, 4 } };
+  const int    baseQIndex = av1QIndexOfVvcQp( leafQp );
+  const int    offset     = intraPicture ? 0 : std::min( temporalId + 1, 5 );
+  const int    percent    = PERCENTS[maxTemporalId <= 4 ? 1 : 0][offset];
+  const double target     = g_av1AcQuant[baseQIndex] * ( 100 - percent ) / 100.0;
+  return baseQIndex + av1QIndexDelta( g_av1AcQuant[baseQIndex], target );
+}
+
+// decay = n^2 x q_decay x 2^( 12 - shift ), shift = 10 + ( 4 - tf_strength ) (temporal_filtering.c 2764-2773, 601-606);
+// n = decay control x ( 0.7 + log1p( noise ) ) (592-598, 2757; std::log1p in place of Essential's table, under 1e-4
+// apart); q_decay = ( q >= 128 ? q^2 >> 5 : max( 4q, 1 ) ) / 256 (2748-2754, TF_QINDEX_CUTOFF 128)
+static double tfDecay( int decayControl, int noiseFp16, int qIndex, int tfStrength )
+{
+  const double n         = decayControl * ( 0.7 + std::log1p( std::max( noiseFp16, 0 ) / 65536.0 ) );
+  const int    qDecayFp8 = qIndex >= 128 ? ( qIndex * qIndex ) >> 5 : std::max( qIndex << 2, 1 );
+  return n * n * ( qDecayFp8 / 256.0 ) * std::ldexp( 1.0, tfStrength - 2 );
+}
+
+// Essential's exponent E / decay against VVenC's diff^2 / ( 2 x sw x sigmaSq ): a 10-bit difference
+// squared is 16 times the 8-bit one, so the two are equal for the same difference when 2 x sigmaSq = 16 x
+// decay at 10 bits (sw stays VVenC's)
+static double tfSigmaSq( double decay, int bitDepth )
+{
+  return std::ldexp( 8.0 * decay, 2 * ( bitDepth - 10 ) );
+}
+
+// compute_picture_spatial_statistics (pic_analysis_process.c 602-620): the 64x64 blocks' variances, integers, averaged
+// with an integer division; the blocks on the right and bottom edges padded as measureVarBoostUnit pads them
+static int picAvgVariance( const int16_t* luma, ptrdiff_t stride, int width, int height, int bitDepth )
+{
+  const int unitsPerRow    = ( width  + VAR_BOOST_UNIT - 1 ) >> TUNE_QP_UNIT_LOG2;
+  const int unitsPerColumn = ( height + VAR_BOOST_UNIT - 1 ) >> TUNE_QP_UNIT_LOG2;
+  VarBoostUnitStats stats;
+  int64_t sum = 0;
+  for( int unitY = 0; unitY < unitsPerColumn; unitY++ )
+  {
+    for( int unitX = 0; unitX < unitsPerRow; unitX++ )
+    {
+      measureVarBoostUnit( luma, stride, width, height, unitX, unitY, bitDepth, stats );
+      sum += int64_t( stats.variance );
+    }
+  }
+  return int( sum / ( int64_t( unitsPerRow ) * unitsPerColumn ) );
+}
+
+
 void MCTF::filter( const std::deque<Picture*>& picFifo, int filterIdx )
 {
   PROFILER_SCOPE_AND_STAGE( 1, g_timeProfiler, P_MCTF );
@@ -857,6 +990,20 @@ void MCTF::filter( const std::deque<Picture*>& picFifo, int filterIdx )
   if( ! m_isFinalPass && pic->gopEntry->m_skipFirstPass )
   {
     return;
+  }
+
+  // The tune's SVT-AV1-style temporal filter: whether Essential filters this picture (film's filtered-picture set, else
+  // VVenC's set) and the noise gate (film's noise gate), estimated on those pictures before filtering and held for the
+  // pictures after them in POC order, Essential's display order (pd_process.c 3773-3776, 3864)
+  const bool vqPicture    = pic->gopEntry && vqFiltersPicture( pic->gopEntry->m_sliceType == 'I', pic->gopEntry->m_temporalId );
+  const bool mayFilter      = !m_encCfg->m_psyTune.tfVq || vqPicture;
+  if( m_encCfg->m_psyTune.noise )
+  {
+    if( vqPicture && pic->useMCTF )
+    {
+      estimateNoise( *pic );
+    }
+    pic->m_picShared->m_isNoisy = m_noisyGate;
   }
 
   const int mctfIdx            = pic->gopEntry ? pic->gopEntry->m_mctfIndex : -1;
@@ -1017,11 +1164,20 @@ void MCTF::filter( const std::deque<Picture*>& picFifo, int filterIdx )
       }
     }
 
+    // the sigma of the tune's SVT-AV1-style filter strength (--tf-strength), or VVenC's own
+    double tuneSigmaSqOfComp[ MAX_NUM_COMP ];
+    const double* sigmaSqOfComp = nullptr;
+    if( m_encCfg->m_psyTune.tfStrength >= 0 && isFilterThisFrame && mayFilter )
+    {
+      tuneSigmaSq( *pic, tuneSigmaSqOfComp );
+      sigmaSqOfComp = tuneSigmaSqOfComp;
+    }
+
     // filter
-    if( isFilterThisFrame && pic->useMCTF )
+    if( isFilterThisFrame && pic->useMCTF && mayFilter )
     {
       fltrBuf.create( m_encCfg->m_internChromaFormat, m_area, 0, MCTF_FRAME_MARGIN );
-      bilateralFilter( origBuf, srcFrameInfo, fltrBuf, filterStrength );
+      bilateralFilter( origBuf, srcFrameInfo, fltrBuf, filterStrength, sigmaSqOfComp );
 
       // CuTreePicStrength's noise floor (CuTree::xSetQpOffsets): the luma energy the filter removes, measured on the
       // pictures of temporal layer 2, whose strength-table entry does not change with the QP (the filter's sigma does)
@@ -1048,7 +1204,7 @@ void MCTF::filter( const std::deque<Picture*>& picFifo, int filterIdx )
     if( fgaPicture )
     {
       static constexpr double FGA_FILTER_STRENGTH = 1.5;
-      if( isFilterThisFrame && pic->useMCTF && filterStrength == FGA_FILTER_STRENGTH )
+      if( isFilterThisFrame && pic->useMCTF && mayFilter && !sigmaSqOfComp && filterStrength == FGA_FILTER_STRENGTH )
       {
         // the picture filtered for the encoding is exactly the one the analysis needs (from QP 20 on with MCTFLevelTilt
         // off; the tilt raises the upper temporal levels' strength, so for those the analysis filters its own copy)
@@ -1161,10 +1317,10 @@ void MCTF::filter( const std::deque<Picture*>& picFifo, int filterIdx )
             }
           }
           const bool doFilter = ( numZeroRMSCtus * 100 <= numCtu * 6 );
-          if( doFilter )
+          if( doFilter && mayFilter )
           {
             fltrBuf.create( m_encCfg->m_internChromaFormat, m_area, 0, MCTF_FRAME_MARGIN );
-            bilateralFilter( origBuf, srcFrameInfo, fltrBuf, filterStrength );
+            bilateralFilter( origBuf, srcFrameInfo, fltrBuf, filterStrength, sigmaSqOfComp );
           }
         }
       }
@@ -2066,7 +2222,7 @@ void MCTF::motionEstimationLumaJobs( const std::vector<MotionSearchJob>& jobs ) 
   }
 }
 
-void MCTF::xFinalizeBlkLine( const PelStorage &orgPic, std::deque<TemporalFilterSourcePicInfo> &srcFrameInfo, PelStorage &newOrgPic, int yStart, const double sigmaSqCh[MAX_NUM_CH], double overallStrength ) const
+void MCTF::xFinalizeBlkLine( const PelStorage &orgPic, std::deque<TemporalFilterSourcePicInfo> &srcFrameInfo, PelStorage &newOrgPic, int yStart, const double sigmaSqCh[MAX_NUM_CH], double overallStrength, const double* sigmaSqOfComp ) const
 {
   PROFILER_SCOPE_AND_STAGE( 1, _TPROF, P_MCTF_APPLY );
 
@@ -2083,7 +2239,7 @@ void MCTF::xFinalizeBlkLine( const PelStorage &orgPic, std::deque<TemporalFilter
     const int height    = orgPic.bufs[c].height;
     const int width     = orgPic.bufs[c].width;
 
-    const double sigmaSq = sigmaSqCh[ toChannelType( compID) ];
+    const double sigmaSq = sigmaSqOfComp ? sigmaSqOfComp[compID] : sigmaSqCh[ toChannelType( compID) ];
     const double weightScaling = overallStrength * ( isChroma( compID ) ? m_chromaFactor : 0.4 );
     const ClpRng clpRng{ m_encCfg->m_internalBitDepth[toChannelType( compID )] };
 
@@ -2154,7 +2310,46 @@ void MCTF::xFinalizeBlkLine( const PelStorage &orgPic, std::deque<TemporalFilter
   }
 }
 
-void MCTF::bilateralFilter(const PelStorage& orgPic, std::deque<TemporalFilterSourcePicInfo>& srcFrameInfo, PelStorage& newOrgPic, double overallStrength) const
+// Essential's noise estimate of every plane of the unfiltered picture (temporal_filtering.c 3558-3587, 3591-3621) and
+// its noisy gate (pd_process.c 3864): luma at least NOISY_LEVEL_FP16
+void MCTF::estimateNoise( Picture& pic )
+{
+  const PelStorage& orig = pic.getOrigBuffer();
+  std::fill( m_noiseFp16, m_noiseFp16 + MAX_NUM_COMP, 0 );
+  for( int c = 0; c < getNumberValidComponents( m_encCfg->m_internChromaFormat ); c++ )
+  {
+    const ComponentID compID = ComponentID( c );
+    const CPelBuf     plane  = orig.get( compID );
+    m_noiseFp16[c] = noiseLevelFp16( plane.buf, plane.stride, plane.width, plane.height, m_encCfg->m_internalBitDepth[ toChannelType( compID ) ] );
+  }
+  m_noisyGate = m_noiseFp16[ COMP_Y ] >= NOISY_LEVEL_FP16;
+}
+
+// MCTF's sigma squared per component from Essential's decay of its filter weights at --tf-strength
+// (temporal_filtering.c 2691-2773): decay control 3 (4 from a noise estimate of 3 on) for luma and 6 for chroma, 1 for
+// all on a noisy picture whose 64x64 blocks' mean variance is below 1000 (film's filtered-picture set, 2697-2702)
+void MCTF::tuneSigmaSq( Picture& pic, double sigmaSqOfComp[ MAX_NUM_COMP ] ) const
+{
+  const GOPEntry& gopEntry = *pic.gopEntry;
+  int decayControl[ MAX_NUM_COMP ] = { tfDecayControl( m_noiseFp16[ COMP_Y ] ), 6, 6 };
+  if( m_encCfg->m_psyTune.tfVq && m_noisyGate )
+  {
+    const CPelBuf luma = pic.getOrigBuffer().get( COMP_Y );
+    if( picAvgVariance( luma.buf, luma.stride, luma.width, luma.height, m_encCfg->m_internalBitDepth[ CH_L ] ) < VQ_PIC_AVG_VARIANCE )
+    {
+      std::fill( decayControl, decayControl + MAX_NUM_COMP, 1 );
+    }
+  }
+
+  const int qIndex = tfQIndex( m_tfLeafQp, gopEntry.m_sliceType == 'I', gopEntry.m_temporalId, m_encCfg->m_maxTLayer );
+  for( int c = 0; c < MAX_NUM_COMP; c++ )
+  {
+    const double decay = tfDecay( decayControl[c], m_noiseFp16[c], qIndex, m_encCfg->m_psyTune.tfStrength );
+    sigmaSqOfComp[c]   = tfSigmaSq( decay, m_encCfg->m_internalBitDepth[ toChannelType( ComponentID( c ) ) ] );
+  }
+}
+
+void MCTF::bilateralFilter(const PelStorage& orgPic, std::deque<TemporalFilterSourcePicInfo>& srcFrameInfo, PelStorage& newOrgPic, double overallStrength, const double* sigmaSqOfComp) const
 {
   const double qp          = m_encCfg->m_configuredQP + m_encCfg->m_QPFraction;
   const double lumaSigmaSq = m_sigmaMultiplier * ( 128.0 + 3.0 / 256.0 * qp * qp * qp );
@@ -2178,6 +2373,7 @@ void MCTF::bilateralFilter(const PelStorage& orgPic, std::deque<TemporalFilterSo
       PelStorage *newOrgPic;
       const double *sigmaSqCh;
       double overallStrength;
+      const double *sigmaSqOfComp;
       const MCTF* mctf;
       int yStart; 
     };
@@ -2192,7 +2388,7 @@ void MCTF::bilateralFilter(const PelStorage& orgPic, std::deque<TemporalFilterSo
         ITT_TASKSTART( itt_domain_MCTF_flt, itt_handle_flt );
 
         FltParams* params = static_cast<FltParams*>( task_param );
-        params->mctf->xFinalizeBlkLine( *params->orgPic, *params->srcFrameInfo, *params->newOrgPic, params->yStart, params->sigmaSqCh, params->overallStrength );
+        params->mctf->xFinalizeBlkLine( *params->orgPic, *params->srcFrameInfo, *params->newOrgPic, params->yStart, params->sigmaSqCh, params->overallStrength, params->sigmaSqOfComp );
 
         ITT_TASKEND( itt_domain_MCTF_flt, itt_handle_flt );
         return true;
@@ -2204,6 +2400,7 @@ void MCTF::bilateralFilter(const PelStorage& orgPic, std::deque<TemporalFilterSo
       cFltParams.newOrgPic       = &newOrgPic;
       cFltParams.sigmaSqCh       = sigmaSqCh;
       cFltParams.overallStrength = overallStrength;
+      cFltParams.sigmaSqOfComp   = sigmaSqOfComp;
       cFltParams.mctf            = this;
       cFltParams.yStart          = yStart;
 
@@ -2216,7 +2413,7 @@ void MCTF::bilateralFilter(const PelStorage& orgPic, std::deque<TemporalFilterSo
   {
     for (int yStart = 0; yStart < orgPic.Y().height; yStart += m_mctfUnitSize )
     {
-      xFinalizeBlkLine( orgPic, srcFrameInfo, newOrgPic, yStart, sigmaSqCh, overallStrength );
+      xFinalizeBlkLine( orgPic, srcFrameInfo, newOrgPic, yStart, sigmaSqCh, overallStrength, sigmaSqOfComp );
     }
   }
 }
