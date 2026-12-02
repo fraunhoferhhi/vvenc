@@ -806,7 +806,9 @@ typedef struct vvenc_config
                                                                                          // many half quantization steps is decided all zero without its per-coefficient search, as a fixed point value with 6
                                                                                          // fractional bits [0...4.0) (default 1.0: in RDOQ2 the levels that round to 0; 0: off)
   int8_t              m_reservedInt8_1;
-  int32_t             m_reservedInt32;
+  int8_t              m_reservedInt8_3[1];
+  int8_t              m_fgaMaxTempDepth;                                                 // Film grain analysis: the pictures up to this temporal layer are analysed (default 0: key pictures only, the first coded picture of every GOP; a depth above the GOP's highest layer means all pictures)
+  int8_t              m_reservedInt8_4[2];
   int8_t              m_fastAMVR;                                                        // 1: no AMVR search where the best mode is skip, where the motion search with quarter-sample MVDs costs more than
                                                                                          // 1.1 times the best mode or its largest MVD is below half a sample, and no 4-sample MVDs where that MVD
                                                                                          // is below 4 samples (default 0: off)

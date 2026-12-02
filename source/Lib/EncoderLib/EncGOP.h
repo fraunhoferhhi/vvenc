@@ -206,13 +206,13 @@ private:
 
   FGAnalyzer              m_fgAnalyzer;                 ///< film grain analysis (--fga)
 
-  // An analysis, run as a thread pool task. The tasks run one after the other in coding order (each waits
-  // for the previous one), because every analysis adds to the statistics of the previous ones.
+  // An analysis, run as a thread pool task. The tasks run one after the other in POC order (each waits for the
+  // previous one), because every analysis adds to the statistics of the previous ones.
   struct FgaTask
   {
     EncGOP*        gop       = nullptr;
     Picture*       pic       = nullptr;
-    int            codingNum = 0;
+    int            codingNum = 0;   ///< the picture with whose access unit the result is taken
     int            startPoc  = std::numeric_limits<int>::min();   ///< the first picture in output order its result is for; written pictures keep theirs
     bool           sceneCut  = false;   ///< a scene cut lies between the previously analysed picture and this one
     FilmGrainParam result;
@@ -224,9 +224,11 @@ private:
   int                                  m_fgaPrevAnalysedPoc = std::numeric_limits<int>::min();   ///< POC of the last analysed picture
   // The film grain parameter sets by the POC from which they apply in output order: an analysis applies from the
   // picture after the previously analysed one, or from a scene cut between them, but never before the picture after
-  // the last written one. The latest few are kept.
-  static constexpr size_t   FGC_PARAM_SETS  = 8;
+  // the last written one. A set is kept while a picture not written yet may need it (xAddFilmGrainParameters).
   std::map<int, FilmGrainParam> m_fgcByStartPoc;
+  // The lowest POC whose access unit is not written yet, and the written POCs above it; in the pass that analyses.
+  int                       m_fgcFirstUnwrittenPoc = 0;
+  std::set<int>             m_fgcWrittenAfterUnwritten;
   bool                      m_fgcCompSignalled[ MAX_NUM_COMP ] = { false, false, false };   ///< components present in a parameter set so far
   // The POCs of the latest access units written in the current coded layer video sequence (more than two GOPs), and
   // whether a RASL picture carried a film grain SEI since the last other picture; to decide where the SEI is needed.
@@ -308,7 +310,8 @@ private:
   bool xIsSliceTemporalSwitchingPoint ( const Slice* slice, const PicList& picList ) const;
 
   void xSetupPicAps                   ( Picture* pic );
-  void xAnalyzeFilmGrain              ( Picture& pic );
+  void xAnalyzeFilmGrain              ( const Picture& current, const PicList& picList );
+  void xIssueFgaTask                  ( Picture& pic, int codingNum );
   void xRunFgaTask                  ( FgaTask& task );
   void xWaitFgaTasks                ();
   void xInitPicsInCodingOrder         ( const PicList& picList );
@@ -330,6 +333,8 @@ private:
   const FilmGrainParam& xFilmGrainParametersAt( int poc ) const;
   SeiFgc xFilmGrainSei                ( const FilmGrainParam& param, ChromaFormat chromaFormat );
   bool xFilmGrainSeiNeeded           ( const Slice& slice, const SeiFgc& sei, ChromaFormat chromaFormat );
+  bool xAnalysesFilmGrain            ( ) const;
+  void xMarkFilmGrainPocWritten      ( int poc );
   bool xFitsLostGrain                ( ) const;
   void xStoreLostGrainSpectra        ( Picture& pic ) const;
   void xScaleToLostGrain             ( Picture& pic, const Slice& slice, SeiFgc& sei );
