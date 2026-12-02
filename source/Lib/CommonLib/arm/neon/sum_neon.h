@@ -305,6 +305,54 @@ static inline int32_t horizontal_max_s32x4( const int32x4_t a )
 #endif
 }
 
+// [ max( a0, a1 ) ... max( a6, a7 ) max( b0, b1 ) ... max( b6, b7 ) ]
+static inline int16x8_t pairwise_max_s16x8( const int16x8_t a, const int16x8_t b )
+{
+#if REAL_TARGET_AARCH64
+  return vpmaxq_s16( a, b );
+#else
+  const int16x4_t lo = vpmax_s16( vget_low_s16( a ), vget_high_s16( a ) );
+  const int16x4_t hi = vpmax_s16( vget_low_s16( b ), vget_high_s16( b ) );
+  return vcombine_s16( lo, hi );
+#endif
+}
+
+// [ max( a0, a1 ) max( a2, a3 ) max( b0, b1 ) max( b2, b3 ) ]
+static inline int32x4_t pairwise_max_s32x4( const int32x4_t a, const int32x4_t b )
+{
+#if REAL_TARGET_AARCH64
+  return vpmaxq_s32( a, b );
+#else
+  const int32x2_t lo = vpmax_s32( vget_low_s32( a ), vget_high_s32( a ) );
+  const int32x2_t hi = vpmax_s32( vget_low_s32( b ), vget_high_s32( b ) );
+  return vcombine_s32( lo, hi );
+#endif
+}
+
+// the largest of the sixteen lanes of a
+static inline uint8_t horizontal_max_u8x16( const uint8x16_t a )
+{
+#if REAL_TARGET_AARCH64
+  return vmaxvq_u8( a );
+#else
+  uint8x8_t m = vmax_u8( vget_low_u8( a ), vget_high_u8( a ) );
+  m = vpmax_u8( m, m );
+  m = vpmax_u8( m, m );
+  m = vpmax_u8( m, m );
+  return vget_lane_u8( m, 0 );
+#endif
+}
+
+// lane-wise unsigned 64-bit a <= b: all ones or all zeros per lane (armv7 has no 64-bit compare: a - b saturates to 0)
+static inline uint64x2_t vvenc_vcleq_u64( uint64x2_t a, uint64x2_t b )
+{
+#if REAL_TARGET_AARCH64
+  return vcleq_u64( a, b );
+#else
+  return vvenc_vceqq_u64( vqsubq_u64( a, b ), vdupq_n_u64( 0 ) );
+#endif
+}
+
 } // namespace vvenc
 
 #endif
