@@ -619,16 +619,21 @@ double calcVar_sve( const Pel* org, const ptrdiff_t origStride, const int w, con
 }
 
 template<>
-void MCTF::_initMCTF_ARM<SVE>()
+void MotionSearch::_initMotionSearch_ARM<SVE>()
 {
   m_motionErrorLumaInt8 = motionErrorLumaInt_sve;
   m_motionErrorLumaInt4 = motionErrorLumaInt4Loop<motionErrorLumaInt_sve>;
   m_motionErrorLumaFrac8[1] = motionErrorLumaFrac_loRes_sve;
   m_filterColumn4             = filterColumn4_common;
   m_motionErrorLumaFracColumn = motionErrorLumaFracColumn_loRes_sve;
+  m_calcVar = calcVar_sve;
+}
+
+template<>
+void MCTF::_initMCTF_ARM<SVE>()
+{
   m_applyPlanarCorrection = applyPlanarCorrection_sve;
   m_applyBlock = applyBlock_sve;
-  m_calcVar = calcVar_sve;
 }
 
 } // namespace vvenc

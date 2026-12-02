@@ -340,6 +340,26 @@ void CuTree::initCuTree_X86()
 }
 
 #if ENABLE_SIMD_OPT_MCTF
+void MotionSearch::initMotionSearch_X86()
+{
+  auto vext = read_x86_extension_flags();
+  switch (vext){
+    case AVX512:
+    case AVX2:
+#if ENABLE_AVX2_IMPLEMENTATIONS
+      _initMotionSearch_X86<AVX2 >();
+      break;
+#endif
+    case AVX:
+    case SSE42:
+    case SSE41:
+      _initMotionSearch_X86<SSE41>();
+      break;
+    default:
+      break;
+  }
+}
+
 void MCTF::initMCTF_X86()
 {
   auto vext = read_x86_extension_flags();

@@ -1402,7 +1402,7 @@ double calcVar_neon( const Pel* org, const ptrdiff_t origStride, const int w, co
 }
 
 template<>
-void MCTF::_initMCTF_ARM<NEON>()
+void MotionSearch::_initMotionSearch_ARM<NEON>()
 {
   m_motionErrorLumaFrac8[0] = motionErrorLumaFrac6_neon;
   m_motionErrorLumaFrac8[1] = motionErrorLumaFrac_loRes_neon;
@@ -1410,11 +1410,16 @@ void MCTF::_initMCTF_ARM<NEON>()
   m_motionErrorLumaFracColumn = motionErrorLumaFracColumn_loRes_neon;
   m_motionErrorLumaInt8     = motionErrorLumaInt_neon;
   m_motionErrorLumaInt4     = motionErrorLumaInt4Loop<motionErrorLumaInt_neon>;
+  m_calcVar                 = calcVar_neon;
+}
+
+template<>
+void MCTF::_initMCTF_ARM<NEON>()
+{
   m_applyPlanarCorrection   = applyPlanarCorrection_neon;
   m_applyBlock              = applyBlock_neon;
   m_applyFrac[0][0]         = applyFrac6Tap_8x_neon;
   m_applyFrac[1][0]         = applyFrac6Tap_4x_neon;
-  m_calcVar                 = calcVar_neon;
 }
 
 } // namespace vvenc

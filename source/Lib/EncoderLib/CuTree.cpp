@@ -432,7 +432,7 @@ void CuTree::init( const VVEncCfg& encCfg, NoMallocThreadPool* threadPool )
   m_blkWidth      = ( encCfg.m_PadSourceWidth  / 2 ) / m_blkSize;
   m_blkHeight     = ( encCfg.m_PadSourceHeight / 2 ) / m_blkSize;
   m_qpBDOffset    = 6 * ( encCfg.m_internalBitDepth[CH_L] - 8 );
-  m_motionSearch.init( encCfg, true, threadPool );
+  m_motionSearch.initSearch( encCfg, threadPool );
 #if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_OPT
   initCuTree_X86();
 #endif
