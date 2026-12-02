@@ -2678,6 +2678,13 @@ void EncGOP::xSelectReferencePictureList( Slice* slice ) const
   }
 }
 
+// Adaptive intra refresh mode 1: the picture's scene cut as the first pass's stats record it (TRCPassStats::sceneCut);
+// 0 in the other modes, where the final pass detects its own cuts (with --fga only)
+static int firstPassSceneCut( const Picture& pic, const VVEncCfg& encCfg )
+{
+  return encCfg.m_adaptiveIntra == 1 && pic.m_picShared->sceneCutStart() ? 1 + pic.gopEntry->m_cutState : 0;
+}
+
 void EncGOP::xWritePicture( Picture& pic, AccessUnitList& au, bool isEncodeLtRef )
 {
   // first pass temporal down-sampling
@@ -2697,7 +2704,8 @@ void EncGOP::xWritePicture( Picture& pic, AccessUnitList& au, bool isEncodeLtRef
         pic.gopEntry->m_scType,
         pic.picVA.spatAct[CH_L],
         pic.m_picShared->m_picMotEstError,
-        pic.m_picShared->m_minNoiseLevels );
+        pic.m_picShared->m_minNoiseLevels,
+        firstPassSceneCut( pic, *m_pcEncCfg ) );
     return;
   }
 
@@ -3692,7 +3700,8 @@ void EncGOP::xAddPSNRStats( const Picture* pic, CPelUnitBuf cPicD, AccessUnitLis
                                   pic->gopEntry->m_scType,
                                   pic->picVA.spatAct[CH_L],
                                   pic->m_picShared->m_picMotEstError,
-                                  pic->m_picShared->m_minNoiseLevels );
+                                  pic->m_picShared->m_minNoiseLevels,
+                                  firstPassSceneCut( *pic, *m_pcEncCfg ) );
   }
 
   //===== add PSNR =====
