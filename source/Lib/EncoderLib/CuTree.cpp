@@ -1370,14 +1370,11 @@ void CuTree::xDistribute( Frame& ref, int bx, int by, const MotionVector& mv, do
 // of whole pictures in static content, which CU-tree's CTU offsets, relative to the picture's own mean dependency,
 // cannot do. Runs in coding order, so the references come first; MCTF has to have run, its offsets are read before
 // xSetQpOffsets replaces them.
-// With CuTreePicStrength the CU tree derives the picture offsets itself, see xSetQpOffsets.
+// With CuTreePicStrength the CU tree derives the picture offsets itself (xSetQpOffsets); these offsets are then only
+// part of the QP the picture would get without it (PicShared::m_picQpOffsetNoPicStrength), which bounds its chroma QP
+// (EncSlice::xInitSliceLambdaQP) and the rate cap's key-picture offset (EncGOP).
 void CuTree::xSetPicQpOffsets( const std::vector<Picture*>& codingOrder, int batchEndPoc )
 {
-  if( m_encCfg->m_cuTreePicScale > 0.0 )
-  {
-    return;
-  }
-
   for( auto pic : codingOrder )
   {
     Frame* frame = xFindFrame( pic->poc );
