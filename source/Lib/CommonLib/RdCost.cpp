@@ -83,6 +83,7 @@ void RdCost::setLambda( double dLambda, const BitDepths &bitDepths )
 // Initialize Function Pointer by [eDFunc]
 void RdCost::create( bool enableOpt )
 {
+  m_verticalHalfPelHad8x8 = nullptr;
   m_chromaWeight               = 1.0;
   m_afpDistortFunc[0][DF_SSE    ] = RdCost::xGetSSE;
   m_afpDistortFunc[0][DF_SSE2   ] = RdCost::xGetSSE;

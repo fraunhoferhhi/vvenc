@@ -76,6 +76,9 @@ typedef void      ( *FpDistFuncX5 )( const DistParam&, Distortion*, bool );
 // The SADs of four reference positions. A result above maximumDistortionForEarlyExit may be a partial sum.
 typedef void      ( *FpSadFourPositions )( const DistParam&, const Pel* const*, Distortion* );
 
+using FpVerticalHalfPelHad8x8 = bool ( * )( const DistParam& params, const Pel* ref, int refStride, Pel* dst,
+                                            int dstStride, Distortion* costs );
+
 // ====================================================================================================================
 // Class definition
 // ====================================================================================================================
@@ -152,6 +155,7 @@ private:
   int                     m_iCostScale;
   double                  m_dCostIBC;
 public:
+  FpVerticalHalfPelHad8x8 m_verticalHalfPelHad8x8 = nullptr;
   RdCost();
   virtual ~RdCost();
 

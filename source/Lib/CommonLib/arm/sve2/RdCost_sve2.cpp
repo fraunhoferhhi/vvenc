@@ -722,6 +722,7 @@ Distortion xGetHADs_fast_sve2( const DistParam& rcDtParam )
 template<>
 void RdCost::_initRdCostARM<SVE2>()
 {
+  m_verticalHalfPelHad8x8 = nullptr;
   m_afpDistortFunc[0][DF_HAD] = xGetHADs_generic_sve2<false>;
   m_afpDistortFunc[0][DF_HAD2] = xGetHADs_sve2<2>;
   m_afpDistortFunc[0][DF_HAD4] = xGetHADs_sve2<4>;
