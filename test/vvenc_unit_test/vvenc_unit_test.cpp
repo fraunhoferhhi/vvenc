@@ -1186,6 +1186,92 @@ static bool check_dequantCoeffs( DepQuant* ref, DepQuant* opt, unsigned num_case
   return true;
 }
 
+static bool check_compactCabacProbability()
+{
+  struct Tables : ProbModelTables
+  {
+    using ProbModelTables::m_binFracBits;
+  };
+#if REAL_TARGET_AARCH64
+  static_assert( sizeof( BinProbModel ) == sizeof( uint32_t ), "Packed CABAC model must be one word" );
+#endif
+
+  std::minstd_rand random( 4209 );
+  unsigned traces = 0;
+  for( int window = -1; window < 16; ++window )
+  {
+    const int rate0 = window < 0 ? DWS >> 4 : 2 + ( window >> 2 );
+    const int rate1 = window < 0 ? DWS & 15 : 3 + rate0 + ( window & 3 );
+    if( rate1 > 9 )
+    {
+      continue;
+    }
+    for( int trial = 0; trial < 256; ++trial )
+    {
+      BinProbModel model;
+      if( window >= 0 )
+      {
+        model.setLog2WindowSize( static_cast<uint8_t>( window ) );
+      }
+
+      uint32_t initial = 1u << ( PROB_BITS - 1 );
+      if( ( trial & 3 ) == 1 )
+      {
+        const int qp = trial % 76 - 12;
+        const int initId = static_cast<int>( random() & 63u );
+        const int slope = ( initId >> 3 ) - 4;
+        const int offset = 18 * ( initId & 7 ) + 1;
+        const int clipped = std::max( 1, std::min( 127, ( ( slope * ( qp - 16 ) ) >> 1 ) + offset ) );
+        initial = static_cast<uint32_t>( clipped ) << 8;
+        model.init( qp, initId );
+      }
+      else if( ( trial & 3 ) >= 2 )
+      {
+        const uint16_t snapshot = static_cast<uint16_t>( random() );
+        initial = snapshot >> 1;
+        model.setState( snapshot );
+      }
+
+      uint32_t fast = initial & MASK_0;
+      uint32_t slow = initial & MASK_1;
+      uint64_t expectedBits = UINT64_C( 1 ) << 34;
+      uint64_t bits = expectedBits;
+      for( int step = 0; step < 64; ++step )
+      {
+        const unsigned bin = trial % 8 == 0 ? 0 : trial % 8 == 4 ? 1 : unsigned( random() & 1u );
+        const unsigned combined = fast + slow;
+        const unsigned index = combined >> 8;
+        if( model.getState() != combined || model.state() != index ||
+            model.estFracBits( bin ) != Tables::m_binFracBits[index].intBits[bin] )
+        {
+          return false;
+        }
+        if( ( step & 1 ) == 0 )
+        {
+          expectedBits += Tables::m_binFracBits[index].intBits[bin];
+          model.estFracBitsUpdate( bin, bits );
+        }
+        else
+        {
+          BinProbModel saved = model;
+          saved.update( bin );
+          model = saved;
+        }
+        const uint32_t target = ( 0u - bin ) & 0x7fffu;
+        fast = fast - ( ( fast >> rate0 ) & MASK_0 ) + ( ( target >> rate0 ) & MASK_0 );
+        slow = slow - ( ( slow >> rate1 ) & MASK_1 ) + ( ( target >> rate1 ) & MASK_1 );
+        if( bits != expectedBits || model.getState() != fast + slow )
+        {
+          return false;
+        }
+      }
+      ++traces;
+    }
+  }
+  std::cout << "Compact CABAC probability verified " << traces << " update traces\n";
+  return true;
+}
+
 static bool test_DepQuant()
 {
   auto ref = std::make_unique<DepQuant>( /*other=*/nullptr,
@@ -1204,6 +1290,7 @@ static bool test_DepQuant()
   unsigned num_cases = NUM_CASES;
   bool passed = true;
 
+  passed = check_compactCabacProbability() && passed;
   passed = check_checkAllRdCosts( ref.get(), opt.get(), num_cases ) && passed;
   passed = check_checkAllRdCostsOdd1( ref.get(), opt.get(), num_cases ) && passed;
   passed = check_updateStates( ref.get(), opt.get(), num_cases ) && passed;

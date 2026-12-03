@@ -92,33 +92,54 @@ class BinProbModel : public BinProbModelBase
 public:
   BinProbModel()
   {
-    uint16_t half = 1 << (PROB_BITS - 1);
-    m_state[0]    = half;
-    m_state[1]    = half;
-    m_rate        = DWS;
-    m_padding     = 0;
+#if REAL_TARGET_AARCH64
+    constexpr uint32_t half = 1u << ( PROB_BITS - 1 );
+    m_packed = uint32_t( DWS ) << packedRateShift;
+    setProbabilities( half, half );
+#else
+    uint16_t half = 1 << ( PROB_BITS - 1 );
+    m_state[0] = half;
+    m_state[1] = half;
+    m_rate = DWS;
+    m_padding = 0;
+#endif
   }
 
 public:
   void            init              ( int qp, int initId );
-  void update(unsigned bin)
+  void update( unsigned bin )
   {
+#if REAL_TARGET_AARCH64
+    const uint32_t fast = m_packed & packedFastMask;
+    const uint32_t slow = ( m_packed >> PROB_BITS_0 ) & packedSlowMask;
+    const uint32_t rate0 = m_packed >> ( packedRateShift + 4 );
+    const uint32_t rate1 = ( m_packed >> packedRateShift ) & 15u;
+    const uint32_t mask = 0u - bin;
+    const uint32_t nextFast = fast - ( fast >> rate0 ) + ( ( packedFastMask >> rate0 ) & mask );
+    const uint32_t nextSlow = slow - ( slow >> rate1 ) + ( ( packedSlowMask >> rate1 ) & mask );
+    m_packed = ( m_packed & packedRateMask ) | ( nextSlow << PROB_BITS_0 ) | nextFast;
+#else
     int rate0 = m_rate >> 4;
     int rate1 = m_rate & 15;
 
     m_state[0] -= ( m_state[0] >> rate0 ) & MASK_0;
     m_state[1] -= ( m_state[1] >> rate1 ) & MASK_1;
 
-    const int mask = -static_cast< int >( bin );
+    const int mask = -static_cast<int>( bin );
     m_state[0] += m_upMove0[rate0] & mask;
     m_state[1] += m_upMove1[rate1] & mask;
+#endif
   }
-  void setLog2WindowSize(uint8_t log2WindowSize)
+  void setLog2WindowSize( uint8_t log2WindowSize )
   {
-    int rate0 = 2 + ((log2WindowSize >> 2) & 3);
-    int rate1 = 3 + rate0 + (log2WindowSize&  3);
-    m_rate    = 16 * rate0 + rate1;
-    CHECK(rate1 > 9, "Second window size is too large!");
+    int rate0 = 2 + ( ( log2WindowSize >> 2 ) & 3 );
+    int rate1 = 3 + rate0 + ( log2WindowSize & 3 );
+#if REAL_TARGET_AARCH64
+    m_packed = ( m_packed & ~packedRateMask ) | ( uint32_t( 16 * rate0 + rate1 ) << packedRateShift );
+#else
+    m_rate = 16 * rate0 + rate1;
+#endif
+    CHECK( rate1 > 9, "Second window size is too large!" );
   }
   void estFracBitsUpdate(unsigned bin, uint64_t &b)
   {
@@ -129,7 +150,10 @@ public:
   static uint32_t estFracBitsTrm(unsigned bin) { return (bin ? 0x3bfbb : 0x0010c); }
   const BinFracBits &getFracBitsArray() const { return m_binFracBits[state()]; }
 public:
-  uint8_t state() const { return (m_state[0] + m_state[1]) >> 8; }
+  uint8_t state() const
+  {
+    return getState() >> 8;
+  }
   uint8_t mps() const { return state() >> 7; }
   uint8_t getLPS(unsigned range) const
   {
@@ -140,12 +164,26 @@ public:
   }
   static uint8_t  getRenormBitsLPS  ( unsigned LPS )                    { return    m_RenormTable_32  [LPS>>3]; }
   //static uint8_t  getRenormBitsRange( unsigned range )                  { return    1; }
-  uint16_t getState() const { return m_state[0] + m_state[1]; }
-  void     setState(uint16_t pState)
+  uint16_t getState() const
   {
-    m_state[0] = (pState >> 1) & MASK_0;
-    m_state[1] = (pState >> 1) & MASK_1;
+#if REAL_TARGET_AARCH64
+    const uint32_t fast = m_packed & packedFastMask;
+    const uint32_t slow = ( m_packed >> PROB_BITS_0 ) & packedSlowMask;
+    return ( fast << ( PROB_BITS - PROB_BITS_0 ) ) + ( slow << ( PROB_BITS - PROB_BITS_1 ) );
+#else
+    return m_state[0] + m_state[1];
+#endif
   }
+  void setState( uint16_t pState )
+  {
+#if REAL_TARGET_AARCH64
+    setProbabilities( pState >> 1, pState >> 1 );
+#else
+    m_state[0] = ( pState >> 1 ) & MASK_0;
+    m_state[1] = ( pState >> 1 ) & MASK_1;
+#endif
+  }
+
 public:
   uint64_t estFracExcessBits(const BinProbModel &r) const
   {
@@ -153,9 +191,27 @@ public:
     return ((512 - n) * r.estFracBits(0) + n * r.estFracBits(1) + 256) >> 9;
   }
 private:
+#if REAL_TARGET_AARCH64
+  // Keep a canonical representation for the raw-byte comparisons in the rate-table memo.
+  static constexpr unsigned packedRateShift = PROB_BITS_0 + PROB_BITS_1;
+  static_assert( packedRateShift + 8 == 32, "The estimates and rate must fill one word" );
+  static constexpr uint32_t packedFastMask = ( 1u << PROB_BITS_0 ) - 1;
+  static constexpr uint32_t packedSlowMask = ( 1u << PROB_BITS_1 ) - 1;
+  static constexpr uint32_t packedRateMask = 0xffu << packedRateShift;
+
+  void setProbabilities( uint32_t fast, uint32_t slow )
+  {
+    const uint32_t p0 = fast >> ( PROB_BITS - PROB_BITS_0 );
+    const uint32_t p1 = slow >> ( PROB_BITS - PROB_BITS_1 );
+    m_packed = ( m_packed & packedRateMask ) | ( p1 << PROB_BITS_0 ) | p0;
+  }
+
+  uint32_t m_packed;
+#else
   uint16_t m_state[2];
   uint8_t  m_rate;
   uint8_t  m_padding;   // named and set so that all six bytes are defined: RateEstimator::initCtx compares them
+#endif
 };
 
 

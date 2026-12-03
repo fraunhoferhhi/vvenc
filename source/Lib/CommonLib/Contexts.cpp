@@ -143,8 +143,12 @@ void BinProbModel::init( int qp, int initId )
   int inistate = ((slope   * (qp - 16)) >> 1) + offset;
   int state_clip = inistate < 1 ? 1 : inistate > 127 ? 127 : inistate;
   const int p1 = (state_clip << 8);
+#if REAL_TARGET_AARCH64
+  setProbabilities( p1, p1 );
+#else
   m_state[0]   = p1 & MASK_0;
   m_state[1]   = p1 & MASK_1;
+#endif
 }
 
 
