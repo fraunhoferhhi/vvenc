@@ -294,6 +294,17 @@ static inline int64x2_t pairwise_add_s64x2( const int64x2_t a, const int64x2_t b
 #endif
 }
 
+static inline uint16x8_t pairwise_max_u16x8( const uint16x8_t a, const uint16x8_t b )
+{
+#if REAL_TARGET_AARCH64
+  return vpmaxq_u16( a, b );
+#else
+  uint16x4_t lo = vpmax_u16( vget_low_u16( a ), vget_high_u16( a ) );
+  uint16x4_t hi = vpmax_u16( vget_low_u16( b ), vget_high_u16( b ) );
+  return vcombine_u16( lo, hi );
+#endif
+}
+
 // the largest of the four lanes of a
 static inline int32_t horizontal_max_s32x4( const int32x4_t a )
 {
