@@ -901,6 +901,29 @@ static inline int fracSearchStride( const int width )
   return width <= 8 ? 2 * width : width + 1;
 }
 
+#if defined( TARGET_SIMD_ARM ) && ENABLE_SIMD_OPT_DIST && REAL_TARGET_AARCH64
+static NO_INLINE uint32_t scoreVerticalHalfPelPair( const RdCost& rdCost, const Mv& base, const Distortion* distortion,
+                                                    Distortion* cost, Distortion incumbent )
+{
+  const uint32_t horizontalBits = rdCost.getBitsOfVectorHor( base.hor, 0 );
+  const uint32_t firstBits = horizontalBits + rdCost.getBitsOfVectorVer( base.ver + s_acMvRefineH[1].ver, 0 );
+  const uint32_t secondBits = horizontalBits + rdCost.getBitsOfVectorVer( base.ver + s_acMvRefineH[2].ver, 0 );
+  cost[1] = distortion[0] + rdCost.getCost( firstBits );
+  cost[2] = distortion[1] + rdCost.getCost( secondBits );
+  uint32_t winner = 0;
+  if( cost[1] < incumbent )
+  {
+    incumbent = cost[1];
+    winner = 1;
+  }
+  if( cost[2] < incumbent )
+  {
+    winner = 2;
+  }
+  return winner;
+}
+#endif
+
 Distortion InterSearch::xPatternRefinement( const CPelBuf* pcPatternKey,
                                             Mv baseRefMv,
                                             int iFrac, Mv& rcMvFrac,
@@ -976,6 +999,30 @@ Distortion InterSearch::xPatternRefinement( const CPelBuf* pcPatternKey,
         {
           // vertical-only position: filtered straight from the reference (isFirst), see xFilterVerFromReference
           dstPtr = m_filteredBlock[ 2 ][ 0 ][ 0 ];
+#if defined( TARGET_SIMD_ARM ) && ENABLE_SIMD_OPT_DIST && REAL_TARGET_AARCH64
+          if( width == 8 && height == 8 && reduceTap == 2 && !useAltHpelIf && baseRefMv.hor == 0 &&
+              baseRefMv.ver == 0 && !s_skipQpelPosition[patternId][2] )
+          {
+            const auto kernel = m_pcRdCost->m_verticalHalfPelHad8x8;
+            Distortion verticalCosts[2];
+            if( kernel && kernel( m_cDistParam, pattern->buf, srcStride, dstPtr, dstStride, verticalCosts ) )
+            {
+              const uint32_t winner =
+                  scoreVerticalHalfPelPair( *m_pcRdCost, rcMvFrac, verticalCosts, distH, uiDistBest );
+              if( winner != 0 )
+              {
+                uiDistBest = distH[winner];
+                uiDirecBest = winner;
+                bestDistNoMv = verticalCosts[winner - 1];
+                m_cDistParam.maximumDistortionForEarlyExit = uiDistBest;
+              }
+              m_cDistParam.cur.buf = dstPtr + iRefStride;
+              m_cDistParam.cur.stride = iRefStride;
+              i = 2;
+              continue;
+            }
+          }
+#endif
           xFilterVerFromReference( pattern, -1, dstPtr, dstStride, height + 1, 2, useAltHpelIf );
         }
         else if( 3 == i )
