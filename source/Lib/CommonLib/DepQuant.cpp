@@ -660,20 +660,26 @@ namespace DQIntern
 
   void RateEstimator::xSetGtxFlagBits( const FracBitsAccess& fracBitsAccess, ChannelType chType, RateTables& tables )
   {
-    const CtxSet&   ctxSetPar   = Ctx::ParFlag [     chType ];
-    const CtxSet&   ctxSetGt1   = Ctx::GtxFlag [ 2 + chType ];
-    const CtxSet&   ctxSetGt2   = Ctx::GtxFlag [     chType ];
-    const unsigned  numCtx      = ( chType == CH_L ? 21 : 11 );
-    for( unsigned ctxId = 0; ctxId < numCtx; ctxId++ )
+    const CtxSet& ctxSetPar = Ctx::ParFlag[chType];
+    const CtxSet& ctxSetGt1 = Ctx::GtxFlag[2 + chType];
+    const CtxSet& ctxSetGt2 = Ctx::GtxFlag[chType];
+    const unsigned numCtx = chType == CH_L ? 21 : 11;
+    CHECKD( numCtx > ctxSetPar.Size || numCtx > ctxSetGt1.Size || numCtx > ctxSetGt2.Size,
+            "Greater-than context set is shorter than its cost table" );
+
+    const BinProbModel* parModels = &fracBitsAccess[ctxSetPar.Offset];
+    const BinProbModel* gt1Models = &fracBitsAccess[ctxSetGt1.Offset];
+    const BinProbModel* gt2Models = &fracBitsAccess[ctxSetGt2.Offset];
+    for( unsigned ctxId = 0; ctxId < numCtx; ++ctxId )
     {
-      BinFracBits     fbPar = fracBitsAccess.getFracBitsArray( ctxSetPar( ctxId ) );
-      BinFracBits     fbGt1 = fracBitsAccess.getFracBitsArray( ctxSetGt1( ctxId ) );
-      BinFracBits     fbGt2 = fracBitsAccess.getFracBitsArray( ctxSetGt2( ctxId ) );
-      CoeffFracBits&  cb    = tables.gtx[ ctxId ];
-      int32_t         par0  = (1<<SCALE_BITS) + int32_t(fbPar.intBits[0]);
-      int32_t         par1  = (1<<SCALE_BITS) + int32_t(fbPar.intBits[1]);
+      const BinFracBits fbPar = parModels[ctxId].getFracBitsArray();
+      const BinFracBits fbGt1 = gt1Models[ctxId].getFracBitsArray();
+      const BinFracBits fbGt2 = gt2Models[ctxId].getFracBitsArray();
+      CoeffFracBits& cb = tables.gtx[ctxId];
+      const int32_t par0 = ( 1 << SCALE_BITS ) + int32_t( fbPar.intBits[0] );
+      const int32_t par1 = ( 1 << SCALE_BITS ) + int32_t( fbPar.intBits[1] );
       cb.bits[0] = 0;
-      cb.bits[1] = fbGt1.intBits[0] + (1 << SCALE_BITS);
+      cb.bits[1] = fbGt1.intBits[0] + ( 1 << SCALE_BITS );
       cb.bits[2] = fbGt1.intBits[1] + par0 + fbGt2.intBits[0];
       cb.bits[3] = fbGt1.intBits[1] + par1 + fbGt2.intBits[0];
       cb.bits[4] = fbGt1.intBits[1] + par0 + fbGt2.intBits[1];
