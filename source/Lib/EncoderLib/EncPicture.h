@@ -57,6 +57,7 @@ POSSIBILITY OF SUCH DAMAGE.
 namespace vvenc {
 
 class EncGOP;
+class QmTableStore;
 
 // ---------------------------------------------------------------------------------------------------------------------
 
@@ -93,6 +94,7 @@ class EncPicture
                                   RateCtrl& rateCtrl,
                                   NoMallocThreadPool* threadPool,
                                   ThreadRsrcPool& threadRsrc,
+                                  QmTableStore& qmTableStore,
                                   std::function<void( Picture& )> apsReady );
     void compressPicture        ( Picture& pic, EncGOP& gopEncoder );
     void finalizeReference      ( Picture& pic );   // first: what the referencing pictures read (then isReconstructed)

@@ -44,6 +44,15 @@ POSSIBILITY OF SUCH DAMAGE.
     \brief    transform and quantization class
 */
 
+// Portions of this file are ported from SVT-AV1-HDR (https://github.com/juliobbv-p/SVT-AV1-HDR, as carried in
+// https://github.com/Uranite/svt-av1-tritium at 6ae295f8) and SVT-AV1-Essential
+// (https://github.com/nekotrix/SVT-AV1-Essential at 9f7ebdc); the comments name the source file and lines of each
+// part. The notices of those files:
+//   full_loop.c: Copyright(c) 2019 Intel Corporation; Copyright (c) 2016, Alliance for Open Media. All rights reserved
+// subject to the terms of the BSD 3-Clause Clear License (https://www.aomedia.org/license; the conditions and
+// disclaimer of this file's licence above) and the Alliance for Open Media Patent License 1.0
+// (https://www.aomedia.org/license/patent-license).
+
 #include "QuantRDOQ.h"
 #include "UnitTools.h"
 #include "ContextModelling.h"
@@ -393,6 +402,15 @@ void QuantRDOQ::setFlatScalingList(const int maxLog2TrDynamicRange[MAX_NUM_CH], 
   }
 }
 
+// the tune's quantization matrices: the tables of the quantizer that owns the picture's scaling lists
+void QuantRDOQ::adoptScalingListsOf( const Quant* owner )
+{
+  const QuantRDOQ* rdoq = dynamic_cast<const QuantRDOQ*>( owner );
+  CHECK( !rdoq, "The RDOQ cast must be successfull!" );
+  Quant::adoptScalingListsOf( owner );
+  xInitScalingList( rdoq );
+}
+
 /** initialization process of scaling list array
  */
 void QuantRDOQ::xInitScalingList( const QuantRDOQ* other )
@@ -449,7 +467,245 @@ void QuantRDOQ::xDestroyScalingList()
 }
 
 
+// ---------------------------------------------------------------------------------------------------------------------
+// The tunes' rules (PsyTune.h): the quantization of a transform block in SVT-AV1-HDR's film-grain tune
+// (svt_aom_quantize_inv_quantize, full_loop.c 2016-2222), on the quantizers without dependent
+// quantization, which like AV1's quantize every coefficient on its own
+// ---------------------------------------------------------------------------------------------------------------------
+
+// the light rule's rate weight for chroma (full_loop.c 1285-1287: rweight 10 of 100)
+static const double LIGHT_RDOQ_RATE_WEIGHT = 0.1;
+// AV1 and VVC keep at most 32 coefficients along a side of a transform block
+static constexpr int MAX_CODED_SIDE = JVET_C0024_ZERO_OUT_TH;
+
+// noise normalization (full_loop.c 1888-1925): the least sixteenths of a quantizer step by which raising a level
+// has to bring it nearer its coefficient
+static int noiseNormThreshold16( int strength )
+{
+  switch( strength )
+  {
+  case 1:  return 9;
+  case 2:  return 8;
+  case 3:  return 6;
+  default: return 4;
+  }
+}
+
+// The quantizer of a transform block: level = ( | coefficient | x scale + rounding ) >> shift, a level worth 1 << shift
+struct QuantRDOQ::QuantScale
+{
+  const int* scaleOfPos;   // with a scaling list: per coefficient; else nullptr
+  int        scale;        // without one
+  int        shift;
+  int        numScanPos;   // the scan positions that can hold a level (the 32 x 32 low frequencies; 8 or 16 with LFNST)
+  int        regionWidth;  // the region of those positions' whole coefficient groups (4 x 4 with LFNST)
+  int        regionHeight;
+  TCoeff     maxLevel;     // the largest level magnitude
+
+  int     scaleAt( int blkPos )               const { return scaleOfPos ? scaleOfPos[blkPos] : scale; }
+  int64_t scaled ( TCoeff coeff, int blkPos ) const { return int64_t( abs( coeff ) ) * scaleAt( blkPos ); }
+  // the level nearest the coefficient, a tie going to the higher one
+  int64_t nearestLevel( TCoeff coeff, int blkPos ) const { return ( scaled( coeff, blkPos ) + ( int64_t( 1 ) << ( shift - 1 ) ) ) >> shift; }
+
+  QuantScale( QuantRDOQ& quant, const TransformUnit& tu, const ComponentID compID, const QpParam& cQP )
+  {
+    const CompArea& rect       = tu.blocks[compID];
+    const SPS&      sps        = *tu.cs->sps;
+    const bool      sqrt2Scale = TU::needsSqrt2Scale( tu, compID );
+    const bool      lfnst      = tu.cu->lfnstIdx > 0 && ( CU::isSepTree( *tu.cu ) ? true : isLuma( compID ) );
+    const bool      useList    = quant.getUseScalingList( rect.width, rect.height, false, lfnst );
+    const int       trShift    = getTransformShift( sps.bitDepths[toChannelType( compID )], rect.size(), sps.getMaxLog2TrDynamicRange() );
+    scale      = g_quantScales[sqrt2Scale ? 1 : 0][cQP.rem( false )];
+    scaleOfPos = useList ? quant.getQuantCoeff( getScalingListType( tu.cu->predMode, compID ), cQP.rem( false ), Log2( rect.width ), Log2( rect.height ) ) : nullptr;
+    shift      = QUANT_SHIFT + cQP.per( false ) + trShift - ( sqrt2Scale ? 1 : 0 );
+    const bool smallBlock = ( rect.width == 4 && rect.height == 4 ) || ( rect.width == 8 && rect.height == 8 );
+    regionWidth  = lfnst ? 4 : std::min<int>( rect.width, MAX_CODED_SIDE );
+    regionHeight = lfnst ? 4 : std::min<int>( rect.height, MAX_CODED_SIDE );
+    numScanPos   = lfnst ? ( smallBlock ? 8 : 16 ) : regionWidth * regionHeight;
+    maxLevel     = ( 1 << sps.getMaxLog2TrDynamicRange() ) - 1;
+  }
+};
+
+// The levels of nearest rounding (QuantScale::nearestLevel, clipped to maxLevel) of the scan positions below
+// numScanPos, in level (the block's raster; only the region's rows and columns are written, and its positions from
+// numScanPos on get 0). Returns the sum of the level magnitudes.
+TCoeff QuantRDOQ::xNearestLevels( const QuantScale& quantScale, const CoeffCodingContext& cctx, const CCoeffBuf& pSrc, TCoeffSig* level )
+{
+  CHECKD( pSrc.stride != pSrc.width, "coefficients and levels share the block's raster" );
+  TCoeff absSum = xQuantNearest( pSrc.buf, quantScale.scaleOfPos, quantScale.scale, pSrc.stride, quantScale.regionWidth,
+                                 quantScale.regionHeight, quantScale.shift, quantScale.maxLevel, level );
+  // LFNST with 8 coefficients: the second half of the 4 x 4 region's scan holds none
+  for( int scanPos = quantScale.numScanPos; scanPos < quantScale.regionWidth * quantScale.regionHeight; scanPos++ )
+  {
+    TCoeffSig& lev = level[cctx.blockPos( scanPos )];
+    absSum -= abs( lev );
+    lev     = 0;
+  }
+  return absSum;
+}
+
+bool QuantRDOQ::xLevelToolsQuantize( const TransformUnit& tu, const ComponentID compID ) const
+{
+  const Slice& slice = *tu.cs->slice;
+  return !slice.depQuantEnabled && !slice.signDataHidingEnabled && tu.mtsIdx[compID] != MTS_SKIP;
+}
+
+// Sharp-tx (SVT-AV1-HDR full_loop.c 1268-1293, sharp_tx 1 with delta QP present, luma only). SVT-AV1-HDR's RDOQ
+// starts from levels rounded to nearest (quantize_fp: round 64 / 128, 2071-2092) and may only lower a level.
+// Sharp-tx runs it with a rate weight of 0 (rdmult = ( 0 + 2 ) >> 2 = 0) and without the tests that trim the end of
+// the block or drop the block (927-935, 1174-1185): it lowers a level only where the lower one is strictly nearer
+// the coefficient, and nearest rounding leaves no such level. So the luma levels are those of nearest rounding, a
+// tie going to the higher level.
+void QuantRDOQ::xQuantByDistortion( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP )
+{
+  const QuantScale      quantScale( *this, tu, compID, cQP );
+  const CoeffCodingContext cctx( tu, compID, false );
+  CoeffSigBuf              levels     = tu.getCoeffs( compID );
+  const int                regionSize = quantScale.regionWidth * quantScale.regionHeight;
+
+  if( regionSize < levels.area() )
+  {
+    levels.memset( 0 );
+  }
+  uiAbsSum           = xNearestLevels( quantScale, cctx, pSrc, levels.buf );
+  tu.lastPos[compID] = uiAbsSum ? xLastLevelScanPos( levels.buf, levels.stride, cctx.scan(), regionSize, cctx.log2CGWidth(), cctx.log2CGHeight() ) : -1;
+}
+
+// SVT-AV1-HDR's test for light RDOQ (full_loop.c 2158-2170), on the levels of nearest rounding as there: the DC level
+// within +-1 and the last level in the first sixteenth of the scan, or the DC level within +-4 and nothing after it.
+bool QuantRDOQ::xIsNearFlatChroma( const TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, const QpParam& cQP )
+{
+  const QuantScale      quantScale( *this, tu, compID, cQP );
+  const CoeffCodingContext cctx( tu, compID, false );
+  const CompArea&          rect       = tu.blocks[compID];
+  const int                numCoeffs  = std::min<int>( rect.width, MAX_CODED_SIDE ) * std::min<int>( rect.height, MAX_CODED_SIDE );
+  const int                regionSize = quantScale.regionWidth * quantScale.regionHeight;
+
+  TCoeffSig levels[MAX_TB_SIZEY * MAX_CODED_SIDE];   // the region's rows at the block's stride
+  xNearestLevels( quantScale, cctx, pSrc, levels );
+  const int numToLast = xLastLevelScanPos( levels, rect.width, cctx.scan(), regionSize, cctx.log2CGWidth(), cctx.log2CGHeight() ) + 1;   // AV1's eob
+  const int dcLevel   = abs( levels[0] );
+  return numToLast > 0 && ( ( dcLevel <= 1 && numToLast <= numCoeffs / 16 ) || ( dcLevel <= 4 && numToLast <= 1 ) );
+}
+
+// Noise normalization (SVT-AV1-HDR svt_av1_perform_noise_normalization, full_loop.c 1888-1998; luma blocks other than
+// 4x4 that hold a level). In a block with levels beyond the DC, one AC level that was rounded down is raised by 1 where
+// the raised level is at least threshold / 16 of a quantizer step nearer the coefficient than a full step away: the
+// last such level in scan order. In a block with only a DC level, one zeroed AC coefficient of the first sixteenth of
+// the scan is given a level of 1 by the same test: the one the level lands nearest. SVT-AV1-HDR measures on its
+// dequantized integers; here on | coefficient | x scale, where a level is worth 1 << shift.
+// SVT-AV1-HDR runs it in its final encode pass only, after the mode decision; VVenC quantizes once, so the levels the
+// decisions see are the normalized ones.
+void QuantRDOQ::xNormalizeNoise( TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP )
+{
+  const CompArea& rect = tu.blocks[compID];
+  if( rect.width == 4 && rect.height == 4 )
+  {
+    return;
+  }
+  const QuantScale      quantScale( *this, tu, compID, cQP );
+  const CoeffCodingContext cctx( tu, compID, false );
+  CoeffSigBuf              levels      = tu.getCoeffs( compID );
+  const int                numToLast   = tu.lastPos[compID] + 1;   // AV1's eob
+  const int                threshold16 = noiseNormThreshold16( m_levelTools.noiseNorm );
+  const int64_t            step        = int64_t( 1 ) << quantScale.shift;
+  // how far the level above absLevel is from the coefficient, and whether raising to it passes SVT-AV1-HDR's test
+  const auto gapToRaisedLevel = [&]( int blkPos, int64_t absLevel )
+  {
+    return std::abs( ( ( absLevel + 1 ) << quantScale.shift ) - quantScale.scaled( pSrc.buf[blkPos], blkPos ) );
+  };
+  const auto passes = [&]( int64_t gap ) { return ( ( step - gap ) * 16 ) / step >= threshold16; };
+
+  int bestScanPos = -1;
+  if( numToLast > 1 )
+  {
+    // The test on a level L rounded down: with u = scaled - ( L << shift ) > 0, the coefficient's lead over L, the raised
+    // level is gap = | step - u | away, and passes( gap ) <=> 16 ( step - gap ) >= threshold16 step (step is a power of
+    // two and threshold16 > 0, so the division's truncation changes nothing) <=> 16 u lies between threshold16 and
+    // 32 - threshold16 steps, which also implies u > 0. xRaisableLevels marks those levels; the last one in scan order
+    // beyond the DC wins. The levels of positions after numToLast are 0, so the test covers the coefficient groups up to
+    // the last level's, whose positions lie in the first ( x + y + 1 ) groups of each direction, ( x, y ) being that
+    // group's place in groups: the scan takes the groups by diagonals.
+    const int log2CGWidth  = cctx.log2CGWidth();
+    const int log2CGHeight = cctx.log2CGHeight();
+    int maskWidth  = quantScale.regionWidth;
+    int maskHeight = quantScale.regionHeight;
+    int numScanPos = numToLast;
+    if( log2CGWidth == 2 && log2CGHeight == 2 )
+    {
+      const int          lastGroupStart = ( numToLast - 1 ) & ~15;
+      const ScanElement& groupStart     = cctx.scan()[lastGroupStart];
+      const int          groupDiagonal  = ( groupStart.x >> 2 ) + ( groupStart.y >> 2 );
+      maskWidth  = std::min( maskWidth, ( groupDiagonal + 1 ) << 2 );
+      maskHeight = std::min( maskHeight, ( groupDiagonal + 1 ) << 2 );
+      numScanPos = lastGroupStart + 16;
+    }
+    TCoeffSig raisable[MAX_TB_SIZEY * MAX_CODED_SIDE];   // the region's rows at the block's stride
+    xRaisableLevels( pSrc.buf, quantScale.scaleOfPos, quantScale.scale, levels.buf, rect.width, maskWidth, maskHeight,
+                     quantScale.shift, threshold16, raisable );
+    raisable[0] = 0;   // not the DC
+    bestScanPos = xLastLevelScanPos( raisable, rect.width, cctx.scan(), numScanPos, log2CGWidth, log2CGHeight );
+  }
+  else if( numToLast == 1 )
+  {
+    const int numCoeffs = std::min<int>( rect.width, MAX_CODED_SIDE ) * std::min<int>( rect.height, MAX_CODED_SIDE );
+    double    bestGap   = std::numeric_limits<double>::max();   // in coefficient units, as SVT-AV1-HDR compares it
+    for( int scanPos = 1; scanPos < std::min( numCoeffs / 16, quantScale.numScanPos ); scanPos++ )
+    {
+      const int blkPos = cctx.blockPos( scanPos );
+      if( levels.buf[blkPos] == 0 && pSrc.buf[blkPos] != 0 )
+      {
+        const int64_t gap        = gapToRaisedLevel( blkPos, 0 );
+        const double  gapInCoeff = double( gap ) / quantScale.scaleAt( blkPos );
+        if( passes( gap ) && gapInCoeff < bestGap )
+        {
+          bestGap     = gapInCoeff;
+          bestScanPos = scanPos;
+        }
+      }
+    }
+  }
+  if( bestScanPos > 0 )
+  {
+    const int blkPos = cctx.blockPos( bestScanPos );
+    levels.buf[blkPos] = TCoeffSig( levels.buf[blkPos] + ( pSrc.buf[blkPos] < 0 ? -1 : 1 ) );
+    uiAbsSum          += 1;
+    tu.lastPos[compID] = std::max<int>( tu.lastPos[compID], bestScanPos );
+  }
+}
+
 void QuantRDOQ::quant(TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP, const Ctx& ctx)
+{
+  if( !m_levelTools.changeLevels() || !xLevelToolsQuantize( tu, compID ) )
+  {
+    xQuantRdoqOrPlain( tu, compID, pSrc, uiAbsSum, cQP, ctx );
+    return;
+  }
+  // the tunes' rules
+  if( m_levelTools.sharpTx && isLuma( compID ) )
+  {
+    xQuantByDistortion( tu, compID, pSrc, uiAbsSum, cQP );
+  }
+  else
+  {
+    // Chroma keeps its RDOQ. Light RDOQ (light_rdoq 1; full_loop.c 2158-2175, 1285-1287): a rate weight of 10 % for a
+    // chroma block that is nearly flat before the rate-distortion pass. SVT-AV1-HDR applies it in its final encode pass
+    // only; VVenC quantizes once, so every chroma quantization takes it.
+    const double lambda = m_dLambda;
+    if( m_levelTools.lightChromaRdoq && isChroma( compID ) && xIsNearFlatChroma( tu, compID, pSrc, cQP ) )
+    {
+      m_dLambda = lambda * LIGHT_RDOQ_RATE_WEIGHT;
+    }
+    xQuantRdoqOrPlain( tu, compID, pSrc, uiAbsSum, cQP, ctx );
+    m_dLambda = lambda;
+  }
+  if( m_levelTools.noiseNorm > 0 && isLuma( compID ) && uiAbsSum > 0 )
+  {
+    xNormalizeNoise( tu, compID, pSrc, uiAbsSum, cQP );
+  }
+}
+
+void QuantRDOQ::xQuantRdoqOrPlain(TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP, const Ctx& ctx)
 {
   const CompArea& rect       = tu.blocks[compID];
   const uint32_t uiWidth     = rect.width;

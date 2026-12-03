@@ -71,6 +71,7 @@ void EncPicture::init( const VVEncCfg& encCfg,
                        RateCtrl& rateCtrl,
                        NoMallocThreadPool* threadPool,
                        ThreadRsrcPool& threadRsrc,
+                       QmTableStore& qmTableStore,
                        std::function<void( Picture& )> apsReady )
 {
   m_pcEncCfg = &encCfg;
@@ -78,7 +79,7 @@ void EncPicture::init( const VVEncCfg& encCfg,
   if( encCfg.m_alf || encCfg.m_ccalf )
     m_ALF       .init( encCfg, pps, m_CABACEstimator, m_CtxCache, threadPool );
 
-  m_SliceEncoder.init( encCfg, sps, pps, globalCtuQpVector, m_LoopFilter, m_ALF, rateCtrl, threadPool, threadRsrc, &m_ctuTasksDoneCounter );
+  m_SliceEncoder.init( encCfg, sps, pps, globalCtuQpVector, m_LoopFilter, m_ALF, rateCtrl, threadPool, threadRsrc, qmTableStore, &m_ctuTasksDoneCounter );
   m_pcRateCtrl = &rateCtrl;
 
   // With IFP, the pictures that predict their ALF APSs from this one need its APSs, which are final once the ALF and
@@ -167,6 +168,16 @@ void EncPicture::finalizePicture( Picture& pic )
 {
   PROFILER_SCOPE_TOP_LEVEL_EXT( 1, g_timeProfiler, P_TOP_LEVEL, pic.cs );
   const Slice* slice = pic.slices[0];
+
+  // the AC bias's tables of the source are read by the picture's CTU tasks only: give their memory back now (about
+  // 1.5 MB for a 1080p picture) rather than keep it for as long as the picture stays in the encoder as a reference
+  for( auto& compTables : pic.orgAcEnergy )
+  {
+    for( auto& table : compTables )
+    {
+      std::vector<int32_t>().swap( table );
+    }
+  }
 
   // write picture
   DTRACE_UPDATE( g_trace_ctx, std::make_pair( "bsfinal", 1 ) );

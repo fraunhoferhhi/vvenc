@@ -1062,6 +1062,21 @@ void EncModeCtrl::beforeSplit( Partitioner& partitioner )
 }
 
 
+// Film's single-reference and smoothing-filter factors: the factor on the cost of a CU of a noisy picture,
+// Essential's uni_psy_bias for a single-reference candidate (md_process.c 29-33, mode_decision.c 3976-3980)
+// times its ifs_smooth_bias for the smooth interpolation filter, here the half-sample filter
+// (enc_inter_prediction.c 2113-2116, 2207-2211)
+static double noisyCostFactor( const CodingUnit& cu, const Picture& pic )
+{
+  if( !CU::isInter( cu ) )
+  {
+    return 1.0;
+  }
+  const int uniPredBias = !cu.geo && cu.interDir != 3 ? pic.uniPredBias : 100;
+  const int smoothBias  = cu.imv == IMV_HPEL ? pic.smoothFilterBias : 100;
+  return uniPredBias * smoothBias / 10000.0;
+}
+
 bool EncModeCtrl::useModeResult( const EncTestMode& encTestmode, CodingStructure*& tempCS, Partitioner& partitioner, const bool useEDO )
 {
   ComprCUCtx& cuECtx = m_ComprCUCtxList.back();
@@ -1145,8 +1160,26 @@ bool EncModeCtrl::useModeResult( const EncTestMode& encTestmode, CodingStructure
                     cuECtx.doMoreSplits--;
   }
 
-  // for now just a simple decision based on RD-cost or choose tempCS if bestCS is not yet coded
-  if( tempCS->cost != MAX_DOUBLE && ( !cuECtx.bestCS || ( ( tempCS->cost + ( useEDO ? tempCS->costDbOffset : 0 ) ) < ( cuECtx.bestCS->cost + ( useEDO ? cuECtx.bestCS->costDbOffset : 0 ) ) ) ) )
+  // On a noisy picture of the tune the modes of one CU compete with Essential's cost factors; the stored costs stay
+  // true (Essential recomputes the winner's cost, mode_decision.c 3990-3993), so no split decision sees the factors.
+  const Picture& pic       = *tempCS->picture;
+  const bool     noisyBiased = ( pic.uniPredBias != 100 || pic.smoothFilterBias != 100 ) && cuECtx.bestCS
+                             && !isModeSplit( encTestmode ) && !isModeSplit( cuECtx.bestMode )
+                             && tempCS->cus.size() == 1 && cuECtx.bestCS->cus.size() == 1;
+  bool better;
+  if( noisyBiased )
+  {
+    const double tempCost = ( tempCS->cost + ( useEDO ? tempCS->costDbOffset : 0 ) ) * noisyCostFactor( *tempCS->cus[0], pic );
+    const double bestCost = ( cuECtx.bestCS->cost + ( useEDO ? cuECtx.bestCS->costDbOffset : 0 ) ) * noisyCostFactor( *cuECtx.bestCS->cus[0], pic );
+    better = tempCS->cost != MAX_DOUBLE && tempCost < bestCost;
+  }
+  else
+  {
+    // for now just a simple decision based on RD-cost or choose tempCS if bestCS is not yet coded
+    better = tempCS->cost != MAX_DOUBLE && ( !cuECtx.bestCS || ( ( tempCS->cost + ( useEDO ? tempCS->costDbOffset : 0 ) ) < ( cuECtx.bestCS->cost + ( useEDO ? cuECtx.bestCS->costDbOffset : 0 ) ) ) );
+  }
+
+  if( better )
   {
     cuECtx.bestCS   = tempCS;
     cuECtx.bestCU   = tempCS->cus[0];
