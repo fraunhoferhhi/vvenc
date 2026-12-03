@@ -54,6 +54,8 @@ namespace vvenc
 
 #if ENABLE_SIMD_OPT_DIST && defined( TARGET_SIMD_ARM )
 
+void selectIntraSquareHAD2SAD_neon( DistParam& params );
+
 template<int width>
 Distortion xGetHADs_neon( const DistParam& rcDtParam );
 

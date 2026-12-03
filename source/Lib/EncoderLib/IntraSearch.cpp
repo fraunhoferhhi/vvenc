@@ -53,6 +53,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/UnitTools.h"
 #include "CommonLib/dtrace_next.h"
 #include "CommonLib/dtrace_buffer.h"
+#if ENABLE_SIMD_OPT_DIST && defined( TARGET_SIMD_ARM )
+#include "CommonLib/arm/neon/RdCost_neon.h"
+#endif
 #include <math.h>
 #include "vvenc/vvencCfg.h"
 
@@ -254,6 +257,10 @@ void IntraSearch::xEstimateLumaRdModeList(int& numModesForFullRD,
   PelBuf piPred  = m_SortedPelUnitBufs->getTestBuf(COMP_Y);
 
   DistParam distParam    = m_pcRdCost->setDistParam( piOrg, piPred, sps.bitDepths[ CH_L ], DF_HAD_2SAD); // Use HAD (SATD) cost
+
+#if ENABLE_SIMD_OPT_DIST && defined( TARGET_SIMD_ARM )
+  selectIntraSquareHAD2SAD_neon( distParam );
+#endif
 
   const int numHadCand = (testMip ? 2 : 1) * 3;
 

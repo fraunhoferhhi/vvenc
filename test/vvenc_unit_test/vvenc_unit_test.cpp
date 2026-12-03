@@ -69,6 +69,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/IntraPrediction.h"
 #include "CommonLib/MCTF.h"
 #include "CommonLib/RdCost.h"
+#if ENABLE_SIMD_OPT_DIST && defined( TARGET_SIMD_ARM )
+#include "CommonLib/arm/neon/RdCost_neon.h"
+#endif
 #include "CommonLib/SampleAdaptiveOffset.h"
 #include "CommonLib/TrQuant.h"
 #include "CommonLib/TrQuant_EMT.h"
@@ -4392,6 +4395,105 @@ static bool check_bvBitsLineIBC( RdCost* ref, RdCost* opt, unsigned num_cases )
   return true;
 }
 
+#if ENABLE_SIMD_OPT_DIST && defined( TARGET_SIMD_ARM )
+static bool check_HAD2SAD( RdCost& ref, RdCost& opt )
+{
+  constexpr int sizes[] = { 2, 4, 8, 16, 32, 64, 128 };
+  const auto had = ref.m_afpDistortFunc[0][DF_HAD];
+  const auto combined = opt.m_afpDistortFunc[0][DF_HAD_2SAD];
+  for( const int width : sizes )
+  {
+    for( const int height : sizes )
+    {
+      const int orgStride = width + 7;
+      const int curStride = width + 13;
+      std::vector<Pel> org( orgStride * height + 2, -12345 );
+      std::vector<Pel> cur( curStride * height + 4, -23456 );
+      for( const int bitDepth : { 8, 10 } )
+      {
+        const int maxSample = ( 1 << bitDepth ) - 1;
+        InputGenerator<Pel> samples{ static_cast<unsigned>( bitDepth ), false };
+        for( int pattern = 0; pattern < 5; ++pattern )
+        {
+          for( int y = 0; y < height; ++y )
+          {
+            for( int x = 0; x < width; ++x )
+            {
+              Pel orgSample = samples();
+              Pel curSample = samples();
+              if( pattern == 0 )
+              {
+                curSample = orgSample;
+              }
+              else if( pattern == 1 )
+              {
+                orgSample = static_cast<Pel>( maxSample );
+                curSample = 0;
+              }
+              else if( pattern == 2 )
+              {
+                orgSample = 0;
+                curSample = static_cast<Pel>( maxSample );
+              }
+              else if( pattern == 3 )
+              {
+                curSample = orgSample;
+                if( x == width / 2 && y == height / 2 )
+                {
+                  orgSample = static_cast<Pel>( maxSample );
+                  curSample = 0;
+                }
+              }
+              org[1 + y * orgStride + x] = orgSample;
+              cur[3 + y * curStride + x] = curSample;
+            }
+          }
+          DistParam params;
+          params.org = CPelBuf( org.data() + 1, orgStride, width, height );
+          params.cur = CPelBuf( cur.data() + 3, curStride, width, height );
+          params.bitDepth = bitDepth;
+          const Distortion expectedHad = had( params );
+          for( int subShift : { 0, 1 } )
+          {
+            params.subShift = subShift;
+            for( Distortion threshold : { Distortion{ 7 }, MAX_DISTORTION } )
+            {
+              params.maximumDistortionForEarlyExit = threshold;
+              DistParam sadParams = params;
+              if( width >= 4 )
+              {
+                // The original NEON SAD uses its threshold only in the scalar, narrow-width route.
+                sadParams.maximumDistortionForEarlyExit = MAX_DISTORTION;
+              }
+              const Distortion expected = std::min( expectedHad, 2 * RdCost::xGetSAD( sadParams ) );
+#if ENABLE_MEASURE_SEARCH_SPACE
+              params.xDistFunc = combined;
+#else
+              params.distFunc = combined;
+#endif
+              selectIntraSquareHAD2SAD_neon( params );
+#if ENABLE_MEASURE_SEARCH_SPACE
+              const Distortion actual = params.xDistFunc( params );
+#else
+              const Distortion actual = params.distFunc( params );
+#endif
+              if( actual != expected )
+              {
+                std::fprintf( stderr, "HAD_2SAD %dx%d bd=%d pattern=%d sub=%d threshold=%llu: %llu vs %llu\n", width,
+                              height, bitDepth, pattern, subShift, static_cast<unsigned long long>( threshold ),
+                              static_cast<unsigned long long>( actual ), static_cast<unsigned long long>( expected ) );
+                return false;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+#endif
+
 static bool test_RdCost()
 {
   RdCost ref;
@@ -4402,6 +4504,9 @@ static bool test_RdCost()
   unsigned num_cases = NUM_CASES;
   bool passed = true;
   passed = check_bvBitsLineIBC( &ref, &opt, 10 * num_cases ) && passed;
+#if ENABLE_SIMD_OPT_DIST && defined( TARGET_SIMD_ARM )
+  passed = check_HAD2SAD( ref, opt ) && passed;
+#endif
   std::array<int, 8> widths = { 1, 2, 4, 8, 16, 32, 64, 128 };
   std::array<int, 7> heights = { 2, 4, 8, 16, 32, 64, 128 };
 

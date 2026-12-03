@@ -261,19 +261,26 @@ Distortion xCalcHAD16x16_fast_neon( const Pel* piOrg, const Pel* piCur, const pt
   return sad << 2;
 }
 
-Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t iStrideOrg,
-                             const ptrdiff_t iStrideCur )
+template <bool accumulateSad>
+static Distortion calcHAD8x8_neon( const Pel* orgBuf, const Pel* curBuf, ptrdiff_t orgStride, ptrdiff_t curStride,
+                                   uint32x4_t* sadSum )
 {
-  int16x8_t m1[8], m2[8];
-  int32x4_t m3[8];
-  for( int i = 0; i < 8; i++ )
+  int16x8_t m2[8];
+  for( int i = 0; i < 8; ++i )
   {
-    const int16x8_t org = vld1q_s16( piOrg + iStrideOrg * i );
-    const int16x8_t cur = vld1q_s16( piCur + iStrideCur * i );
-    m2[i] = vsubq_s16( org, cur ); // 12-bit
+    const int16x8_t org = vld1q_s16( orgBuf + orgStride * i );
+    const int16x8_t cur = vld1q_s16( curBuf + curStride * i );
+    const int16x8_t residual = vsubq_s16( org, cur );
+    m2[i] = residual;
+    if( accumulateSad )
+    {
+      const uint16x8_t absolute = vreinterpretq_u16_s16( vabsq_s16( residual ) );
+      *sadSum = vpadalq_u16( *sadSum, absolute );
+    }
   }
 
   // Vertical Hadamard.
+  int16x8_t m1[8];
   m1[0] = vaddq_s16( m2[0], m2[4] );
   m1[1] = vaddq_s16( m2[1], m2[5] );
   m1[2] = vaddq_s16( m2[2], m2[6] );
@@ -314,6 +321,7 @@ Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t
   m2[7] = vtrnq_s16( m1[6], m1[7] ).val[1];
 
   // First horizontal butterfly.
+  int32x4_t m3[8];
   m3[0] = vreinterpretq_s32_s16( vaddq_s16( m2[0], m2[1] ) );
   m3[1] = vreinterpretq_s32_s16( vsubq_s16( m2[0], m2[1] ) );
   m3[2] = vreinterpretq_s32_s16( vaddq_s16( m2[2], m2[3] ) );
@@ -367,6 +375,11 @@ Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t
   sad = ( sad + 2 ) >> 2;
 
   return sad;
+}
+
+Distortion xCalcHAD8x8_neon( const Pel* orgBuf, const Pel* curBuf, ptrdiff_t orgStride, ptrdiff_t curStride )
+{
+  return calcHAD8x8_neon<false>( orgBuf, curBuf, orgStride, curStride, nullptr );
 }
 
 Distortion xCalcHAD16x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t iStrideOrg,
@@ -1450,12 +1463,55 @@ static inline Distortion xGetSAD_generic_neon( const DistParam& rcDtParam, const
   return uiSum >> DISTORTION_PRECISION_ADJUSTMENT( rcDtParam.bitDepth );
 }
 
+// Keep the fused tile loop out of the fallback function used by rectangular blocks.
+static NO_INLINE Distortion calcSquareHAD2SADs_neon( const DistParam& params, int width )
+{
+  const Pel* org = params.org.buf;
+  const Pel* cur = params.cur.buf;
+  const ptrdiff_t orgStride = params.org.stride;
+  const ptrdiff_t curStride = params.cur.stride;
+  Distortion had = 0;
+  uint32x4_t sadSum = vdupq_n_u32( 0 );
+  for( int y = 0; y < width; y += 8 )
+  {
+    for( int x = 0; x < width; x += 8 )
+    {
+      had += calcHAD8x8_neon<true>( org + x, cur + x, orgStride, curStride, &sadSum );
+    }
+    org += 8 * orgStride;
+    cur += 8 * curStride;
+  }
+  const Distortion sad = horizontal_add_u32x4( sadSum ) >> DISTORTION_PRECISION_ADJUSTMENT( params.bitDepth );
+  return std::min( had, 2 * sad );
+}
+
 Distortion xGetHAD2SADs_neon( const DistParam& rcDtParam )
 {
   Distortion distHad = xGetHADs_generic_neon<false>( rcDtParam );
   Distortion distSad = xGetSAD_generic_neon( rcDtParam, rcDtParam.org.width );
 
   return std::min( distHad, 2 * distSad );
+}
+
+static Distortion intraSquareHAD2SADs_neon( const DistParam& params )
+{
+  return calcSquareHAD2SADs_neon( params, params.org.width );
+}
+
+void selectIntraSquareHAD2SAD_neon( DistParam& params )
+{
+#if ENABLE_MEASURE_SEARCH_SPACE
+  FpDistFunc& selected = params.xDistFunc;
+#else
+  FpDistFunc& selected = params.distFunc;
+#endif
+  const unsigned width = params.org.width;
+  if( selected == xGetHAD2SADs_neon && width == params.org.height && width >= 8 && width <= MAX_CU_SIZE &&
+      ( width & ( width - 1 ) ) == 0 && params.bitDepth >= 8 && params.bitDepth <= 10 && params.subShift == 0 &&
+      !params.applyWeight && params.maximumDistortionForEarlyExit == MAX_DISTORTION )
+  {
+    selected = intraSquareHAD2SADs_neon;
+  }
 }
 
 template<int iWidth>
