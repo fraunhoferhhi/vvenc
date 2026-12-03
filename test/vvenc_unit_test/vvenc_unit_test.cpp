@@ -1309,6 +1309,50 @@ static bool check_LMLumaDownsample420( IntraPrediction* ref, IntraPrediction* op
   return true;
 }
 
+static bool check_LMLumaDownsampleCollocated420( IntraPrediction& ref, IntraPrediction& opt )
+{
+  printf( "Testing IntraPrediction::LMLumaDownsampleCollocated420\n" );
+  std::mt19937 random{ 10321 };
+  const Pel canary = 0x5a5a;
+  for( int width : { 1, 2, 3, 4, 7, 8, 12, 15, 16, 31, 32, 64 } )
+  {
+    for( int height : { 1, 2, 4, 8, 16 } )
+    {
+      for( bool leftAvailable : { false, true } )
+      {
+        const int srcStride = 2 * width + int( leftAvailable );
+        const int dstStride = width + 5;
+        std::vector<Pel> source( ( 2 * height + 1 ) * srcStride );
+        std::vector<Pel> above( 2 * width );
+        const Pel* src = source.data() + srcStride + int( leftAvailable );
+        for( int bitDepth : { 8, 10, 12, 16 } )
+        {
+          const int offset = bitDepth == 16 ? 32768 : 0;
+          const unsigned mask = ( 1u << bitDepth ) - 1;
+          const auto sample = [&]() { return Pel( int( random() & mask ) - offset ); };
+          std::generate( source.begin(), source.end(), sample );
+          std::generate( above.begin(), above.end(), sample );
+          for( const Pel* firstAbove : { src, src - srcStride, static_cast<const Pel*>( above.data() ) } )
+          {
+            std::vector<Pel> expected( height * dstStride + 2, canary );
+            std::vector<Pel> actual = expected;
+            ref.LMLumaDownsampleCollocated420( src, srcStride, firstAbove, expected.data() + 1, dstStride, width,
+                                               height, leftAvailable );
+            opt.LMLumaDownsampleCollocated420( src, srcStride, firstAbove, actual.data() + 1, dstStride, width, height,
+                                               leftAvailable );
+            if( expected != actual )
+            {
+              printf( "CCLM collocated mismatch at %dx%d bd=%d left=%d\n", width, height, bitDepth, leftAvailable );
+              return false;
+            }
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
 // Reference sample smoothing, samples up to 14 bit (the documented range of the SIMD version)
 static bool check_IntraFilterRefSamples( IntraPrediction* ref, IntraPrediction* opt, unsigned num_cases )
 {
@@ -1723,6 +1767,7 @@ static bool test_IntraPred()
 
   passed = check_IntraPredAngleLuma( &ref, &opt, num_cases ) && passed;
   passed = check_LMLumaDownsample420( &ref, &opt, num_cases ) && passed;
+  passed = check_LMLumaDownsampleCollocated420( ref, opt ) && passed;
   passed = check_IntraFilterRefSamples( &ref, &opt, num_cases ) && passed;
   passed = check_IntraPredAngleChroma( &ref, &opt, num_cases ) && passed;
   passed = check_IntraAnglePDPC( &ref, &opt ) && passed;

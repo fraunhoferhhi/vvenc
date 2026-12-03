@@ -698,6 +698,65 @@ static void LMLumaDownsample420_neon( const Pel* src, const ptrdiff_t srcStride,
   }
 }
 
+static inline int16x4_t lmDownsampleCollocated4_neon( int16x4_t center, int16x4_t left, int16x4_t right,
+                                                      int16x4_t above, int16x4_t below )
+{
+  int32x4_t sum = vshll_n_s16( center, 2 );
+  sum = vaddw_s16( sum, left );
+  sum = vaddw_s16( sum, right );
+  sum = vaddw_s16( sum, above );
+  sum = vaddw_s16( sum, below );
+  return vrshrn_n_s32( sum, 3 );
+}
+
+// The upper row is supplied separately for the first output row, including at CTU boundaries under IFP.
+static void LMLumaDownsampleCollocated420_neon( const Pel* src, ptrdiff_t srcStride, const Pel* firstAbove, Pel* dst,
+                                                ptrdiff_t dstStride, int width, int height, bool leftAvailable )
+{
+  for( int y = 0; y < height; ++y )
+  {
+    const Pel* center = src + 2 * y * srcStride;
+    const Pel* above = y == 0 ? firstAbove : center - srcStride;
+    const Pel* below = center + srcStride;
+    Pel* out = dst + y * dstStride;
+    int x = 0;
+    for( ; x + 8 <= width; x += 8 )
+    {
+      const int col = 2 * x;
+      const int leftCol = ( x || leftAvailable ) ? col - 1 : col;
+      const int16x8x2_t row = vld2q_s16( center + col );
+      const int16x8_t left = vextq_s16( vld1q_dup_s16( center + leftCol ), row.val[1], 7 );
+      const int16x8_t top = vld2q_s16( above + col ).val[0];
+      const int16x8_t bottom = vld2q_s16( below + col ).val[0];
+      const int16x4_t low =
+          lmDownsampleCollocated4_neon( vget_low_s16( row.val[0] ), vget_low_s16( left ), vget_low_s16( row.val[1] ),
+                                        vget_low_s16( top ), vget_low_s16( bottom ) );
+      const int16x4_t high =
+          lmDownsampleCollocated4_neon( vget_high_s16( row.val[0] ), vget_high_s16( left ), vget_high_s16( row.val[1] ),
+                                        vget_high_s16( top ), vget_high_s16( bottom ) );
+      vst1q_s16( out + x, vcombine_s16( low, high ) );
+    }
+    if( x + 4 <= width )
+    {
+      const int col = 2 * x;
+      const int leftCol = ( x || leftAvailable ) ? col - 1 : col;
+      const int16x4x2_t row = vld2_s16( center + col );
+      const int16x4_t left = vext_s16( vld1_dup_s16( center + leftCol ), row.val[1], 3 );
+      const int16x4_t top = vld2_s16( above + col ).val[0];
+      const int16x4_t bottom = vld2_s16( below + col ).val[0];
+      vst1_s16( out + x, lmDownsampleCollocated4_neon( row.val[0], left, row.val[1], top, bottom ) );
+      x += 4;
+    }
+    for( ; x < width; ++x )
+    {
+      const int col = 2 * x;
+      const int left = ( x || leftAvailable ) ? col - 1 : col;
+      const int sum = 4 * center[col] + center[left] + center[col + 1] + above[col] + below[col];
+      out[x] = ( sum + 4 ) >> 3;
+    }
+  }
+}
+
 // [1 2 1] smoothing of 8 reference samples from src[0] on: ( a + 2b + c + 2 ) >> 2 = vrhadd( vhadd( a, c ), b ). With
 // a + c = 2k + r (r = 0 or 1) both are floor( ( k + b + 1 ) / 2 ), exact for any int16.
 static inline int16x8_t filterRefSamples8_neon( const Pel* src )
@@ -796,6 +855,7 @@ void IntraPrediction::_initIntraPredictionARM<NEON>()
   IntraPredSampleFilter = IntraPredSampleFilter_neon;
   IntraHorVerPDPC       = IntraHorVerPDPC_neon;
   LMLumaDownsample420   = LMLumaDownsample420_neon;
+  LMLumaDownsampleCollocated420 = LMLumaDownsampleCollocated420_neon;
   IntraPredAngleChroma  = IntraPredAngleChroma_neon;
   IntraFilterRefSamples = IntraFilterRefSamples_neon;
 }
