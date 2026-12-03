@@ -1486,8 +1486,47 @@ static inline Distortion xGetSAD_generic_neon( const DistParam& rcDtParam, const
   return uiSum >> DISTORTION_PRECISION_ADJUSTMENT( rcDtParam.bitDepth );
 }
 
+// Keep the fused tile loop out of the fallback function used by rectangular blocks.
+static NO_INLINE Distortion calcSquareHAD2SADs_neon( const DistParam& params, int width )
+{
+  const Pel* org = params.org.buf;
+  const Pel* cur = params.cur.buf;
+  const ptrdiff_t orgStride = params.org.stride;
+  const ptrdiff_t curStride = params.cur.stride;
+  Distortion had = 0;
+  uint32x4_t sadSum = vdupq_n_u32( 0 );
+  for( int y = 0; y < width; y += 8 )
+  {
+    for( int x = 0; x < width; x += 8 )
+    {
+      int16x8_t diff[8];
+      for( int row = 0; row < 8; ++row )
+      {
+        const int16x8_t original = vld1q_s16( org + row * orgStride + x );
+        const int16x8_t current  = vld1q_s16( cur + row * curStride + x );
+        const int16x8_t residual = vsubq_s16( original, current );
+        diff[row] = residual;
+        sadSum    = vpadalq_u16( sadSum, vreinterpretq_u16_s16( vabsq_s16( residual ) ) );
+      }
+      had += calcHAD8x8FromDiff_neon( diff );
+    }
+    org += 8 * orgStride;
+    cur += 8 * curStride;
+  }
+  const Distortion sad = horizontal_add_u32x4( sadSum ) >> DISTORTION_PRECISION_ADJUSTMENT( params.bitDepth );
+  return std::min( had, 2 * sad );
+}
+
 Distortion xGetHAD2SADs_neon( const DistParam& rcDtParam )
 {
+  const unsigned width = rcDtParam.org.width;
+  if( width == rcDtParam.org.height && width >= 8 && width <= MAX_CU_SIZE && ( width & ( width - 1 ) ) == 0 &&
+      rcDtParam.bitDepth >= 8 && rcDtParam.bitDepth <= 10 && rcDtParam.subShift == 0 && !rcDtParam.applyWeight &&
+      rcDtParam.maximumDistortionForEarlyExit == MAX_DISTORTION )
+  {
+    return calcSquareHAD2SADs_neon( rcDtParam, width );
+  }
+
   Distortion distHad = xGetHADs_generic_neon<false>( rcDtParam );
   Distortion distSad = xGetSAD_generic_neon( rcDtParam, rcDtParam.org.width );
 
