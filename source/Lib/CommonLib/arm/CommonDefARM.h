@@ -63,6 +63,9 @@ ARM_VEXT           string_to_arm_vext( const std::string& ext_name );
 
 ARM_VEXT           read_arm_extension_flags( ARM_VEXT request = arm_simd::UNDEFINED );
 const std::string& read_arm_extension_name();
+#if TARGET_SIMD_ARM_I8MM
+bool armSupportsI8mm();
+#endif
 
 }   // namespace
 

@@ -2319,18 +2319,57 @@ static bool check_fastPelKernels( TCoeffOps* opt )
 
         for( int cutoff = N <= 4 ? N : 4; cutoff <= std::min( N, 32 ); cutoff += N <= 4 ? N : 4 )
         {
-          for( int dist = 0; dist < 2; dist++ )
+#if TARGET_SIMD_ARM_I8MM
+          const bool mts32 = N == 32 && ( trType == DCT8 || trType == DST7 );
+          const bool dct2Pel32 = N == 32 && trType == DCT2;
+          const int distributions = dct2Pel32 ? 5 : mts32 ? 4 : N == 16 ? 3 : 2;
+#else
+          constexpr bool dct2Pel32 = false;
+          constexpr int distributions = 2;
+#endif
+          for( int dist = 0; dist < distributions; ++dist )
           {
             if( opt->fastFwdPel[trType][sizeIdx] )
             {
               const TMatrixCoeff* tc = trCoreMatrix( TRANSFORM_FORWARD, trType, sizeIdx );
               const int shift = rng.get( N == 2 ? 0 : 1, 16 );
-              const int rnd   = shift ? 1 << ( shift - 1 ) : 0;
+              const int rnd = shift ? 1 << ( shift - 1 ) : 0;
 
               std::vector<Pel> src( stride * line + 8 );
               for( Pel& v : src )
               {
-                v = Pel( dist ? ( rng.get( 0, 1 ) ? 16383 : -16384 ) : int( rng.get( 0, 4095 ) ) - 2048 );
+                if( dct2Pel32 && dist == 2 )
+                {
+                  v = static_cast<Pel>( static_cast<int>( rng.get( 0, 62 ) ) - 31 );
+                }
+                else if( dist >= 2 )
+                {
+                  v = static_cast<Pel>( static_cast<int>( rng.get( 0, 255 ) ) - 128 );
+                }
+                else
+                {
+                  v = Pel( dist ? ( rng.get( 0, 1 ) ? 16383 : -16384 ) : int( rng.get( 0, 4095 ) ) - 2048 );
+                }
+              }
+
+              if( dist == 2 )
+              {
+                src[0] = dct2Pel32 ? -31 : -128;
+                src[1] = dct2Pel32 ? 31 : 127;
+              }
+              if( dist == 3 )
+              {
+                // A wide value in the final chunk must select the mixed-byte path for the whole group.
+                src[( line - 1 ) * stride + N - 1] = -32768;
+                src[( line - 2 ) * stride + N - 1] = 32767;
+              }
+              if( dist == 4 )
+              {
+                // These pairs fit int16 separately. The second fold of the last row does not.
+                for( int column : { 0, 15, 16, 31 } )
+                {
+                  src[( line - 1 ) * stride + column] = 8192;
+                }
               }
 
               std::vector<TCoeff> dst0( N * line, 0x5a5a5a5a ), dst1( N * line, 0x5a5a5a5a );
@@ -2349,7 +2388,8 @@ static bool check_fastPelKernels( TCoeffOps* opt )
               opt->fastFwdPel[trType][sizeIdx]( src.data(), stride, dst1.data(), shift, line, N - cutoff );
 
               std::ostringstream sstm;
-              sstm << "fastFwdPel trType=" << trType << " N=" << N << " line=" << line << " cutoff=" << cutoff << " shift=" << shift << " inputs=" << dist;
+              sstm << "fastFwdPel trType=" << trType << " N=" << N << " line=" << line << " cutoff=" << cutoff
+                   << " shift=" << shift << " inputs=" << dist;
               passed = compare_values_1d( sstm.str(), dst0.data(), dst1.data(), N * line ) && passed;
             }
           }
@@ -2360,6 +2400,67 @@ static bool check_fastPelKernels( TCoeffOps* opt )
 
   return passed;
 }
+
+#if TARGET_SIMD_ARM_I8MM
+static bool check_fastPelDct2_64FoldedRange( const TCoeffOps& ops )
+{
+  const auto forward = ops.fastFwdPel[DCT2][5];
+  if( !forward )
+  {
+    return true;
+  }
+
+  constexpr int size = 64;
+  constexpr int line = 4;
+  constexpr int stride = size + 7;
+  constexpr Pel endpoints[][2] = {
+      { -64, 63 }, { -16384, 16383 }, { -16384, -16384 }, { -32768, 32767 }, { -32768, -32768 } };
+  constexpr TCoeff sentinel = 0x5a5a5a5a;
+  const TMatrixCoeff* matrix = g_trCoreDCT2P64[TRANSFORM_FORWARD][0];
+  std::vector<Pel> src( line * stride, 0 );
+  for( int i = 0; i < line; ++i )
+  {
+    for( int x = 0; x < size; ++x )
+    {
+      src[i * stride + x] = static_cast<Pel>( ( 13 * i + 3 * x ) % 127 - 63 );
+    }
+  }
+
+  bool passed = true;
+  for( const auto& values : endpoints )
+  {
+    // Place the fold limit in the second pair, after the first pair has already written its outputs.
+    src[2 * stride] = values[0];
+    src[2 * stride + size - 1] = values[1];
+    for( int cutoff : { 4, 8, 16, 32 } )
+    {
+      for( int shift : { 1, 12, 31 } )
+      {
+        std::vector<TCoeff> expected( line * size + 2, sentinel );
+        std::vector<TCoeff> actual = expected;
+        for( int f = 0; f < cutoff; ++f )
+        {
+          for( int i = 0; i < line; ++i )
+          {
+            int sum = 0;
+            for( int x = 0; x < size; ++x )
+            {
+              sum += src[i * stride + x] * matrix[f * size + x];
+            }
+            expected[1 + f * line + i] = ( sum + ( 1 << ( shift - 1 ) ) ) >> shift;
+          }
+        }
+        forward( src.data(), stride, actual.data() + 1, shift, line, size - cutoff );
+        std::ostringstream label;
+        label << "64-point forward Pel fold " << values[0] << "," << values[1] << " cutoff=" << cutoff
+              << " shift=" << shift;
+        passed = compare_values_1d( label.str(), expected.data(), actual.data(), line * size + 2 ) && passed;
+      }
+    }
+  }
+  return passed;
+}
+#endif
 
 typedef void InvTrFn( const TCoeff*, TCoeff*, int, int, int, int, const TCoeff, const TCoeff );
 typedef void FwdTrFn( const TCoeff*, TCoeff*, int, int, int, int );
@@ -2526,6 +2627,9 @@ static bool test_TCoeffOps()
   passed = check_fastFwdDCT2( &ref, &opt, 3, 32 ) && passed;
   passed = check_fastFwdDCT2( &ref, &opt, 4, 64 ) && passed;
   passed = check_fastPelKernels( &opt ) && passed;
+#if TARGET_SIMD_ARM_I8MM
+  passed = check_fastPelDct2_64FoldedRange( opt ) && passed;
+#endif
 
   passed = check_fastFwdCore_1D( &ref, &opt, num_cases, 0, 4 ) && passed;
   passed = check_fastFwdCore_1D( &ref, &opt, num_cases, 1, 8 ) && passed;

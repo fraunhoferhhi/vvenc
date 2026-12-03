@@ -147,6 +147,31 @@ function( set_if_compiler_supports_arm_extensions output_flag_sve output_flag_sv
   endif()
 endfunction()
 
+function( set_if_compiler_supports_i8mm output_flag )
+  set( flag "-march=armv8.2-a+i8mm" )
+  set( CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} ${flag}" )
+
+  check_cxx_source_compiles( [=[
+#if !defined( __AARCH64EL__ ) || !defined( __ARM_FEATURE_MATMUL_INT8 )
+#error I8MM requires little-endian AArch64
+#endif
+#include <arm_neon.h>
+#include <sys/auxv.h>
+
+int main()
+{
+  const int8x16_t values = vdupq_n_s8( static_cast<int8_t>( getauxval( AT_HWCAP2 ) ) );
+  const int32x4_t signedProducts = vmmlaq_s32( vdupq_n_s32( 0 ), values, values );
+  const int32x4_t mixedProducts = vusmmlaq_s32( signedProducts, vreinterpretq_u8_s8( values ), values );
+  return vgetq_lane_s32( mixedProducts, 0 );
+}
+]=] VVENC_I8MM_INTRINSICS_COMPILE )
+
+  if( VVENC_I8MM_INTRINSICS_COMPILE )
+    set( ${output_flag} "${flag}" PARENT_SCOPE )
+  endif()
+endfunction()
+
 function( check_problematic_compiler output_var compiler_id first_bad_version first_fixed_version )
   if( CMAKE_CXX_COMPILER_ID STREQUAL "${compiler_id}"
       AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "${first_bad_version}"

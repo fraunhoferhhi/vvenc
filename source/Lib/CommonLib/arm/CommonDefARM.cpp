@@ -56,7 +56,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <windows.h>
 #endif
 
-#if TARGET_SIMD_ARM_SVE
+#if TARGET_SIMD_ARM_SVE || TARGET_SIMD_ARM_I8MM
 #if defined( __linux__ ) || HAVE_ELF_AUX_INFO
 #include <sys/auxv.h>  // getauxval / elf_aux_info
 #endif
@@ -197,6 +197,16 @@ static ARM_VEXT _get_arm_extensions()
   return NEON;
 }
 
+#endif
+
+#if TARGET_SIMD_ARM_I8MM
+bool armSupportsI8mm()
+{
+  // Linux uses bit 13 for HWCAP2_I8MM, even when older headers do not define it.
+  constexpr unsigned long i8mmHwcap = 1UL << 13;
+  static const bool supported = ( getauxval( AT_HWCAP2 ) & i8mmHwcap ) != 0;
+  return supported;
+}
 #endif
 
 ARM_VEXT read_arm_extension_flags( ARM_VEXT request )

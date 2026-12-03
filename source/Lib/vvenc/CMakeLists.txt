@@ -51,6 +51,7 @@ if( VVENC_ENABLE_ARM_SIMD )
   file( GLOB ARM_NEON_SRC_FILES CONFIGURE_DEPENDS "../CommonLib/arm/neon/*.cpp" "../EncoderLib/arm/neon/*.cpp" )
   file( GLOB ARM_SVE_SRC_FILES  CONFIGURE_DEPENDS "../CommonLib/arm/sve/*.cpp" "../EncoderLib/arm/sve/*.cpp" )
   file( GLOB ARM_SVE2_SRC_FILES CONFIGURE_DEPENDS "../CommonLib/arm/sve2/*.cpp" )
+  file( GLOB ARM_I8MM_SRC_FILES CONFIGURE_DEPENDS "../CommonLib/arm/i8mm/*.cpp" )
 endif()
 
 # get public/extern include files
@@ -146,6 +147,12 @@ if( VVENC_ENABLE_ARM_SIMD )
   if( VVENC_TARGET_ARCH STREQUAL "AARCH64" )
     # Neon is mandatory in AArch64, so no additional Neon compile flags needed here.
     list( APPEND ARM_SIMD_SRC_FILES ${ARM_NEON_SRC_FILES} )
+
+    if( VVENC_ENABLE_ARM_SIMD_I8MM AND ARM_I8MM_SRC_FILES )
+      set_property( SOURCE ${ARM_I8MM_SRC_FILES} APPEND PROPERTY COMPILE_DEFINITIONS USE_NEON )
+      set_property( SOURCE ${ARM_I8MM_SRC_FILES} APPEND PROPERTY COMPILE_FLAGS ${FLAG_i8mm} )
+      list( APPEND ARM_SIMD_SRC_FILES ${ARM_I8MM_SRC_FILES} )
+    endif()
 
     if( VVENC_ENABLE_ARM_SIMD_SVE )
       set_property( SOURCE ${ARM_SVE_SRC_FILES} APPEND PROPERTY COMPILE_DEFINITIONS USE_NEON USE_SVE )

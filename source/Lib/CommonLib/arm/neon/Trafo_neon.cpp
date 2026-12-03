@@ -51,6 +51,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "../mem_neon.h"
 #include "CommonLib/CommonDef.h"
 #include "../Trafo_neon.h"
+#if TARGET_SIMD_ARM_I8MM
+#include "../Trafo_i8mm.h"
+#endif
 #include "TrQuant.h"
 #include "TrQuant_EMT.h"
 #include "reverse_neon.h"
@@ -1354,6 +1357,96 @@ static void fastFwdPelMatMul_neon( const Pel* src, ptrdiff_t stride, TCoeff* dst
   fwdMatMul_neon<N>( fwdMatrix_neon<trType, N>(), src, stride, dst, line, line, N - iSkipLine2, shift );
 }
 
+#if TARGET_SIMD_ARM_I8MM
+template <int trType>
+static void fastFwdPel16WithI8mm( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line, int iSkipLine2 )
+{
+  const int cutoff = 16 - iSkipLine2;
+  if( line >= 4 && line % 4 == 0 && cutoff >= 4 && cutoff <= 16 && cutoff % 4 == 0 && shift > 0 && shift <= 31 )
+  {
+    fastFwdPel16_i8mm<trType>( src, stride, dst, shift, line, cutoff );
+  }
+  else if( trType == DCT2 )
+  {
+    fastFwdPelDCT2_neon<16>( src, stride, dst, shift, line, iSkipLine2 );
+  }
+  else
+  {
+    fastFwdPelMatMul_neon<trType, 16>( src, stride, dst, shift, line, iSkipLine2 );
+  }
+}
+
+template <int trType>
+static void fastFwdPel32WithI8mm( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line, int iSkipLine2 )
+{
+  const int cutoff = 32 - iSkipLine2;
+  if( line >= 4 && line % 4 == 0 && cutoff >= 4 && cutoff <= 32 && cutoff % 4 == 0 && shift > 0 && shift <= 31 )
+  {
+    fastFwdPel32_i8mm<trType>( src, stride, dst, shift, line, cutoff );
+  }
+  else
+  {
+    fastFwdPelMatMul_neon<trType, 32>( src, stride, dst, shift, line, iSkipLine2 );
+  }
+}
+
+static NO_INLINE void fastFwdPel32Dct2TryI8mm( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line,
+                                               int iSkipLine2 )
+{
+  if( !tryFastFwdPel32Dct2_i8mm( src, stride, dst, shift, line, 32 - iSkipLine2 ) )
+  {
+    fastFwdPelDCT2_neon<32>( src, stride, dst, shift, line, iSkipLine2 );
+  }
+}
+
+static void fastFwdPel32Dct2WithI8mm( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line,
+                                      int iSkipLine2 )
+{
+  if( line < 4 )
+  {
+    fastFwdPelDCT2_neon<32>( src, stride, dst, shift, line, iSkipLine2 );
+    return;
+  }
+  const int cutoff = 32 - iSkipLine2;
+  if( line % 2 == 0 && cutoff >= 4 && cutoff <= 32 && cutoff % 4 == 0 && shift > 0 && shift <= 31 )
+  {
+    fastFwdPel32Dct2TryI8mm( src, stride, dst, shift, line, iSkipLine2 );
+  }
+  else
+  {
+    fastFwdPelDCT2_neon<32>( src, stride, dst, shift, line, iSkipLine2 );
+  }
+}
+
+static NO_INLINE void fastFwdPel64Dct2TryI8mm( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line,
+                                               int iSkipLine2 )
+{
+  if( !tryFastFwdPelDCT2_64_i8mm( src, stride, dst, shift, line, 64 - iSkipLine2 ) )
+  {
+    fastFwdPelDCT2_neon<64>( src, stride, dst, shift, line, iSkipLine2 );
+  }
+}
+
+static void fastFwdPelDCT2_64WithI8mm( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line,
+                                       int iSkipLine2 )
+{
+  if( line < 4 )
+  {
+    fastFwdPelDCT2_neon<64>( src, stride, dst, shift, line, iSkipLine2 );
+    return;
+  }
+  const int cutoff = 64 - iSkipLine2;
+  if( line % 4 == 0 && ( cutoff == 4 || cutoff == 8 || cutoff == 16 || cutoff == 32 ) && shift > 0 && shift <= 31 )
+  {
+    fastFwdPel64Dct2TryI8mm( src, stride, dst, shift, line, iSkipLine2 );
+  }
+  else
+  {
+    fastFwdPelDCT2_neon<64>( src, stride, dst, shift, line, iSkipLine2 );
+  }
+}
+#endif
+
 template<int N>
 static void fastForwardDCT2_EvenOdd_neon( const TCoeff* src, TCoeff* dst, int shift, int line, int iSkipLine, int iSkipLine2 )
 {
@@ -1465,6 +1558,19 @@ void TCoeffOps::_initTCoeffOpsARM<NEON>()
   fastFwdPel[ DCT8 ][ 2 ] = fastFwdPelMatMul_neon<DCT8, 8>;
   fastFwdPel[ DCT8 ][ 3 ] = fastFwdPelMatMul_neon<DCT8, 16>;
   fastFwdPel[ DCT8 ][ 4 ] = fastFwdPelMatMul_neon<DCT8, 32>;
+
+#if TARGET_SIMD_ARM_I8MM
+  if( armSupportsI8mm() )
+  {
+    fastFwdPel[DCT2][3] = fastFwdPel16WithI8mm<DCT2>;
+    fastFwdPel[DST7][3] = fastFwdPel16WithI8mm<DST7>;
+    fastFwdPel[DCT8][3] = fastFwdPel16WithI8mm<DCT8>;
+    fastFwdPel[DCT2][4] = fastFwdPel32Dct2WithI8mm;
+    fastFwdPel[DST7][4] = fastFwdPel32WithI8mm<DST7>;
+    fastFwdPel[DCT8][4] = fastFwdPel32WithI8mm<DCT8>;
+    fastFwdPel[DCT2][5] = fastFwdPelDCT2_64WithI8mm;
+  }
+#endif
 }
 
 template<>

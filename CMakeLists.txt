@@ -35,6 +35,9 @@ if( VVENC_TARGET_ARCH MATCHES "ARM\|AARCH64" )
 
   # Check if SVE/SVE2 flags are supported by the compiler.
   set_if_compiler_supports_arm_extensions( FLAG_sve FLAG_sve2 )
+  if( VVENC_TARGET_ARCH STREQUAL "AARCH64" AND CMAKE_SYSTEM_NAME STREQUAL "Linux" )
+    set_if_compiler_supports_i8mm( FLAG_i8mm )
+  endif()
 endif()
 
 if( VVENC_TARGET_ARCH MATCHES "LOONGARCH64" )
@@ -50,6 +53,7 @@ set( VVENC_ENABLE_X86_SIMD TRUE                      CACHE BOOL "Enable x86 intr
 set( VVENC_ENABLE_ARM_SIMD ${VVENC_ARM_SIMD_DEFAULT} CACHE BOOL "Enable Arm Neon intrinsics" )
 set( VVENC_ENABLE_ARM_SIMD_SVE ${FLAG_sve}           CACHE BOOL "Enable Arm SVE intrinsics" )
 set( VVENC_ENABLE_ARM_SIMD_SVE2 ${FLAG_sve2}         CACHE BOOL "Enable Arm SVE2 intrinsics" )
+set( VVENC_ENABLE_ARM_SIMD_I8MM ${FLAG_i8mm}         CACHE BOOL "Enable Arm I8MM intrinsics" )
 set( VVENC_ENABLE_LOONGARCH64_SIMD_LSX ${VVENC_LOONGARCH64_SIMD_DEFAULT} CACHE BOOL "Enable LoongArch64 LSX intrinsics" )
 set( VVENC_FFP_CONTRACT_OFF OFF                      CACHE BOOL "Disable floating point expression contraction fFr exact math" )
 
@@ -132,6 +136,14 @@ if( VVENC_TARGET_ARCH STREQUAL "AARCH64" )
     endif()
   else()
     message( STATUS "AArch64 SVE2 intrinsics disabled" )
+  endif()
+
+  if( VVENC_ENABLE_ARM_SIMD AND VVENC_ENABLE_ARM_SIMD_I8MM AND FLAG_i8mm AND CMAKE_SYSTEM_NAME STREQUAL "Linux" )
+    message( STATUS "AArch64 I8MM intrinsics enabled" )
+    add_compile_definitions( TARGET_SIMD_ARM_I8MM=1 )
+  else()
+    message( STATUS "AArch64 I8MM intrinsics disabled" )
+    set( VVENC_ENABLE_ARM_SIMD_I8MM FALSE )
   endif()
 
   if( MSVC AND MSVC_VERSION GREATER_EQUAL 1950 )
