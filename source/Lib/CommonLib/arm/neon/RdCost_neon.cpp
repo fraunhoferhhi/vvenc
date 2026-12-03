@@ -304,6 +304,15 @@ Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t
   const uint32_t absDC = std::abs( horizontal_add_long_s16x8( m1[0] ) );
 
   // Partial transpose to do the first horizontal step.
+#if REAL_TARGET_AARCH64
+  // Keep each vertical result's columns together within its half of the vector.
+  for( int row = 0; row < 8; row += 2 )
+  {
+    const int16x8x2_t parity = vuzpq_s16( m1[row], m1[row + 1] );
+    m2[row] = parity.val[0];
+    m2[row + 1] = parity.val[1];
+  }
+#else
   m2[0] = vtrnq_s16( m1[0], m1[1] ).val[0];
   m2[1] = vtrnq_s16( m1[0], m1[1] ).val[1];
   m2[2] = vtrnq_s16( m1[2], m1[3] ).val[0];
@@ -312,6 +321,7 @@ Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t
   m2[5] = vtrnq_s16( m1[4], m1[5] ).val[1];
   m2[6] = vtrnq_s16( m1[6], m1[7] ).val[0];
   m2[7] = vtrnq_s16( m1[6], m1[7] ).val[1];
+#endif
 
   // First horizontal butterfly.
   m3[0] = vreinterpretq_s32_s16( vaddq_s16( m2[0], m2[1] ) );
@@ -323,6 +333,15 @@ Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t
   m3[6] = vreinterpretq_s32_s16( vaddq_s16( m2[6], m2[7] ) );
   m3[7] = vreinterpretq_s32_s16( vsubq_s16( m2[6], m2[7] ) ); // 16-bit
 
+#if REAL_TARGET_AARCH64
+  // The next butterfly combines matching column pairs across the two vectors.
+  for( int row = 0; row < 8; row += 2 )
+  {
+    const int32x4x2_t halves = vuzpq_s32( m3[row], m3[row + 1] );
+    m1[row] = vreinterpretq_s16_s32( halves.val[0] );
+    m1[row + 1] = vreinterpretq_s16_s32( halves.val[1] );
+  }
+#else
   m1[0] = vreinterpretq_s16_s32( vzipq_s32( m3[0], m3[1] ).val[0] );
   m1[1] = vreinterpretq_s16_s32( vzipq_s32( m3[0], m3[1] ).val[1] );
   m1[2] = vreinterpretq_s16_s32( vzipq_s32( m3[2], m3[3] ).val[0] );
@@ -331,6 +350,7 @@ Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t
   m1[5] = vreinterpretq_s16_s32( vzipq_s32( m3[4], m3[5] ).val[1] );
   m1[6] = vreinterpretq_s16_s32( vzipq_s32( m3[6], m3[7] ).val[0] );
   m1[7] = vreinterpretq_s16_s32( vzipq_s32( m3[6], m3[7] ).val[1] );
+#endif
 
   // Second horizontal butterfly. Its results need 17 bits, but only their absolute values are used, and these fit in
   // 16 unsigned bits: vabdq_s16 returns |x - y| exactly when read as unsigned, and |x + y| as |x - (-y)|.
@@ -343,6 +363,13 @@ Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t
   m2[6] = vabdq_s16( m1[6], vnegq_s16( m1[7] ) );
   m2[7] = vabdq_s16( m1[6], m1[7] ); // 16-bit unsigned
 
+#if REAL_TARGET_AARCH64
+  // The last butterfly contributes twice the unsigned maximum of each adjacent pair.
+  const uint16x8_t max0 = vpmaxq_u16( vreinterpretq_u16_s16( m2[0] ), vreinterpretq_u16_s16( m2[1] ) );
+  const uint16x8_t max1 = vpmaxq_u16( vreinterpretq_u16_s16( m2[2] ), vreinterpretq_u16_s16( m2[3] ) );
+  const uint16x8_t max2 = vpmaxq_u16( vreinterpretq_u16_s16( m2[4] ), vreinterpretq_u16_s16( m2[5] ) );
+  const uint16x8_t max3 = vpmaxq_u16( vreinterpretq_u16_s16( m2[6] ), vreinterpretq_u16_s16( m2[7] ) );
+#else
   const uint16x8_t r0 = vreinterpretq_u16_s16( vvenc_vtrnq_s64_to_s16( m2[0], m2[1] ).val[0] );
   const uint16x8_t r1 = vreinterpretq_u16_s16( vvenc_vtrnq_s64_to_s16( m2[0], m2[1] ).val[1] );
   const uint16x8_t r2 = vreinterpretq_u16_s16( vvenc_vtrnq_s64_to_s16( m2[2], m2[3] ).val[0] );
@@ -357,6 +384,7 @@ Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t
   const uint16x8_t max1 = vmaxq_u16( r2, r3 );
   const uint16x8_t max2 = vmaxq_u16( r4, r5 );
   const uint16x8_t max3 = vmaxq_u16( r6, r7 );
+#endif
 
   const uint32x4_t sum = horizontal_add_long_4d_u16x8( max0, max1, max2, max3 );
 
