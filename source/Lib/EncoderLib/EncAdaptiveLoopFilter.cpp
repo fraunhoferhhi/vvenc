@@ -318,36 +318,34 @@ alf_float_t AlfCovariance::optimizeFilter(const AlfFilterShape& alfShape, int* c
   return err_best;
 }
 
-template<>
-alf_float_t AlfCovariance::calcDiffErrorForCoeffs<false>( const int *clip, const int *coeff, const int numCoeff, const int coeffBefore, const int coeffAfter, const int coeffPos, const alf_float_t invFactor ) const
+template <>
+alf_float_t AlfCovariance::calcDiffErrorForCoeffs<false>( const int*, const int* coeff, int numCoeff, int coeffBefore,
+                                                          int coeffAfter, int coeffPos, alf_float_t invFactor ) const
 {
+  if( coeffPos < 0 || coeffPos >= numCoeff )
+  {
+    return 0.0f * invFactor;
+  }
+
+  const int coeffDiff = coeffAfter - coeffBefore;
   alf_float_t error = 0;
-  const int coeffDiff = (coeffAfter-coeffBefore);
-  for( int i = 0; i < numCoeff; i++ )
+  for( int i = 0; i < numCoeff; ++i )
   {
     if( i == coeffPos )
     {
       alf_float_t sum = 0;
-      for( int j = i + 1; j < numCoeff; j++ )
+      for( int j = i + 1; j < numCoeff; ++j )
       {
         sum += E[0][0][i][j] * coeff[j];
       }
-      error += (invFactor * sum - y[0][i]) * coeffDiff * 2;
-      error += invFactor * ( E[0][0][i][i] * (coeffAfter * coeffAfter - coeffBefore * coeffBefore));
+      error += ( invFactor * sum - y[0][i] ) * coeffDiff * 2;
+      error += invFactor * ( E[0][0][i][i] * ( coeffAfter * coeffAfter - coeffBefore * coeffBefore ) );
       break;
     }
-    else
-    {
-      for( int j = i + 1; j < numCoeff; j++ )
-      {
-        if( j == coeffPos )
-        {
-          error += 2  * invFactor * E[0][0][i][j] * coeffDiff  *  coeff[i];
-        }
-      }
-    }
-  }
 
+    // Only the entry at coeffPos contributes in each earlier row.
+    error += 2 * invFactor * E[0][0][i][coeffPos] * coeffDiff * coeff[i];
+  }
   return error * invFactor;
 }
 
