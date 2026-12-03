@@ -1682,6 +1682,105 @@ static void xGetFourSads_neon( const DistParam& rcDtParam, const Pel* const* ref
   xStoreFourSads_neon( sum32, rcDtParam, sads );
 }
 
+#if defined( __aarch64__ )
+template <int width> static void xGetFourSadsH8_neon( const DistParam& param, const Pel* firstRef, Distortion* sads )
+{
+  static_assert( width == 16 || width == 32, "Supported SAD widths are 16 and 32" );
+  // Bi-prediction differences can be 2046. Each 16-bit lane adds at most 16 * 2 of them.
+  uint16x8_t sum0 = vdupq_n_u16( 0 );
+  uint16x8_t sum1 = vdupq_n_u16( 0 );
+  uint16x8_t sum2 = vdupq_n_u16( 0 );
+  uint16x8_t sum3 = vdupq_n_u16( 0 );
+  uint16x8_t high0 = vdupq_n_u16( 0 );
+  uint16x8_t high1 = vdupq_n_u16( 0 );
+  uint16x8_t high2 = vdupq_n_u16( 0 );
+  uint16x8_t high3 = vdupq_n_u16( 0 );
+
+  for( int y = 0; y < width; y += 2 )
+  {
+    const Pel* org = param.org.buf + y * param.org.stride;
+    const Pel* ref = firstRef + y * param.cur.stride;
+    const int16x8_t ref0 = vld1q_s16( ref );
+    const int16x8_t ref1 = vld1q_s16( ref + 8 );
+    const int16x8_t ref2 = vld1q_s16( ref + 16 );
+    const int16x8_t ref3 = vld1q_s16( ref + 24 );
+    const int16x8_t org0 = vld1q_s16( org );
+    sum0 = vvenc_vabaq_s16( sum0, org0, ref0 );
+    sum1 = vvenc_vabaq_s16( sum1, org0, ref1 );
+    sum2 = vvenc_vabaq_s16( sum2, org0, ref2 );
+    sum3 = vvenc_vabaq_s16( sum3, org0, ref3 );
+    const int16x8_t ref4 = vld1q_s16( ref + 32 );
+    const int16x8_t org1 = vld1q_s16( org + 8 );
+    sum0 = vvenc_vabaq_s16( sum0, org1, ref1 );
+    sum1 = vvenc_vabaq_s16( sum1, org1, ref2 );
+    sum2 = vvenc_vabaq_s16( sum2, org1, ref3 );
+    sum3 = vvenc_vabaq_s16( sum3, org1, ref4 );
+
+    if( width == 32 )
+    {
+      const int16x8_t ref5 = vld1q_s16( ref + 40 );
+      const int16x8_t org2 = vld1q_s16( org + 16 );
+      high0 = vvenc_vabaq_s16( high0, org2, ref2 );
+      high1 = vvenc_vabaq_s16( high1, org2, ref3 );
+      high2 = vvenc_vabaq_s16( high2, org2, ref4 );
+      high3 = vvenc_vabaq_s16( high3, org2, ref5 );
+      const int16x8_t ref6 = vld1q_s16( ref + 48 );
+      const int16x8_t org3 = vld1q_s16( org + 24 );
+      high0 = vvenc_vabaq_s16( high0, org3, ref3 );
+      high1 = vvenc_vabaq_s16( high1, org3, ref4 );
+      high2 = vvenc_vabaq_s16( high2, org3, ref5 );
+      high3 = vvenc_vabaq_s16( high3, org3, ref6 );
+    }
+  }
+
+  constexpr int precisionShift = DISTORTION_PRECISION_ADJUSTMENT( 10 );
+  if( width == 32 )
+  {
+    sads[0] = ( Distortion( vaddlvq_u16( sum0 ) + vaddlvq_u16( high0 ) ) << 1 ) >> precisionShift;
+    sads[1] = ( Distortion( vaddlvq_u16( sum1 ) + vaddlvq_u16( high1 ) ) << 1 ) >> precisionShift;
+    sads[2] = ( Distortion( vaddlvq_u16( sum2 ) + vaddlvq_u16( high2 ) ) << 1 ) >> precisionShift;
+    sads[3] = ( Distortion( vaddlvq_u16( sum3 ) + vaddlvq_u16( high3 ) ) << 1 ) >> precisionShift;
+  }
+  else
+  {
+    sads[0] = ( Distortion( vaddlvq_u16( sum0 ) ) << 1 ) >> precisionShift;
+    sads[1] = ( Distortion( vaddlvq_u16( sum1 ) ) << 1 ) >> precisionShift;
+    sads[2] = ( Distortion( vaddlvq_u16( sum2 ) ) << 1 ) >> precisionShift;
+    sads[3] = ( Distortion( vaddlvq_u16( sum3 ) ) << 1 ) >> precisionShift;
+  }
+}
+
+template <int width>
+static void xGetFourSadsWithH8_neon( const DistParam& param, const Pel* const* refs, Distortion* sads )
+{
+  if( refs[1] == refs[0] + 8 && refs[2] == refs[1] + 8 && refs[3] == refs[2] + 8 )
+  {
+    xGetFourSadsH8_neon<width>( param, refs[0], sads );
+  }
+  else
+  {
+    xGetFourSads_neon<width>( param, refs, sads );
+  }
+}
+void selectRasterFourSads_neon( DistParam& params )
+{
+  const int width = params.org.width;
+  if( params.org.height != width || params.subShift != 1 || params.bitDepth != 10 || params.compID != COMP_Y ||
+      params.applyWeight || params.org.stride < width || params.cur.stride < width + 24 )
+  {
+    return;
+  }
+  if( width == 16 && params.sadFourPositions == xGetFourSads_neon<16> )
+  {
+    params.sadFourPositions = xGetFourSadsWithH8_neon<16>;
+  }
+  else if( width == 32 && params.sadFourPositions == xGetFourSads_neon<32> )
+  {
+    params.sadFourPositions = xGetFourSadsWithH8_neon<32>;
+  }
+}
+#endif
+
 static inline void calcWeightedMSE8( int16x8_t org, int16x8_t curr, int32x4_t fixedPTweight0, int32x4_t fixedPTweight1,
                                      int64x2_t* acc0, int64x2_t* acc1 )
 {

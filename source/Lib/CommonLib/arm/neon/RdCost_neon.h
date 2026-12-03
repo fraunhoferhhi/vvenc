@@ -54,6 +54,10 @@ namespace vvenc
 
 #if ENABLE_SIMD_OPT_DIST && defined( TARGET_SIMD_ARM )
 
+#if defined( __aarch64__ )
+void selectRasterFourSads_neon( DistParam& params );
+#endif
+
 template<int width>
 Distortion xGetHADs_neon( const DistParam& rcDtParam );
 

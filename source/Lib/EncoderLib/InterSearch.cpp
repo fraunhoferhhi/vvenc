@@ -57,6 +57,10 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/dtrace_buffer.h"
 #include "CommonLib/TimeProfiler.h"
 
+#if ENABLE_SIMD_OPT_DIST && defined( TARGET_SIMD_ARM ) && defined( __aarch64__ )
+#include "CommonLib/arm/neon/RdCost_neon.h"
+#endif
+
 #include <algorithm>
 #include <math.h>
 
@@ -2684,47 +2688,47 @@ void InterSearch::xTZSearch( const CodingUnit& cu,
     xTZ2PointSearch( cStruct );
   }
 
-  // raster search if distance is too big
-  if( bUseAdaptiveRaster )
+  // Raster search if the distance is too large.
+  const auto searchRaster = [&]( const SearchRange& bounds, int step )
   {
-    int iWindowSize     = iRaster;
-    SearchRange localsr = sr;
-
-    if( !( bEnableRasterSearch && ( ( ( int ) ( cStruct.uiBestDistance ) >= iRaster ) ) ) )
+#if ENABLE_SIMD_OPT_DIST && defined( TARGET_SIMD_ARM ) && defined( __aarch64__ )
+    const FpSadFourPositions previous = m_cDistParam.sadFourPositions;
+    if( step == 8 )
     {
-      iWindowSize++;
-      localsr.left    /= 2;
-      localsr.right   /= 2;
-      localsr.top     /= 2;
-      localsr.bottom  /= 2;
+      selectRasterFourSads_neon( m_cDistParam );
     }
-
-    cStruct.uiBestDistance = iWindowSize;
-
-    for( iStartY = localsr.top; iStartY <= localsr.bottom; iStartY += iWindowSize )
+#endif
+    cStruct.uiBestDistance = step;
+    for( iStartY = bounds.top; iStartY <= bounds.bottom; iStartY += step )
     {
-      for( iStartX = localsr.left; iStartX <= localsr.right; iStartX += iWindowSize )
+      for( iStartX = bounds.left; iStartX <= bounds.right; iStartX += step )
       {
-        xTZSearchQueued( cStruct, iStartX, iStartY, 0, iWindowSize );
+        xTZSearchQueued( cStruct, iStartX, iStartY, 0, step );
       }
     }
     xTZSearchFlush( cStruct );
-  }
-  else
-  {
-    if( bEnableRasterSearch && ( ( ( int ) ( cStruct.uiBestDistance ) >= iRaster ) || bAlwaysRasterSearch ) )
-    {
-      cStruct.uiBestDistance = iRaster;
+#if ENABLE_SIMD_OPT_DIST && defined( TARGET_SIMD_ARM ) && defined( __aarch64__ )
+    m_cDistParam.sadFourPositions = previous;
+#endif
+  };
 
-      for( iStartY = sr.top; iStartY <= sr.bottom; iStartY += iRaster )
-      {
-        for( iStartX = sr.left; iStartX <= sr.right; iStartX += iRaster )
-        {
-          xTZSearchQueued( cStruct, iStartX, iStartY, 0, iRaster );
-        }
-      }
-      xTZSearchFlush( cStruct );
+  if( bUseAdaptiveRaster )
+  {
+    int step = iRaster;
+    SearchRange bounds = sr;
+    if( !( bEnableRasterSearch && static_cast<int>( cStruct.uiBestDistance ) >= iRaster ) )
+    {
+      ++step;
+      bounds.left /= 2;
+      bounds.right /= 2;
+      bounds.top /= 2;
+      bounds.bottom /= 2;
     }
+    searchRaster( bounds, step );
+  }
+  else if( bEnableRasterSearch && ( static_cast<int>( cStruct.uiBestDistance ) >= iRaster || bAlwaysRasterSearch ) )
+  {
+    searchRaster( sr, iRaster );
   }
 
   // raster refinement
