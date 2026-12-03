@@ -2903,9 +2903,9 @@ void EncGOP::xAddFilmGrainParameters( const FgaTask& task )
   // rest of its GOP, so its set already starts after every written picture; the one exception, an IDR without leading
   // pictures (idr_no_radl), coded after the pictures before it in output order, carries the message anyway.
   int startPoc = task.startPoc;
-  if( !m_fgcWrittenPocs.empty() )
+  if( !m_fgcWritten.empty() )
   {
-    startPoc = std::max( startPoc, *m_fgcWrittenPocs.rbegin() + 1 );
+    startPoc = std::max( startPoc, m_fgcWritten.rbegin()->first + 1 );
   }
   m_fgcByStartPoc.erase( m_fgcByStartPoc.lower_bound( startPoc ), m_fgcByStartPoc.end() );
   m_fgcByStartPoc[ startPoc ] = param;
@@ -2949,23 +2949,42 @@ SeiFgc EncGOP::xFilmGrainSei( const FilmGrainParam& param, ChromaFormat chromaFo
 // layer video sequence (the leading pictures of an IDR, of which the first in output order is not known in coding
 // order). Decoding from a CRA, vvdec skips its RASL pictures but applies their messages to the next decoded picture, so
 // the first picture after RASL pictures with a message gets one as well.
-bool EncGOP::xFilmGrainSeiNeeded( const Slice& slice, const SeiFgc& sei, ChromaFormat chromaFormat )
+// The parameters of the picture before are those of its parameter set, also when it isn't written yet. A message fitted
+// to the grain the coding lost (scaled, --fga 2 and 3) is known only when its picture is written: it is compared with
+// the message in effect for the picture before, and sent when that picture isn't written yet.
+bool EncGOP::xFilmGrainSeiNeeded( const Slice& slice, const SeiFgc& sei, ChromaFormat chromaFormat, bool scaled )
 {
   if( slice.isIDRorBLA() )
   {
-    m_fgcWrittenPocs.clear();   // a new coded layer video sequence, where no earlier message persists
+    m_fgcWritten.clear();   // a new coded layer video sequence, where no earlier message persists
   }
   const bool rasl         = slice.nalUnitType == VVENC_NAL_UNIT_CODED_SLICE_RASL;
   const bool randomAccess = slice.isIRAP() || slice.picHeader->gdrPic;
-  const bool firstWritten = m_fgcWrittenPocs.lower_bound( slice.poc ) == m_fgcWrittenPocs.begin();
+  const bool firstWritten = m_fgcWritten.lower_bound( slice.poc ) == m_fgcWritten.begin();
   const bool afterRasl    = !rasl && m_fgcRaslSeiPending;
-  const bool changed      = !sameFilmGrainCharacteristics( xFilmGrainSei( xFilmGrainParametersAt( slice.poc - 1 ), chromaFormat ), sei );
+  const auto before       = m_fgcWritten.find( slice.poc - 1 );
+  bool changed;
+  if( scaled )
+  {
+    changed = before == m_fgcWritten.end() || !sameFilmGrainCharacteristics( before->second, sei );
+  }
+  else
+  {
+    const SeiFgc beforeSei = xFilmGrainSei( xFilmGrainParametersAt( slice.poc - 1 ), chromaFormat );
+#if DEBUG_EXTRA_CHECKS
+    // a parameter set never applies to pictures written before it was added (xAddFilmGrainParameters)
+    CHECK( before != m_fgcWritten.end() && !sameFilmGrainCharacteristics( before->second, beforeSei ),
+           "the film grain parameters of a written picture changed" );
+#endif
+    changed = !sameFilmGrainCharacteristics( beforeSei, sei );
+  }
   const bool needed       = !sei.fgcPersistenceFlag || randomAccess || firstWritten || afterRasl || changed;
 
-  m_fgcWrittenPocs.insert( slice.poc );
-  while( m_fgcWrittenPocs.size() > FGC_SEI_HISTORY )
+  // in effect for this picture: its own message, or the same characteristics as the picture before
+  m_fgcWritten[ slice.poc ] = sei;
+  while( m_fgcWritten.size() > FGC_SEI_HISTORY )
   {
-    m_fgcWrittenPocs.erase( m_fgcWrittenPocs.begin() );
+    m_fgcWritten.erase( m_fgcWritten.begin() );
   }
   m_fgcRaslSeiPending = rasl && ( m_fgcRaslSeiPending || needed );
   return needed;
@@ -3425,14 +3444,13 @@ void EncGOP::xWriteLeadingSEIs( Picture& pic, AccessUnitList& accessUnit )
     }
 
     SeiFgc sei = xFilmGrainSei( xFilmGrainParametersAt( slice->poc ), pic.chromaFormat );
-    // With the improved analysis (--fga 2 and 3), every picture's message is scaled to the grain its coding lost, so every
-    // picture carries one.
+    // With the improved analysis (--fga 2 and 3), every picture's message is scaled to the grain its coding lost.
     const bool scaled = xFitsLostGrain();
     if( scaled )
     {
       xScaleToLostGrain( pic, *slice, sei );
     }
-    if( xFilmGrainSeiNeeded( *slice, sei, pic.chromaFormat ) || scaled )
+    if( xFilmGrainSeiNeeded( *slice, sei, pic.chromaFormat, scaled ) )
     {
       leadingSeiMessages.push_back( new SeiFgc( sei ) );
     }

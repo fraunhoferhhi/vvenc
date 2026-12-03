@@ -217,6 +217,8 @@ public:
   }
   Distortion     getCostOfVectorWithPredictor( const int x, const int y, const unsigned imvShift )  { return getCost( getBitsOfVectorWithPredictor( x, y, imvShift ) ); }
   uint32_t       getBitsOfVectorWithPredictor( const int x, const int y, const unsigned imvShift )  { return getBitsOfVectorHor( x, imvShift ) + getBitsOfVectorVer( y, imvShift ); }
+  // the Exp-Golomb bits of an MVD by itself (no predictor, no cost scale), its components shifted right by shift
+  static uint32_t getMvdBits( const Mv& mvd, const unsigned shift ) { return xGetExpGolombNumberOfBits( mvd.hor >> shift ) + xGetExpGolombNumberOfBits( mvd.ver >> shift ); }
   // the two halves of getBitsOfVectorWithPredictor: each depends on one component only
   uint32_t       getBitsOfVectorHor( const int x, const unsigned imvShift ) const { return xGetExpGolombNumberOfBits( ( ( x * ( 1 << m_iCostScale ) ) - m_mvPredictor.hor ) >> imvShift ); }
   uint32_t       getBitsOfVectorVer( const int y, const unsigned imvShift ) const { return xGetExpGolombNumberOfBits( ( ( y * ( 1 << m_iCostScale ) ) - m_mvPredictor.ver ) >> imvShift ); }

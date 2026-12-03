@@ -2280,6 +2280,26 @@ void CABACWriter::residual_coding( const TransformUnit& tu, ComponentID compID, 
   CoeffCodingContext  cctx    ( tu, compID, signHiding, false, m_tplBuf, tu.lastPos[compID] );
   const TCoeffSig*    coeff   = tu.getCoeffs( compID ).buf;
 
+#if DEBUG_EXTRA_CHECKS
+  {
+    // The Rice parameter template (CoeffCodingContext::templateAbsSum) reads up to two rows and columns past the coded
+    // area of a block wider or higher than JVET_C0024_ZERO_OUT_TH. The decoder sees zeros there, so these levels must be
+    // zero. The quantizers don't clear the whole level buffer of such a block: DepQuant::xQuantDQ clears only its first
+    // JVET_C0024_ZERO_OUT_TH + 2 rows (levelRowsToClear).
+    const unsigned w = tu.blocks[compID].width;
+    const unsigned h = tu.blocks[compID].height;
+    const unsigned codedW = std::min<unsigned>( w, JVET_C0024_ZERO_OUT_TH );
+    const unsigned codedH = std::min<unsigned>( h, JVET_C0024_ZERO_OUT_TH );
+    for( unsigned y = 0; y < std::min( h, codedH + 2 ); y++ )
+    {
+      for( unsigned x = y < codedH ? codedW : 0; x < std::min( w, codedW + 2 ); x++ )
+      {
+        CHECK( coeff[y * w + x] != 0, "level outside the coded area read by the Rice parameter template isn't zero" );
+      }
+    }
+  }
+#endif
+
   // determine and set last coeff position and sig group flags
   int                      scanPosLast = tu.lastPos[compID];
   std::bitset<MLS_GRP_NUM> sigGroupFlags;

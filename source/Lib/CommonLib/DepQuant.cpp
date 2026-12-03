@@ -854,49 +854,6 @@ namespace DQIntern
     dequant( qCoeff, tCoeff, scan, lastScanIdx, area.width, area.height, shift, invQScale, enableScalingLists ? piDequantCoef : nullptr, minTCoeff, maxTCoeff );
   }
 
-  bool Quantizer::preQuantCoeff( const TCoeff absCoeff, PQData* pqData, int quanCoeff ) const
-  {
-    int64_t scaledOrg = int64_t( absCoeff ) * quanCoeff;
-    TCoeff  qIdx      = TCoeff( ( scaledOrg + m_QAdd ) >> m_QShift );
-
-    if( qIdx < 0 )
-    {
-      int64_t scaledAdd = m_DistStepAdd - scaledOrg * m_DistOrgFact;
-      PQData& pq_a      = pqData[1];
-      PQData& pq_b      = pqData[2];
-
-      pq_a.deltaDist    = ( ( scaledAdd + 0 * m_DistStepAdd ) * 1 + m_DistAdd ) >> m_DistShift;
-      pq_a.absLevel     = 1;
-
-      pq_b.deltaDist    = ( ( scaledAdd + 1 * m_DistStepAdd ) * 2 + m_DistAdd ) >> m_DistShift;
-      pq_b.absLevel     = 1;
-      
-      return true;
-    }
-     
-    qIdx              = std::max<TCoeff>( 1, std::min<TCoeff>( m_maxQIdx, qIdx ) );
-    int64_t scaledAdd = qIdx * m_DistStepAdd - scaledOrg * m_DistOrgFact;
-
-    PQData& pq_a      = pqData[( qIdx + 0 ) & 3];
-    PQData& pq_b      = pqData[( qIdx + 1 ) & 3];
-    PQData& pq_c      = pqData[( qIdx + 2 ) & 3];
-    PQData& pq_d      = pqData[( qIdx + 3 ) & 3];
-
-    pq_a.deltaDist    = ( ( scaledAdd + 0 * m_DistStepAdd ) * ( qIdx + 0 ) + m_DistAdd ) >> m_DistShift;
-    pq_a.absLevel     = ( qIdx + 1 ) >> 1;
-
-    pq_b.deltaDist    = ( ( scaledAdd + 1 * m_DistStepAdd ) * ( qIdx + 1 ) + m_DistAdd ) >> m_DistShift;
-    pq_b.absLevel     = ( qIdx + 2 ) >> 1;
-
-    pq_c.deltaDist    = ( ( scaledAdd + 2 * m_DistStepAdd ) * ( qIdx + 2 ) + m_DistAdd ) >> m_DistShift;
-    pq_c.absLevel     = ( qIdx + 3 ) >> 1;
-
-    pq_d.deltaDist    = ( ( scaledAdd + 3 * m_DistStepAdd ) * ( qIdx + 3 ) + m_DistAdd ) >> m_DistShift;
-    pq_d.absLevel     = ( qIdx + 4 ) >> 1;
-
-    return false;
-  }
-
   const int32_t g_goRiceBits[4][RICEMAX] =
   {
     { 32768,  65536,  98304, 131072, 163840, 196608, 262144, 262144, 327680, 327680, 327680, 327680, 393216, 393216, 393216, 393216, 393216, 393216, 393216, 393216, 458752, 458752, 458752, 458752, 458752, 458752, 458752, 458752, 458752, 458752, 458752, 458752},
@@ -1244,12 +1201,17 @@ void DepQuant::xQuantDQ( TransformUnit& tu, const CCoeffBuf& srcCoeff, const Com
 
   // Chroma in P and B slices: when no path can beat the all-zero TU, skip the trellis (qCoeff and absSum are already 0).
   // Not in I slices, where the proof rarely succeeds and costs more than it saves.
-  if( isChroma( compID ) && !enableScalingLists && !tu.cs->slice->isIntra()
-      && xProvesAllZero( tuPars, tCoeff, firstTestPos, defaultQuantisationCoefficient ) )
+  // The proof is a lower bound of the trellis's costs kept in sync by hand: the extra checks (DEBUG_EXTRA_CHECKS) run the
+  // trellis anyway and check that it agrees.
+  const bool provenAllZero = isChroma( compID ) && !enableScalingLists && !tu.cs->slice->isIntra()
+                             && xProvesAllZero( tuPars, tCoeff, firstTestPos, defaultQuantisationCoefficient );
+#if !DEBUG_EXTRA_CHECKS
+  if( provenAllZero )
   {
     tu.lastPos[compID] = -1;
     return;
   }
+#endif
 
   m_commonCtx.reset( tuPars, *this );
   for( int k = 0; k < 4; k++ )
@@ -1325,6 +1287,9 @@ void DepQuant::xQuantDQ( TransformUnit& tu, const CCoeffBuf& srcCoeff, const Com
   absSum = sum;
 
   tu.lastPos[compID] = scanIdx - 1;
+#if DEBUG_EXTRA_CHECKS
+  CHECK( provenAllZero && scanIdx > 0, "xProvesAllZero proved a TU all zero that the trellis codes with levels" );
+#endif
 }
 
 void DepQuant::xDequantDQ( const TransformUnit& tu,  CoeffBuf& recCoeff, const ComponentID compID, const QpParam& cQP, bool enableScalingLists, int* piDequantCoef )

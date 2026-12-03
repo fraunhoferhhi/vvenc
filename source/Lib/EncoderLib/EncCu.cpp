@@ -4337,13 +4337,15 @@ double EncCu::xCalcDistortion(CodingStructure *&cur_CS, ChannelType chType, int 
   unsigned int uiMvBits = 0;
   unsigned imvShift = imv == IMV_HPEL ? 1 : (imv << 1);
   const CodingUnit& cu = *cur_CS->getCU( chType, TREE_D);
-  if (cu.interDir != 2)
+  // the bits of the MVDs themselves: not RdCost::getBitsOfVectorWithPredictor, which subtracts the MV predictor and
+  // applies the cost scale the last motion search left in RdCost
+  const unsigned mvdShift = imvShift + MV_FRACTIONAL_BITS_DIFF;
+  for( int l = 0; l < NUM_REF_PIC_LIST_01; l++ )
   {
-    uiMvBits += m_cRdCost.getBitsOfVectorWithPredictor(cu.mvd[0][0].hor, cu.mvd[0][0].ver, imvShift + MV_FRACTIONAL_BITS_DIFF);
-  }
-  if (cu.interDir != 1)
-  {
-    uiMvBits += m_cRdCost.getBitsOfVectorWithPredictor(cu.mvd[1][0].hor, cu.mvd[1][0].ver, imvShift + MV_FRACTIONAL_BITS_DIFF);
+    if( cu.interDir & ( 1 << l ) )
+    {
+      uiMvBits += RdCost::getMvdBits( cu.mvd[l][0], mvdShift );
+    }
   }
   return (double(currDist1) + (double)m_cRdCost.getCost(uiMvBits));
 }

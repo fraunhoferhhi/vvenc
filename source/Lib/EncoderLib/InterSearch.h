@@ -877,7 +877,6 @@ private:
   CPelBuf     xSymPred                ( const CodingUnit& cu, RefPicList refList, const MvField& mvField, PelUnitBuf& predStorage );
   CPelBuf     xSymHighFreq            ( const CodingUnit& cu, CPelUnitBuf& origBuf, const CPelBuf& predBufA );
   Distortion  xSymHadCost             ( const CodingUnit& cu, const CPelBuf& highFreqA, const CPelBuf& predBufB, RefPicList eTarRefPicList );
-  CPelBuf     xPredSymLuma            ( const CodingUnit& cu, const Picture* refPic, const Mv& mv, PelUnitBuf& predBuf );
   CPelBuf     xPredLumaReadOnly       ( const CodingUnit& cu, const Picture* refPic, const Mv& mv, PelUnitBuf& predBuf );
   Distortion  xSymRefineMvSearch      ( CodingUnit& cu, CPelUnitBuf& origBuf, Mv& rcMvCurPred, Mv& rcMvTarPred, RefPicList refPicList,
                                         MvField& rCurMvField, MvField& rTarMvField, Distortion uiMinCost, int searchPattern, int nSearchStepShift, uint32_t uiMaxSearchRounds, int BcwIdx );
