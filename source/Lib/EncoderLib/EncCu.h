@@ -265,6 +265,10 @@ private:
   std::vector<CtxPair>  m_CtxBuffer;
   CtxPair*              m_CurrCtx;
   bool                  m_startCtxPending;  ///< reset the estimator to m_CurrCtx->start before its next read (see xCheckBestMode)
+#if DEBUG_EXTRA_CHECKS
+  Ctx                   m_pendingCtx;       ///< the estimator's contexts when the reset became pending, which no one may change
+  void xCheckPendingCtxUnused() const;
+#endif
   CtxCache*             m_CtxCache;
 
   //  Data : encoder control
@@ -371,6 +375,7 @@ private:
   bool xCheckBestMode         ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const EncTestMode& encTestmode, const bool useEDO = false );
   void xRestoreStartCtx       ();
   void xSetStartCtx           ();
+  void xEndPendingCtx         ();
 
   void xCheckRDCostIntra      ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const EncTestMode& encTestMode );
   void xCheckRDCostInter      ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm, const EncTestMode& encTestMode );
@@ -413,6 +418,7 @@ private:
   unsigned int updateRdCheckingNum    ( MergeItemList&, double threshold, unsigned int numMergeSatdCand );
 
   void    generateGeoCandChroma       ( CodingStructure* tempCS, Partitioner& partitioner, const EncTestMode& encTestMode, const MergeCtx& gpmMergeCtx, int mergeCand, PelUnitBuf& geoBuffer );
+  void    xPredRegularMerge           ( CodingUnit& cu, PelUnitBuf& dstBuf );
   void    generateMergePrediction     ( const UnitArea& unitArea, MergeItem* mergeItem, CodingUnit& cu, bool luma, bool chroma,
                                         PelUnitBuf& dstBuf, bool finalRd, bool forceNoResidual, PelUnitBuf* predBuf1, PelUnitBuf* predBuf2 );
   double  calcLumaCost4MergePrediction( const TempCtx& ctxStart, const PelUnitBuf& predBuf, double lambda, CodingUnit& pu, DistParam& distParam, uint64_t* knownFracBits = nullptr,

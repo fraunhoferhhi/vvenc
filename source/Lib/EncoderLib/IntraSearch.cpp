@@ -1782,8 +1782,9 @@ void IntraSearch::xIntraCodingLumaQT(CodingStructure& cs, Partitioner& partition
       {
         trGrpBestCost = MAX_DOUBLE;
       }
-      // LFNST is only tested with the first transform, and ISP transforms a different block each time
-      m_pcTrQuant->keepPrimaryCoeffs( modeId == 0 && !cu.ispMode && startLfnstIdx != endLfnstIdx );
+      // LFNST is only tested with the first transform, and ISP transforms a different block each time. Where the LFNST
+      // candidates use the first one's primary transform (lfnstPrimaryOfDct2), they don't read kept coefficients.
+      m_pcTrQuant->keepPrimaryCoeffs( modeId == 0 && !cu.ispMode && startLfnstIdx != endLfnstIdx && lfnstPrimaryOfDct2 == LFNST_PRIMARY_NEW );
       for (int lfnstIdx = startLfnstIdx; lfnstIdx <= endLfnstIdx; lfnstIdx++)
       {
         if (lfnstIdx && modeId)
@@ -2137,12 +2138,8 @@ const IntraSearch::LumaResi* IntraSearch::takeLumaResiOfSearch( const CodingUnit
   }
   m_modeBestResi.known = false;
 
-  // the contexts luma's residual_coding codes outside transform skip (CoeffCodingContext, ContextModelling.cpp), and
-  // its transform skip flag
   Ctx& ctx = m_CABACEstimator->getCtx();
-  for( const CtxSet& set : { Ctx::SigCoeffGroup[CH_L], Ctx::LastX[CH_L], Ctx::LastY[CH_L], Ctx::SigFlag[CH_L],
-                             Ctx::SigFlag[CH_L + 2], Ctx::SigFlag[CH_L + 4], Ctx::ParFlag[CH_L], Ctx::GtxFlag[CH_L],
-                             Ctx::GtxFlag[CH_L + 2], Ctx::TransformSkipFlag } )
+  for( const CtxSet& set : Ctx::residualCodingSets( CH_L ) )
   {
     ctx = SubCtx( set, m_modeBestResi.ctx );
   }

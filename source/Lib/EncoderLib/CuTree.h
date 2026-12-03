@@ -94,10 +94,6 @@ typedef void ( *TplPredBlockFn )( const Pel* src, ptrdiff_t srcStride, int fx, i
 template<int N>
 void tplPredBlockCore( const Pel* src, ptrdiff_t srcStride, int fx, int fy, Pel* dst );
 
-// One row of 2x2 averages, ( a + b + c + d + 2 ) >> 2.
-typedef void ( *TplDownsampleRowFn )( const Pel* src, ptrdiff_t srcStride, Pel* dst, int dstWidth );
-
-void tplDownsampleRowCore( const Pel* src, ptrdiff_t srcStride, Pel* dst, int dstWidth );
 
 // ====================================================================================================================
 // CU-tree adaptive quantization
@@ -143,14 +139,12 @@ public:
     int          lastPoc;       // the highest POC received
     bool         flush;         // no more pictures will arrive
   };
-  static bool     isCodedAsIdr( bool isIrap, int poc, bool cra, bool poc0idr, bool& idrAbove0 );
   static RefState refState    ( int refPoc, int refCodingNum, const RefContext& ctx );
   static bool     selectRefs  ( const GOPEntry& gopEntry, const RefContext& ctx,
                                 const std::function<int( int )>& codingNumOf, int refPoc[2] );
 
   TplCodeBlockFn     m_codeBlock[NUM_TPL_BLK_SIZES];   // kernels per block size, SIMD where available
   TplPredBlockFn     m_predBlock[NUM_TPL_BLK_SIZES];
-  TplDownsampleRowFn m_downsampleRow;
 
 #if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_OPT
   void initCuTree_X86();

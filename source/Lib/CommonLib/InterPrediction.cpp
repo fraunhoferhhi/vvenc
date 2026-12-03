@@ -597,7 +597,7 @@ void InterPrediction::xSubPuMC(CodingUnit& cu, PelUnitBuf& predBuf, const RefPic
       subCu.UnitArea::operator=(UnitArea(cu.chromaFormat, Area(x, y, dx, dy)));
       subCu = curMi;
       PelUnitBuf subPredBuf = predBuf.subBuf(UnitAreaRelative(cu, subCu));
-      subCu.mcControl = (cu.mcControl >> 1) << 1;
+      subCu.mcControl = cu.mcControl & ~CodingUnit::MCC_NO_BDOF;
       subCu.mvRefine = false;
       motionCompensation(subCu, subPredBuf, eRefPicList);
       secDim = later - secStep;
@@ -1283,8 +1283,13 @@ void DMVR::xProcessDMVR( const CodingUnit& cu, PelUnitBuf& pcYuvDst, const ClpRn
   bool bioAppliedType[MAX_NUM_SUBCU_DMVR] = { false, };
 
   // Do refinement search. A chroma-only call comes after a luma call for this CU, whose refinement the caller restored,
-  // and BDOF only touches luma.
-  if( !cu.mccNoLuma() )
+  // and BDOF only touches luma. The extra checks (DEBUG_EXTRA_CHECKS) search anyway and compare with the one restored.
+#if DEBUG_EXTRA_CHECKS
+  const int numSubCu = ( cu.lumaSize().height / dy ) * ( cu.lumaSize().width / dx );
+  Mv        restoredMvd[MAX_NUM_SUBCU_DMVR];
+  std::copy_n( cu.mvdL0SubPu, numSubCu, restoredMvd );
+#endif
+  if( !cu.mccNoLuma() || DEBUG_EXTRA_CHECKS )
   {
     const int bilinearBufStride = (cu.Y().width + (2 * DMVR_NUM_ITERATION));
     const int padSize = DMVR_NUM_ITERATION << 1;
@@ -1408,6 +1413,10 @@ void DMVR::xProcessDMVR( const CodingUnit& cu, PelUnitBuf& pcYuvDst, const ClpRn
       }
     }
   }
+#if DEBUG_EXTRA_CHECKS
+  CHECK( cu.mccNoLuma() && !std::equal( restoredMvd, restoredMvd + numSubCu, cu.mvdL0SubPu ),
+         "a chroma-only DMVR call needs the refinement of the luma call restored in mvdL0SubPu" );
+#endif
 
   // Final MC
   CodingUnit subCu = cu;
@@ -1761,6 +1770,11 @@ void InterPredInterpolation::xPredAffineBlk(const ComponentID compID, const Codi
     return;
   }
 
+#if DEBUG_EXTRA_CHECKS
+  bool checkCuCall = false;
+  std::vector<Pel> cuPred;
+  std::vector<Mv>  cuStoredMv;
+#endif
   if (compID == COMP_Y && xFpAffineLumaCU[enablePROF][bi])
   {
     // the whole luma loop below in one SIMD call, which saves two calls and their argument set-up per sub-block (the
@@ -1801,7 +1815,19 @@ void InterPredInterpolation::xPredAffineBlk(const ComponentID compID, const Codi
       }
     }
 #endif
+#if DEBUG_EXTRA_CHECKS
+    // The CU call does the sub-block loop below: the extra checks run the loop as well and check that both give the same
+    // prediction and stored MVs.
+    cuPred.resize( cxWidth * cxHeight );
+    for (int h = 0; h < cxHeight; h++)
+    {
+      std::copy_n( dstBuf.bufAt(0, h), cxWidth, cuPred.data() + h * cxWidth );
+    }
+    cuStoredMv.assign( m_storedMv, m_storedMv + MVBUFFER_SIZE * MVBUFFER_SIZE );
+    checkCuCall = true;
+#else
     return;
+#endif
   }
 
   for (int h = 0; h < cxHeight; h += blockHeight)
@@ -1946,6 +1972,16 @@ void InterPredInterpolation::xPredAffineBlk(const ComponentID compID, const Codi
       }
     }
   }
+#if DEBUG_EXTRA_CHECKS
+  if( checkCuCall )
+  {
+    for (int h = 0; h < cxHeight; h++)
+    {
+      CHECK( !std::equal( cuPred.data() + h * cxWidth, cuPred.data() + ( h + 1 ) * cxWidth, dstBuf.bufAt(0, h) ), "the affine luma CU call's prediction differs from the sub-block loop's" );
+    }
+    CHECK( !std::equal( cuStoredMv.begin(), cuStoredMv.end(), m_storedMv ), "the affine luma CU call's stored MVs differ from the sub-block loop's" );
+  }
+#endif
 }
 
 bool InterPredInterpolation::xIsAffineMvInRangeFPP( const CodingUnit &cu, const Mv* _mv, const int ifpLines, const int mvPrecShift )

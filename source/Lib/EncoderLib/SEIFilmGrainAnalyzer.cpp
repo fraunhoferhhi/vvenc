@@ -45,6 +45,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "CommonLib/Picture.h"
 #include "CommonLib/Rom.h"
+#include "CommonLib/TrQuant_EMT.h"
 
 #include <algorithm>
 #include <cmath>
@@ -430,10 +431,10 @@ struct BlockStats
 };
 
 // Mean and standard deviation of a 16x16 block.
-BlockStats meanStdDev( const FgaRowKernels& k, const Plane& p, int x0, int y0 )
+BlockStats meanStdDev( const Plane& p, int x0, int y0 )
 {
   int64_t sum = 0, sumSq = 0;
-  k.blockSums( p.row( y0 ) + x0, p.width, sum, sumSq );
+  g_pelBufOP.sumAndSumSquares( p.row( y0 ) + x0, p.width, 16, 16, sum, sumSq );
   const int n = 16 * 16;
   const double variance = ( (double) sumSq - (double) sum * sum / n ) / n;
   return { (int) ( sum / n ), std::sqrt( std::max( variance, 0.0 ) ) };
@@ -448,14 +449,13 @@ static bool isFlatBlock( const FgaRowKernels& k, const Plane& mask, const Plane&
   {
     return false;
   }
-  stats = meanStdDev( k, denoised, x, y );
+  stats = meanStdDev( denoised, x, y );
   return 2 * stats.stddev < ( maxStrength >> 1 );
 }
 
 // The 16x16 blocks of a luma picture (whole blocks only, raster order, `columns` per row): per block its value when its
 // 256 samples are equal (256 * sumSq == sum^2), else -1; per 8-bit mean the number of blocks.
-static std::vector<int> constantBlockValues( const FgaRowKernels& k, const CPelBuf& luma, int bitDepth, int& columns,
-                                             std::vector<int>& blocksAtLevel )
+static std::vector<int> constantBlockValues( const CPelBuf& luma, int bitDepth, int& columns, std::vector<int>& blocksAtLevel )
 {
   constexpr int N = 16;
   columns = (int) luma.width / N;
@@ -467,7 +467,7 @@ static std::vector<int> constantBlockValues( const FgaRowKernels& k, const CPelB
     for( int x = 0; x + N <= (int) luma.width; x += N )
     {
       int64_t sum = 0, sumSq = 0;
-      k.blockSums( luma.bufAt( x, y ), luma.stride, sum, sumSq );
+      g_pelBufOP.sumAndSumSquares( luma.bufAt( x, y ), luma.stride, N, N, sum, sumSq );
       const int mean = (int) ( sum / ( N * N ) );
       blocksAtLevel[ mean >> ( bitDepth - BIT_DEPTH_8 ) ]++;
       values.push_back( N * N * sumSq == sum * sum ? mean : -1 );
@@ -478,11 +478,11 @@ static std::vector<int> constantBlockValues( const FgaRowKernels& k, const CPelB
 
 // The grain-free plateaus of a luma picture (see PLATEAU_MIN_BLOCKS): the qualifying values, at most MAX_PLATEAUS, most
 // constant blocks first (ties: the lower value).
-static std::vector<int> findPlateaus( const FgaRowKernels& k, const CPelBuf& luma, int bitDepth )
+static std::vector<int> findPlateaus( const CPelBuf& luma, int bitDepth )
 {
   int columns = 0;
   std::vector<int> blocksAtLevel;
-  const std::vector<int> values = constantBlockValues( k, luma, bitDepth, columns, blocksAtLevel );
+  const std::vector<int> values = constantBlockValues( luma, bitDepth, columns, blocksAtLevel );
   const int numBlocks = (int) values.size(), shift = bitDepth - BIT_DEPTH_8;
 
   // per value: its constant blocks, and those of them with a constant block of the same value beside, above or below
@@ -533,11 +533,11 @@ static std::vector<int> findPlateaus( const FgaRowKernels& k, const CPelBuf& lum
 }
 
 // Energy of the high frequencies (REPEATED_GRAIN_MIN_FREQ) of the 16x16 DCT of a block.
-static double highFrequencyEnergy( const FgaRowKernels& k, const Pel* src, int stride, int bitDepth )
+static double highFrequencyEnergy( const Pel* src, int stride, int bitDepth )
 {
-  constexpr int N = 16;   // squaredDct16's block size
+  constexpr int N = 16;   // fgaSquaredDct16's block size
   double spectrum[ N * N ] = {};
-  k.squaredDct16( src, stride, ( 1 << ( bitDepth + 4 ) ) - 1, spectrum );
+  fgaSquaredDct16( src, stride, ( 1 << ( bitDepth + 4 ) ) - 1, spectrum );
   double energy = 0.0;
   for( int u = 0; u < N; u++ )
   {
@@ -871,19 +871,6 @@ bool fgaIsZeroBlockCore( const Pel* src, int stride )
   return true;
 }
 
-void fgaBlockSumsCore( const Pel* src, int stride, int64_t& sum, int64_t& sumSq )
-{
-  sum = sumSq = 0;
-  for( int y = 0; y < 16; y++, src += stride )
-  {
-    for( int x = 0; x < 16; x++ )
-    {
-      sum   += src[ x ];
-      sumSq += src[ x ] * src[ x ];
-    }
-  }
-}
-
 void fgaResidualRowCore( const Pel* cur, const Pel* prev, const Pel* next, int n, Pel* dst )
 {
   if( next )
@@ -902,35 +889,25 @@ void fgaResidualRowCore( const Pel* cur, const Pel* prev, const Pel* next, int n
   }
 }
 
-// VVC's 16-point DCT-II as a matrix multiplication, as VTM's film grain analysis computes it.
-void fgaSquaredDct16Core( const Pel* src, int stride, int maxRange, double* sum )
+// VTM's film grain analysis computes the transform as a matrix multiplication; the transform's 16-point DCT-II
+// (g_tCoeffOps, a partial butterfly or SIMD) gives the same integers.
+void fgaSquaredDct16( const Pel* src, int stride, int maxRange, double* sum )
 {
   constexpr int N = 16;
-  const TMatrixCoeff* tr = g_trCoreDCT2P16[ TRANSFORM_FORWARD ][ 0 ];
-  int horizontal[ N ][ N ];   // [horizontal frequency][row]
-  for( int u = 0; u < N; u++ )
+  alignas( 32 ) TCoeff blk[ N * N ];
+  alignas( 32 ) TCoeff horizontal[ N * N ];   // [horizontal frequency][row]
+  alignas( 32 ) TCoeff coeff[ N * N ];        // [vertical frequency][horizontal frequency]
+  for( int y = 0; y < N; y++ )
   {
-    for( int y = 0; y < N; y++ )
-    {
-      const Pel* row = src + y * stride;
-      int acc = 0;
-      for( int k = 0; k < N; k++ )
-      {
-        acc += tr[ u * N + k ] * row[ k ];
-      }
-      horizontal[ u ][ y ] = ( acc + 128 ) >> 8;
-    }
+    std::copy_n( src + y * stride, N, blk + y * N );
   }
+  g_tCoeffOps.fastFwdDCT2[ 2 ]( blk, horizontal, 8, N, 0, 0 );
+  g_tCoeffOps.fastFwdDCT2[ 2 ]( horizontal, coeff, 8, N, 0, 0 );
   for( int u = 0; u < N; u++ )
   {
     for( int v = 0; v < N; v++ )
     {
-      int acc = 0;
-      for( int k = 0; k < N; k++ )
-      {
-        acc += horizontal[ u ][ k ] * tr[ v * N + k ];
-      }
-      const int64_t c = Clip3( -maxRange, maxRange, ( acc + 128 ) >> 8 );
+      const int64_t c = Clip3<TCoeff>( -maxRange, maxRange, coeff[ v * N + u ] );
       sum[ u * N + v ] += (double) ( c * c );
     }
   }
@@ -1027,8 +1004,6 @@ void FGAnalyzer::initKernels( FgaRowKernels& k )
   k.classify = classify;
   k.findEqual = fgaFindEqualCore;
   k.isZeroBlock  = fgaIsZeroBlockCore;
-  k.blockSums    = fgaBlockSumsCore;
-  k.squaredDct16 = fgaSquaredDct16Core;
   k.residualRow  = fgaResidualRowCore;
 #if ENABLE_SIMD_OPT_FGA && defined( TARGET_SIMD_X86 )
   initFGAnalyzerX86( k );
@@ -1296,7 +1271,7 @@ void FGAnalyzer::estimateGrainParameters( const CPelUnitBuf& orig, const CPelUni
   m_plateaus.clear();
   if( m_improved && m_doAnalysis[ COMP_Y ] )   // --fga 1 stays the VTM analysis
   {
-    m_plateaus = findPlateaus( m_kernels, orig.get( COMP_Y ), m_bitDepths[ CH_L ] );
+    m_plateaus = findPlateaus( orig.get( COMP_Y ), m_bitDepths[ CH_L ] );
   }
   for( int c = 0; c < numComp; c++ )
   {
@@ -1385,8 +1360,8 @@ bool FGAnalyzer::markMotionFailures( ComponentID compId )
       {
         continue;
       }
-      const double temporal = meanStdDev( m_kernels, m_grain[ compId ], x, y ).stddev;
-      const double spatial  = std::max( meanStdDev( m_kernels, m_scratch.spatial, x, y ).stddev, minSpatial );
+      const double temporal = meanStdDev( m_grain[ compId ], x, y ).stddev;
+      const double spatial  = std::max( meanStdDev( m_scratch.spatial, x, y ).stddev, minSpatial );
       numFlat++;
       if( temporal * temporal > MOTION_FAILURE_RATIO * m_grainWeight * spatial * spatial )
       {
@@ -1428,7 +1403,7 @@ void FGAnalyzer::measureFineDetail( ComponentID compId, const Plane& spatialGrai
           original[ j * BLOCK_SIZE + i ] = (Pel) ( rd[ i ] - rs[ i ] );
         }
       }
-      energy[ ( y / BLOCK_SIZE ) * blocksX + x / BLOCK_SIZE ] = highFrequencyEnergy( m_kernels, original, BLOCK_SIZE, bitDepth );
+      energy[ ( y / BLOCK_SIZE ) * blocksX + x / BLOCK_SIZE ] = highFrequencyEnergy( original, BLOCK_SIZE, bitDepth );
     }
   }
 }
@@ -1490,7 +1465,7 @@ void FGAnalyzer::addSmoothBlockPoints( ComponentID compId, std::vector<int>& mea
   {
     for( int x = 0; x + BLOCK_SIZE <= denoised.width; x += BLOCK_SIZE )
     {
-      const int mean = meanStdDev( m_kernels, denoised, x, y ).mean;
+      const int mean = meanStdDev( denoised, x, y ).mean;
       blockMeans   [ mean >> binShift ].push_back( mean );
       blockEnergies[ mean >> binShift ].push_back( m_fineEnergy[ compId ][ ( y / BLOCK_SIZE ) * blocksX + x / BLOCK_SIZE ] );
     }
@@ -1580,7 +1555,7 @@ void FGAnalyzer::measureRepeatedGrain( ComponentID compId )
       {
         continue;
       }
-      const double residualEnergy = highFrequencyEnergy( m_kernels, residual.row( y ) + x, residual.width, bitDepth );
+      const double residualEnergy = highFrequencyEnergy( residual.row( y ) + x, residual.width, bitDepth );
       if( residualEnergy > 0.0 )
       {
         const double originalEnergy = m_fineEnergy[ compId ][ ( y / BLOCK_SIZE ) * blocksX + x / BLOCK_SIZE ];
@@ -1695,7 +1670,7 @@ void FGAnalyzer::estimateComponent( ComponentID compId )
       // the residual's weight, less the grain it misses because it repeats (measureRepeatedGrain)
       const int    bin    = picStats.mean >> ( bitDepth - REPEATED_GRAIN_BIN_BITS );
       const double weight = m_grainWeight / m_repeatedGrainRatio[ compId ][ bin ];
-      blocks.push_back( { x, y, picStats.mean, meanStdDev( m_kernels, grain, x, y ).stddev / std::sqrt( weight ), weight } );
+      blocks.push_back( { x, y, picStats.mean, meanStdDev( grain, x, y ).stddev / std::sqrt( weight ), weight } );
     }
   }
 
@@ -1764,13 +1739,13 @@ void FGAnalyzer::estimateComponent( ComponentID compId )
     double* dctSum = m_squaredDctSums[ compId ][ b.mean ].data();
     if( m_grainWeight == 1 )
     {
-      m_kernels.squaredDct16( grain.row( b.y ) + b.x, grain.width, ( 1 << ( bitDepth + 4 ) ) - 1, dctSum );
+      fgaSquaredDct16( grain.row( b.y ) + b.x, grain.width, ( 1 << ( bitDepth + 4 ) ) - 1, dctSum );
     }
     else
     {
       // the spectrum in grain units, so that pictures with one or two neighbours add up correctly
       std::fill( blockDct.begin(), blockDct.end(), 0.0 );
-      m_kernels.squaredDct16( grain.row( b.y ) + b.x, grain.width, ( 1 << ( bitDepth + 4 ) ) - 1, blockDct.data() );
+      fgaSquaredDct16( grain.row( b.y ) + b.x, grain.width, ( 1 << ( bitDepth + 4 ) ) - 1, blockDct.data() );
       for( int i = 0; i < BLOCK_SIZE * BLOCK_SIZE; i++ )
       {
         dctSum[ i ] += blockDct[ i ] / b.weight;
@@ -3414,7 +3389,7 @@ int FGAnalyzer::limitCutoffPairs( std::vector<CutoffPair>& pairs, int maxUnique 
 // The film grain SEI scaled to the grain the coding lost
 // ====================================================================================================================
 
-// Units: squaredDct16 is orthonormal, so the AC power of a block is 256 x its sample variance at the coded bit depth.
+// Units: fgaSquaredDct16 is orthonormal, so the AC power of a block is 256 x its sample variance at the coded bit depth.
 // The fit uses the blocks where grain shows: in every band of 8-bit block means (LOST_GRAIN_BAND_EDGES) the 30 % with the
 // least power in the five lowest AC coefficients (u + v = 1, 2), the smoothest areas. The former flat test (u + v = 1, 2
 // power at most 4x the mean of u + v >= 4) kept a noise-dominated minority (gangster_chase: 1-6k blocks per band in 178
@@ -3438,15 +3413,15 @@ static int lostGrainBand( int mean8 )
   return band;
 }
 
-// The power of a 16x16 block in the five lowest AC coefficients of squaredDct16, [u][v] with u + v = 1, 2 (u the
-// horizontal frequency), without computing the other 251. It equals the sum of those five outputs of squaredDct16 bit
-// for bit: a coefficient depends only on its own row of the horizontal stage, and the integer sums, the rounding, the
-// clipping and the order of the five additions are those of fgaSquaredDct16Core, which the SIMD kernels match exactly.
+// The power of a 16x16 block in the five lowest AC coefficients of fgaSquaredDct16, [u][v] with u + v = 1, 2 (u the
+// horizontal frequency), without computing the other 251. It equals the sum of those five outputs of fgaSquaredDct16
+// bit for bit (checked with DEBUG_EXTRA_CHECKS): a coefficient depends only on its own row of the horizontal stage, and the
+// integer sums, the rounding, the clipping and the order of the five additions are the same.
 static double lowFrequencyPower16( const Pel* src, int stride, int maxRange )
 {
   constexpr int N              = 16;
   constexpr int NUM_HORIZONTAL = 3;   // the horizontal frequencies 0 .. 2 hold the five coefficients
-  constexpr int LOW[ 5 ][ 2 ]  = { { 0, 1 }, { 0, 2 }, { 1, 0 }, { 1, 1 }, { 2, 0 } };   // (u, v), in squaredDct16's order
+  constexpr int LOW[ 5 ][ 2 ]  = { { 0, 1 }, { 0, 2 }, { 1, 0 }, { 1, 1 }, { 2, 0 } };   // (u, v), in fgaSquaredDct16's order
   const TMatrixCoeff* tr = g_trCoreDCT2P16[ TRANSFORM_FORWARD ][ 0 ];
   int horizontal[ NUM_HORIZONTAL ][ N ];   // [horizontal frequency][row]
   for( int u = 0; u < NUM_HORIZONTAL; u++ )
@@ -3473,12 +3448,22 @@ static double lowFrequencyPower16( const Pel* src, int stride, int maxRange )
     const int64_t c = Clip3( -maxRange, maxRange, ( acc + 128 ) >> 8 );
     low += (double) ( c * c );
   }
+#if DEBUG_EXTRA_CHECKS
+  double full[ N * N ] = {};
+  fgaSquaredDct16( src, stride, maxRange, full );
+  double fullLow = 0.0;
+  for( const auto& uv : LOW )
+  {
+    fullLow += full[ uv[ 0 ] * N + uv[ 1 ] ];
+  }
+  CHECK( fullLow != low, "lowFrequencyPower16 differs from fgaSquaredDct16" );
+#endif
   return low;
 }
 
 void FGAnalyzer::lostGrainSpectra( const CPelBuf& org, const CPelBuf& rec, int bitDepth, std::vector<LostGrainSpectrum>& spectra ) const
 {
-  constexpr int N = 16;   // squaredDct16's block size
+  constexpr int N = 16;   // fgaSquaredDct16's block size
   const int maxRange = ( 1 << ( bitDepth + 4 ) ) - 1;
 
   // pass 1: every block's mean and low-frequency power, listed per band
@@ -3493,14 +3478,8 @@ void FGAnalyzer::lostGrainSpectra( const CPelBuf& org, const CPelBuf& rec, int b
     for( int x = 0; x + N <= (int) org.width; x += N )
     {
       const Pel* o = org.bufAt( x, y );
-      int64_t sum = 0;
-      for( int j = 0; j < N; j++ )
-      {
-        for( int i = 0; i < N; i++ )
-        {
-          sum += o[ j * org.stride + i ];
-        }
-      }
+      int64_t sum = 0, sumSq = 0;
+      g_pelBufOP.sumAndSumSquares( o, org.stride, N, N, sum, sumSq );
       const int mean8 = std::min( 255, (int) ( ( sum + N * N / 2 ) / ( N * N ) ) >> ( bitDepth - BIT_DEPTH_8 ) );
       const int band  = lostGrainBand( mean8 );
       if( band < 0 )
@@ -3538,8 +3517,8 @@ void FGAnalyzer::lostGrainSpectra( const CPelBuf& org, const CPelBuf& rec, int b
     }
     const Block& b = blocks[ i ];
     double so[ N * N ] = {}, sr[ N * N ] = {};
-    m_kernels.squaredDct16( org.bufAt( b.x, b.y ), org.stride, maxRange, so );
-    m_kernels.squaredDct16( rec.bufAt( b.x, b.y ), rec.stride, maxRange, sr );
+    fgaSquaredDct16( org.bufAt( b.x, b.y ), org.stride, maxRange, so );
+    fgaSquaredDct16( rec.bufAt( b.x, b.y ), rec.stride, maxRange, sr );
     if( slot[ b.mean8 ] < 0 )
     {
       slot[ b.mean8 ] = (int) spectra.size();

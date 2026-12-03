@@ -215,29 +215,17 @@ InterSearch::~InterSearch()
   destroy();
 }
 
-// residual_coding, outside transform skip, changes only these contexts of its channel type and its transform skip flag. They lie back to
-// back (checked in InterSearch::init in debug builds).
-static CtxSet coeffCtxSpan()
+// copies the contexts a TU's residual of the channel type codes
+static void copyResidualCtx( Ctx& dst, const Ctx& src, const ChannelType chType )
 {
-  return CtxSet( Ctx::SigCoeffGroup[0].Offset, Ctx::LastY[1].Offset + Ctx::LastY[1].Size - Ctx::SigCoeffGroup[0].Offset );
-}
-
-static void saveCoeffCtx( Ctx& dst, const Ctx& src )
-{
-  dst = SubCtx( coeffCtxSpan(), src );
-  dst = SubCtx( Ctx::TransformSkipFlag, src );
+  for( const CtxSet& set : Ctx::residualCodingSets( chType ) )
+  {
+    dst = SubCtx( set, src );
+  }
 }
 
 void InterSearch::init( const VVEncCfg& encCfg, TrQuant* pTrQuant, RdCost* pRdCost, EncModeCtrl* pModeCtrl, CodingStructure **pSaveCS )
 {
-#if _DEBUG
-  for( const CtxSet* set : { &Ctx::SigCoeffGroup[1], &Ctx::SigFlag[0], &Ctx::SigFlag[1], &Ctx::SigFlag[2], &Ctx::SigFlag[3], &Ctx::SigFlag[4], &Ctx::SigFlag[5],
-                             &Ctx::ParFlag[0], &Ctx::ParFlag[1], &Ctx::GtxFlag[0], &Ctx::GtxFlag[1], &Ctx::GtxFlag[2], &Ctx::GtxFlag[3], &Ctx::LastX[0], &Ctx::LastX[1], &Ctx::LastY[0] } )
-  {
-    CHECKD( set->Offset < coeffCtxSpan().Offset || set->Offset + set->Size > coeffCtxSpan().Offset + coeffCtxSpan().Size, "a coefficient context lies outside the span" );
-  }
-#endif
-
   InterPrediction::init( pRdCost, encCfg.m_internChromaFormat, encCfg.m_CTUSize, encCfg.m_ifpLines );
   m_numBVs                       = 0;
   m_pcEncCfg                     = &encCfg;
@@ -2972,7 +2960,7 @@ void InterSearch::xPatternSearchFracDIF(
 void InterSearch::xPredOtherListLuma( CodingUnit& cu, PelUnitBuf& pred, const RefPicList list )
 {
   const uint8_t mcControl = cu.mcControl;
-  cu.mcControl = 2;
+  cu.mcControl = CodingUnit::MCC_NO_CHROMA;
   motionCompensation( cu, pred, list );
   cu.mcControl = mcControl;
 }
@@ -4053,7 +4041,7 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
             bestLumaResiBits = resiBits;
             if( currDepth == 0 && !cu.sbtInfo && currAbsSum > 0 )
             {
-              saveCoeffCtx( m_tuLumaCtx, m_CABACEstimator->getCtx() );
+              copyResidualCtx( m_tuLumaCtx, m_CABACEstimator->getCtx(), CH_L );
             }
           }
           if (transformMode != (nNumTransformCands - 1))
@@ -4333,7 +4321,7 @@ void InterSearch::xEstimateInterResidualQT(CodingStructure &cs, Partitioner &par
     m_tuResiBitsValid = reuseLumaBits;
     if( reuseLumaBits )
     {
-      saveCoeffCtx( m_tuChromaCtx, m_CABACEstimator->getCtx() );
+      copyResidualCtx( m_tuChromaCtx, m_CABACEstimator->getCtx(), CH_C );
     }
 
     csFull->fracBits += m_CABACEstimator->getEstFracBits();
@@ -4590,17 +4578,11 @@ void InterSearch::encodeResAndCalcRdInterCU(CodingStructure &cs, Partitioner &pa
       Ctx& ctx = m_CABACEstimator->getCtx();
       if( chromaCbf )
       {
-        ctx = SubCtx( coeffCtxSpan(), m_tuChromaCtx );
-        ctx = SubCtx( CtxSet( Ctx::TransformSkipFlag.Offset + 1, 1 ), m_tuChromaCtx );
+        copyResidualCtx( ctx, m_tuChromaCtx, CH_C );
       }
       if( TU::getCbf( firstTU, COMP_Y ) )
       {
-        // luma's sets: SigFlag and GtxFlag take turns between the channel types (luma at the even indices), the others are [ ChannelType ]
-        for( const CtxSet* set : { &Ctx::SigCoeffGroup[0], &Ctx::SigFlag[0], &Ctx::SigFlag[2], &Ctx::SigFlag[4], &Ctx::ParFlag[0], &Ctx::GtxFlag[0], &Ctx::GtxFlag[2], &Ctx::LastX[0], &Ctx::LastY[0] } )
-        {
-          ctx = SubCtx( *set, m_tuLumaCtx );
-        }
-        ctx = SubCtx( CtxSet( Ctx::TransformSkipFlag.Offset, 1 ), m_tuLumaCtx );
+        copyResidualCtx( ctx, m_tuLumaCtx, CH_L );
       }
     }
     else
@@ -5510,12 +5492,17 @@ Distortion InterSearch::xGetAffineTemplateCost(CodingUnit& cu, CPelUnitBuf& orig
     return MAX_DISTORTION>>1;  
   }
 
-  // What the prediction depends on besides the reference picture and the MVs.
-  const int predSettings = cu.affineType | int( cu.interDir == 3 ) << 1 | int( m_isBi ) << 2 | int( m_skipPROF ) << 3 | int( m_encOnly ) << 4;
+  const int predSettings = xAffinePredSettings( cu );
   const int mvNum        = cu.affineType == AFFINEMODEL_6PARAM ? 3 : 2;
   Distortion dist = 0;
   m_affineTemplateDists.startCu( cu.cs->picture, cu.slice->poc, cu.Y() );
-  if( !m_affineTemplateDists.find( picRef, mv, mvNum, predSettings, dist ) )
+  if( m_affineTemplateDists.find( picRef, mv, mvNum, predSettings, dist ) )
+  {
+#if DEBUG_EXTRA_CHECKS
+    xCheckAffineDist( cu, picRef, mv, refPicList, origBuf.Y(), dist );
+#endif
+  }
+  else
   {
     xPredAffineBlk(COMP_Y, cu, picRef, mv, predBuf, false, cu.slice->clpRngs[COMP_Y], refPicList);
 
@@ -5528,6 +5515,26 @@ Distortion InterSearch::xGetAffineTemplateCost(CodingUnit& cu, CPelUnitBuf& orig
   DTRACE(g_trace_ctx, D_COMMON, " (%d) affineTemplateCost=%d\n", DTRACE_GET_COUNTER(g_trace_ctx, D_COMMON), uiCost);
   return uiCost;
 }
+
+// What an affine luma prediction depends on besides the reference picture and the MVs: the key of the affine caches
+// (m_affineTemplateDists, m_affineMeResults).
+int InterSearch::xAffinePredSettings( const CodingUnit& cu ) const
+{
+  return cu.affineType | int( cu.interDir == 3 ) << 1 | int( m_isBi ) << 2 | int( m_skipPROF ) << 3 | int( m_encOnly ) << 4;
+}
+
+#if DEBUG_EXTRA_CHECKS
+// A cached distortion of an affine prediction must be the one the prediction gives (the cache key covers its inputs).
+void InterSearch::xCheckAffineDist( CodingUnit& cu, const Picture* refPic, const Mv* mv, RefPicList refPicList, const CPelBuf& target, Distortion dist )
+{
+  PelStorage pred;
+  pred.create( cu.chromaFormat, Area( 0, 0, cu.lwidth(), cu.lheight() ) );
+  PelUnitBuf predBuf = pred;
+  xPredAffineBlk( COMP_Y, cu, refPic, mv, predBuf, false, cu.slice->clpRngs[COMP_Y], refPicList );
+  CHECK( dist != m_pcRdCost->getDistPart( target, predBuf.Y(), cu.cs->sps->bitDepths[CH_L], COMP_Y, DF_HAD ),
+         "a cached affine distortion differs from the prediction's" );
+}
+#endif
 
 void solveEqual(double** dEqualCoeff, int iOrder, double* dAffinePara)
 {
@@ -5793,9 +5800,8 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
   const bool useResults = m_pcEncCfg->m_Affine <= 3;
   if( useResults )
   {
-    // the prediction settings as in xGetAffineTemplateCost, then the list and whether the target is the bi one
-    const int settings = cu.affineType | int( cu.interDir == 3 ) << 1 | int( m_isBi ) << 2 | int( m_skipPROF ) << 3 | int( m_encOnly ) << 4
-                       | int( refPicList ) << 5 | int( bBi ) << 6;
+    // the prediction settings, then the list and whether the target is the bi one
+    const int settings = xAffinePredSettings( cu ) | int( refPicList ) << 5 | int( bBi ) << 6;
     const int otherList = 1 - int( refPicList );
     m_affineMeResults.startSearch( cu.cs->picture, cu.slice->poc, refPic, cu.Y(), settings, bBi ? cu.refIdx[otherList] : 0, bBi ? cu.mv[otherList] : nullptr, mvNum );
   }
@@ -5805,6 +5811,9 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
     Distortion dist = 0;
     if( useResults && m_affineMeResults.findDist( mv, dist ) )
     {
+#if DEBUG_EXTRA_CHECKS
+      xCheckAffineDist( cu, refPic, mv, refPicList, pBuf->Y(), dist );
+#endif
       predIsCurrent = false;
       return dist;
     }
@@ -5875,7 +5884,13 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
     *                         use gradient to update mv
     *********************************************************************************/
     double dAffinePara[6];
-    if( !useResults || !m_affineMeResults.findStep( acMvTemp, dAffinePara, affineParaNum ) )
+    const bool stepKnown = useResults && m_affineMeResults.findStep( acMvTemp, dAffinePara, affineParaNum );
+#if DEBUG_EXTRA_CHECKS
+    // a step read back must be the one the gradient gives: the extra checks compute it anyway
+    double knownPara[6];
+    std::copy_n( dAffinePara, stepKnown ? affineParaNum : 0, knownPara );
+#endif
+    if( !stepKnown || DEBUG_EXTRA_CHECKS )
     {
       if( !predIsCurrent )
       {
@@ -5920,11 +5935,14 @@ void InterSearch::xAffineMotionEstimation(CodingUnit& cu,
       }
 
       solveEqual(pdEqualCoeff, affineParaNum, dAffinePara);
-      if( useResults )
+      if( useResults && !stepKnown )
       {
         m_affineMeResults.addStep( acMvTemp, dAffinePara, affineParaNum );
       }
     }
+#if DEBUG_EXTRA_CHECKS
+    CHECK( stepKnown && !std::equal( knownPara, knownPara + affineParaNum, dAffinePara ), "a cached affine gradient step differs from the gradient's" );
+#endif
 
     double dDeltaMv[6];
     Mv acDeltaMv[3];

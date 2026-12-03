@@ -269,8 +269,8 @@ void DecCu::xReconInter( CodingUnit &cu )
     }
     else
     {
-      cu.mcControl  = luma   ? 0 : 4;
-      cu.mcControl |= chroma ? 0 : 2;
+      cu.mcControl  = luma   ? 0 : CodingUnit::MCC_NO_LUMA;
+      cu.mcControl |= chroma ? 0 : CodingUnit::MCC_NO_CHROMA;
       m_pcInterPred->motionCompensationIBC(cu, predBuf);
       cu.mcControl  = 0;
     }

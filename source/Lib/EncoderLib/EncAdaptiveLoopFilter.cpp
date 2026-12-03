@@ -939,11 +939,11 @@ alf_float_t AlfCovariance::calculateError( const int *clip ) const
 #define REG              alf_float_t( 0.0001    )
 #define REG_SQR          alf_float_t( 0.0000001 )
 
-// A clip trial (AlfClipSolver) must give the same numbers as a whole solve, bit for bit. Both evaluate the same
-// expressions, but a compiler that fuses multiply-adds (FP contraction: Apple clang and GCC by default on Arm) may fuse
-// them differently in the two paths, so the solver functions below are compiled without contraction. clang marks each
+// A clip trial (AlfClipSolver) must give the same numbers as a whole solve, bit for bit. Both use the same functions,
+// but a compiler that fuses multiply-adds (FP contraction: Apple clang and GCC by default on Arm) may fuse them
+// differently where they are inlined, so the solver functions below are compiled without contraction. clang marks each
 // operation, which survives inlining; GCC decides in the function the code ends up in, so these stay out of line there.
-// MSVC does not contract by default. Only the functions with multiply-adds need it: these three and clipTrial.
+// MSVC does not contract by default. Only the functions with multiply-adds need it.
 #if defined( __clang__ )
 #define ALF_SOLVER_FUNC
 #define ALF_SOLVER_NO_CONTRACT _Pragma( "clang fp contract(off)" )
@@ -955,79 +955,89 @@ alf_float_t AlfCovariance::calculateError( const int *clip ) const
 #define ALF_SOLVER_NO_CONTRACT
 #endif
 
-//Find filter coeff related
+// The Cholesky factor U ( U' * U = inp ) from row k on, for a matrix of which only row and column k changed since rows
+// 0..k-1 of U were computed (k = 0: the whole factor). Those rows then change only in column k, computed from inv[i] =
+// 1 / U[i][i]. Returns false for a singular matrix (a diagonal <= REG_SQR), with the rows from the failing one on
+// unfinished. The lower triangle isn't written: the substitutions read only the upper one.
+// A row's columns don't depend on each other. Updating all of them for each m does the same operations in the same
+// order for every column as one column at a time (so gives the same values), but in one loop over contiguous U[m][j]
+// that the compiler can vectorize.
 template<int NumEq>
-ALF_SOLVER_FUNC static int gnsCholeskyDec( AlfCovariance::TE inpMatr, AlfCovariance::TE outMatr )
+ALF_SOLVER_FUNC static bool gnsCholeskyRows( AlfCovariance::TE inp, AlfCovariance::TE U, const int k, const alf_float_t* inv )
 {
   ALF_SOLVER_NO_CONTRACT
   static_assert( NumEq == 7 || NumEq == 13, "Unsupported ALF Cholesky order" );
 
-  for( int i = 0; i < NumEq; i++ )
+  for( int i = 0; i < k; i++ )
   {
-    alf_float_t invDiag = 0.0f;
-
-    for( int j = i; j < NumEq; j++ )
+    alf_float_t scale = inp[i][k];
+    for( int m = i - 1; m >= 0; m-- )
     {
-      /* Compute the scaling factor */
-      alf_float_t scale = inpMatr[i][j];
-      if( i > 0 )
-      {
-        for( int k = i - 1; k >= 0; k-- )
-        {
-          scale -= outMatr[k][j] * outMatr[k][i];
-        }
-      }
+      scale -= U[m][k] * U[m][i];
+    }
+    U[i][k] = scale * inv[i];
+  }
+  for( int i = k; i < NumEq; i++ )
+  {
+    // the diagonal first, so a singular matrix stops before the row's other columns are computed
+    alf_float_t diag = inp[i][i];
+    for( int m = i - 1; m >= 0; m-- )
+    {
+      diag -= U[m][i] * U[m][i];
+    }
+    if( diag <= REG_SQR )
+    {
+      return false;
+    }
+    const alf_float_t invDiag = alf_float_t( 1.0 ) / ( U[i][i] = sqrt( diag ) );
 
-      /* Compute i'th row of outMatr */
-      if( i == j )
+    alf_float_t scale[NumEq];
+    for( int j = i + 1; j < NumEq; j++ )
+    {
+      scale[j] = inp[i][j];
+    }
+    for( int m = i - 1; m >= 0; m-- )
+    {
+      const alf_float_t uMi = U[m][i];
+      for( int j = i + 1; j < NumEq; j++ )
       {
-        if( scale <= REG_SQR ) // if(scale <= 0 )  /* If inpMatr is singular */
-        {
-          return 0;
-        }
-        else
-        {
-          /* Normal operation */
-          invDiag = alf_float_t( 1.0 ) / ( outMatr[i][i] = sqrt( scale ) );
-        }
-      }
-      else
-      {
-        outMatr[i][j] = scale * invDiag; /* Upper triangular part          */
-        outMatr[j][i] = alf_float_t( 0.0 );             /* Lower triangular part set to 0 */
+        scale[j] -= U[m][j] * uMi;
       }
     }
+    for( int j = i + 1; j < NumEq; j++ )
+    {
+      U[i][j] = scale[j] * invDiag;
+    }
   }
-  return 1; /* Signal that Cholesky factorization is successfully performed */
+  return true;
 }
 
+// Solves U' * aux = rhs from row k on (aux[0..k-1] are known). aux[i] needs the sum of aux[j] * U[j][i] over j < i, added
+// from 0 in ascending j; adding each known aux[j]'s terms to all later sums at once keeps that order for every i (the
+// same values) with independent chains.
 template<int NumEq>
-ALF_SOLVER_FUNC static void gnsTransposeBacksubstitution( AlfCovariance::TE U, alf_float_t* rhs, alf_float_t* x )
+ALF_SOLVER_FUNC static void gnsTransposeBacksubstitution( AlfCovariance::TE U, alf_float_t* rhs, alf_float_t* aux, const int k )
 {
   ALF_SOLVER_NO_CONTRACT
   static_assert( NumEq == 7 || NumEq == 13, "Unsupported ALF Cholesky order" );
 
-#if __GNUC__ == 7
-  _Pragma( "GCC diagnostic push" );
-  _Pragma( "GCC diagnostic ignored \"-Wmaybe-uninitialized\"" );
-#endif
-  /* Backsubstitution starts */
-  x[0] = rhs[0] / U[0][0];               /* First row of U'                   */
-  for( int i = 1; i < NumEq; i++ )
-  {         /* For the rows 1..order-1           */
-
-    alf_float_t sum = 0; //Holds backsubstitution from already handled rows
-
-    for( int j = 0; j < i; j++ ) /* Backsubst already solved unknowns */
-    {
-      sum += x[j] * U[j][i];
-    }
-
-    x[i] = ( rhs[i] - sum ) / U[i][i];       /* i'th component of solution vect.  */
+  alf_float_t sum[NumEq];
+  for( int i = k; i < NumEq; i++ )
+  {
+    sum[i] = 0;
   }
-#if __GNUC__ == 7
-  _Pragma( "GCC diagnostic pop" );
-#endif
+  for( int j = 0; j < NumEq; j++ )
+  {
+    if( j >= k )
+    {
+      aux[j] = ( rhs[j] - sum[j] ) / U[j][j];
+    }
+    const alf_float_t auxJ = aux[j];
+    for( int i = std::max( j + 1, k ); i < NumEq; i++ )
+    {
+      sum[i] += auxJ * U[j][i];
+    }
+  }
 }
 
 template<int NumEq>
@@ -1053,98 +1063,36 @@ ALF_SOLVER_FUNC static void gnsBacksubstitution( AlfCovariance::TE R, alf_float_
 }
 
 template<int NumEq>
-ALF_SOLVER_FUNC static bool clipTrial( AlfClipSolver& s, AlfCovariance::TE inp, alf_float_t* rhs, const int k, alf_float_t* f )
+static bool clipTrial( AlfClipSolver& s, AlfCovariance::TE inp, alf_float_t* rhs, const int k, alf_float_t* f )
 {
-  ALF_SOLVER_NO_CONTRACT
-  AlfCovariance::TE& U = s.U;
-  for( int i = 0; i < k; i++ )
+  std::memcpy( s.U, s.baseU, k * sizeof( s.U[0] ) );
+  if( !gnsCholeskyRows<NumEq>( inp, s.U, k, s.baseInv ) )
   {
-    std::memcpy( U[i], s.baseU[i], sizeof( U[i] ) );
-    alf_float_t scale = inp[i][k];
-    for( int m = i - 1; m >= 0; m-- )
-    {
-      scale -= U[m][k] * U[m][i];
-    }
-    U[i][k] = scale * s.baseInv[i];
+    return false;
   }
-  for( int i = k; i < NumEq; i++ )
-  {
-    // the diagonal first, so a failing trial stops before the row's other columns are computed
-    alf_float_t diag = inp[i][i];
-    for( int m = i - 1; m >= 0; m-- )
-    {
-      diag -= U[m][i] * U[m][i];
-    }
-    if( diag <= REG_SQR )
-    {
-      return false;
-    }
-    const alf_float_t invDiag = alf_float_t( 1.0 ) / ( U[i][i] = sqrt( diag ) );
-
-    // The row's other columns do not depend on each other. Updating all of them for each m does the same operations in the
-    // same order for every column as one column at a time (so gives the same values), but in one loop over contiguous
-    // U[m][j] that the compiler can vectorize, instead of one scalar pass down a column per column.
-    alf_float_t scale[NumEq];
-    for( int j = i + 1; j < NumEq; j++ )
-    {
-      scale[j] = inp[i][j];
-    }
-    for( int m = i - 1; m >= 0; m-- )
-    {
-      const alf_float_t uMi = U[m][i];
-      for( int j = i + 1; j < NumEq; j++ )
-      {
-        scale[j] -= U[m][j] * uMi;
-      }
-    }
-    for( int j = i + 1; j < NumEq; j++ )
-    {
-      U[i][j] = scale[j] * invDiag;
-    }
-  }
-
-  // The forward substitution by columns: aux[i] needs the sum of aux[j] * U[j][i] over j < i, added from 0 in ascending j.
-  // Adding each known aux[j]'s terms to all later sums at once keeps that order for every i (the same values) with
-  // independent chains.
   std::memcpy( s.aux, s.baseAux, k * sizeof( alf_float_t ) );
-  alf_float_t sum[NumEq];
-  for( int i = k; i < NumEq; i++ )
-  {
-    sum[i] = 0;
-  }
-  for( int j = 0; j < NumEq; j++ )
-  {
-    if( j >= k )
-    {
-      s.aux[j] = ( rhs[j] - sum[j] ) / U[j][j];
-    }
-    const alf_float_t auxJ = s.aux[j];
-    for( int i = std::max( j + 1, k ); i < NumEq; i++ )
-    {
-      sum[i] += auxJ * U[j][i];
-    }
-  }
+  gnsTransposeBacksubstitution<NumEq>( s.U, rhs, s.aux, k );
   if( f )
   {
-    gnsBacksubstitution<NumEq>( U, s.aux, f );
+    gnsBacksubstitution<NumEq>( s.U, s.aux, f );
   }
   return true;
 }
 
 bool AlfClipSolver::setBase( AlfCovariance::TE kE, AlfCovariance::Ty ky )
 {
-  const int ok = size == 13 ? gnsCholeskyDec<13>( kE, baseU ) : gnsCholeskyDec<7>( kE, baseU );
+  const int ok = size == 13 ? gnsCholeskyRows<13>( kE, baseU, 0, nullptr ) : gnsCholeskyRows<7>( kE, baseU, 0, nullptr );
   if( !ok )
   {
     return false;
   }
   if( size == 13 )
   {
-    gnsTransposeBacksubstitution<13>( baseU, ky, baseAux );
+    gnsTransposeBacksubstitution<13>( baseU, ky, baseAux, 0 );
   }
   else
   {
-    gnsTransposeBacksubstitution<7>( baseU, ky, baseAux );
+    gnsTransposeBacksubstitution<7>( baseU, ky, baseAux, 0 );
   }
   for( int i = 0; i < size; i++ )
   {
@@ -1155,7 +1103,21 @@ bool AlfClipSolver::setBase( AlfCovariance::TE kE, AlfCovariance::Ty ky )
 
 bool AlfClipSolver::trial( AlfCovariance::TE kE, AlfCovariance::Ty ky, const int k, alf_float_t* f )
 {
-  return size == 13 ? clipTrial<13>( *this, kE, ky, k, f ) : clipTrial<7>( *this, kE, ky, k, f );
+  const bool ok = size == 13 ? clipTrial<13>( *this, kE, ky, k, f ) : clipTrial<7>( *this, kE, ky, k, f );
+#if DEBUG_EXTRA_CHECKS
+  if( ok && f )
+  {
+    // optimizeFilter takes the trial's coefficients for those of a whole solve
+    AlfCovariance::TE e;
+    AlfCovariance::Ty y;
+    alf_float_t       g[MAX_NUM_ALF_LUMA_COEFF];
+    std::memcpy( e, kE, sizeof( e ) );
+    std::memcpy( y, ky, sizeof( y ) );
+    AlfCovariance::gnsSolveByChol( e, y, g, size );
+    CHECK( std::memcmp( f, g, size * sizeof( alf_float_t ) ), "an ALF clip trial differs from the whole solve" );
+  }
+#endif
+  return ok;
 }
 
 void AlfClipSolver::useTrial( const int k )
@@ -1202,12 +1164,12 @@ static int solveByChol( AlfCovariance::TE LHS, alf_float_t* rhs, alf_float_t*x )
                 /* The equation to be solved is LHSx = rhs */
 
                 /* Compute upper triangular U such that U'*U = LHS */
-  if( gnsCholeskyDec<NumEq>( LHS, U ) ) /* If Cholesky decomposition has been successful */
+  if( gnsCholeskyRows<NumEq>( LHS, U, 0, nullptr ) ) /* If Cholesky decomposition has been successful */
   {
     /* Now, the equation is  U'*U*x = rhs, where U is upper triangular
     * Solve U'*aux = rhs for aux
     */
-    gnsTransposeBacksubstitution<NumEq>( U, rhs, aux );
+    gnsTransposeBacksubstitution<NumEq>( U, rhs, aux, 0 );
 
     /* The equation is now U*x = aux, solve it for x (new motion coefficients) */
     gnsBacksubstitution<NumEq>( U, aux, x );
@@ -1224,7 +1186,7 @@ static int solveByChol( AlfCovariance::TE LHS, alf_float_t* rhs, alf_float_t*x )
     }
 
     /* Compute upper triangular U such that U'*U = regularized LHS */
-    res = gnsCholeskyDec<NumEq>( LHS, U );
+    res = gnsCholeskyRows<NumEq>( LHS, U, 0, nullptr );
 
     if( !res )
     {
@@ -1233,7 +1195,7 @@ static int solveByChol( AlfCovariance::TE LHS, alf_float_t* rhs, alf_float_t*x )
     }
 
     /* Solve  U'*aux = rhs for aux */
-    gnsTransposeBacksubstitution<NumEq>( U, rhs, aux );
+    gnsTransposeBacksubstitution<NumEq>( U, rhs, aux, 0 );
 
     /* Solve U*x = aux for x */
     gnsBacksubstitution<NumEq>( U, aux, x );
@@ -3828,13 +3790,40 @@ void EncAdaptiveLoopFilter::getPreBlkStats(AlfCovariance* alfCovariance, const A
       // bins are left (two or three equal neighbours); with three distinct bins the run bookkeeping costs more than the
       // dot products it saves, so those blocks keep the full kernel.
       static_assert( AlfNumClippingValues == 4, "equalBinsMask has one bit per neighbouring pair of 4 bins" );
-      const bool checkEqualBins  = numBins == AlfNumClippingValues && m_getPreBlkStatsAccumEqualBins;
+      const bool checkEqualBins  = numBins == AlfNumClippingValues;
       const int  equalBinsMask   = checkEqualBins ? getEqualBinsMask( ELocal, shape.numCoeff ) : 0;
       const int  numEqualPairs   = ( equalBinsMask & 1 ) + ( ( equalBinsMask >> 1 ) & 1 ) + ( ( equalBinsMask >> 2 ) & 1 );
       const int  numDistinctBins = AlfNumClippingValues - numEqualPairs;
       if( numDistinctBins <= 2 )
       {
         m_getPreBlkStatsAccumEqualBins( alfCovariance[classIdx], shape, ELocal, yLocal, equalBinsMask );
+#if DEBUG_EXTRA_CHECKS
+        // the equal-bin kernel adds what getPreBlkStatsAccum does; checked on every 64th block of a thread (a check
+        // accumulates two whole covariances)
+        static thread_local unsigned numBlocks = 0;
+        if( ( numBlocks++ & 63 ) == 0 )
+        {
+          AlfCovariance runs, full;
+          runs.create( shape.numCoeff, numBins );
+          full.create( shape.numCoeff, numBins );
+          runs.reset();
+          full.reset();
+          m_getPreBlkStatsAccumEqualBins( runs, shape, ELocal, yLocal, equalBinsMask );
+          m_getPreBlkStatsAccum( full, shape, ELocal, yLocal, numBins );
+          bool same = runs.pixAcc == full.pixAcc;
+          for( int b0 = 0; b0 < numBins; b0++ )
+          {
+            same = same && !std::memcmp( runs.y[b0], full.y[b0], sizeof( AlfCovariance::Ty ) );
+            for( int b1 = 0; b1 < numBins; b1++ )
+            {
+              same = same && !std::memcmp( runs.E[b0][b1], full.E[b0][b1], sizeof( AlfCovariance::TE ) );
+            }
+          }
+          runs.destroy();
+          full.destroy();
+          CHECK( !same, "the equal-bin ALF statistics differ from getPreBlkStatsAccum's" );
+        }
+#endif
       }
       else
       {

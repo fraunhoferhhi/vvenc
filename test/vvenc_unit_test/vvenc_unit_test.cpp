@@ -77,6 +77,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "EncoderLib/EncAdaptiveLoopFilter.h"
 #include "EncoderLib/CuTree.h"
+#include "EncoderLib/GOPCfg.h"
 #include "EncoderLib/BvSearchOps.h"
 #include "EncoderLib/SEIFilmGrainAnalyzer.h"
 
@@ -4341,85 +4342,6 @@ static bool check_HADs( RdCost* ref, RdCost* opt, unsigned num_cases, int width,
   return passed;
 }
 
-static bool check_SADwMask( RdCost* ref, RdCost* opt, unsigned num_cases, int width, int height )
-{
-  std::ostringstream sstm;
-  sstm << "RdCost::m_afpDistortFunc[0][DF_SAD_WITH_MASK] " << " w=" << width << " h=" << height;
-  printf( "Testing %s\n", sstm.str().c_str());
-
-  DimensionGenerator rng;
-  InputGenerator<Pel> g1{ 1, /*is_signed=*/false }; // Masks are either 0 or 1.
-  InputGenerator<Pel> g10{ 10, /*is_signed=*/false };
-
-  bool passed = true;
-  for( unsigned i = 0; i < num_cases; i++ )
-  {
-    int splitDir = rng.get( 0, GEO_NUM_PARTITION_MODE - 1 );
-    int maskStride = 0, maskStride2 = 0;
-    int stepX = 1;
-    Pel *sadMask;
-    int16_t angle = g_GeoParams[splitDir][0];
-    const int wIdx = floorLog2( width ) - GEO_MIN_CU_LOG2;
-    const int hIdx = floorLog2( height ) - GEO_MIN_CU_LOG2;
-    
-    if( g_angle2mirror[angle] == 2 )
-    {
-      maskStride  = -GEO_WEIGHT_MASK_SIZE;
-      maskStride2 = -width;
-      sadMask     = &g_globalGeoEncSADmask[g_angle2mask[g_GeoParams[splitDir][0]]]
-                      [( GEO_WEIGHT_MASK_SIZE - 1 - g_weightOffset[hIdx][wIdx][splitDir][1] ) * GEO_WEIGHT_MASK_SIZE
-                                                  + g_weightOffset[hIdx][wIdx][splitDir][0]
-                      ];
-    }
-    else if( g_angle2mirror[angle] == 1 )
-    {
-      stepX       = -1;
-      maskStride2 = width;
-      maskStride  = GEO_WEIGHT_MASK_SIZE;
-      sadMask     = &g_globalGeoEncSADmask[g_angle2mask[g_GeoParams[splitDir][0]]]
-                      [     GEO_WEIGHT_MASK_SIZE *     g_weightOffset[hIdx][wIdx][splitDir][1]
-                        + ( GEO_WEIGHT_MASK_SIZE - 1 - g_weightOffset[hIdx][wIdx][splitDir][0] )
-                      ];
-    }
-    else
-    {
-      maskStride  = GEO_WEIGHT_MASK_SIZE;
-      maskStride2 = -width;
-      sadMask     = &g_globalGeoEncSADmask[g_angle2mask[g_GeoParams[splitDir][0]]]
-                      [   g_weightOffset[hIdx][wIdx][splitDir][1] * GEO_WEIGHT_MASK_SIZE
-                        + g_weightOffset[hIdx][wIdx][splitDir][0]
-                      ];
-    }
-    int org_stride  = rng.get( width, g_fastUnitTest ? 256 : 1024 );
-    int cur_stride  = rng.get( width, g_fastUnitTest ? 256 : 1024 );
-    std::vector<Pel> orgBuf( org_stride * height );
-    std::vector<Pel> curBuf( cur_stride * height );
-
-    DistParam dtParam;
-    dtParam.org.buf = orgBuf.data();
-    dtParam.org.stride = org_stride;
-    dtParam.cur.buf = curBuf.data();
-    dtParam.cur.stride = cur_stride;
-    dtParam.mask = sadMask;
-    dtParam.maskStride = maskStride;
-    dtParam.maskStride2 = maskStride2;
-    dtParam.org.width = width;
-    dtParam.org.height = height;
-    dtParam.bitDepth = 10;
-    dtParam.subShift = 0; // always 0 for GEO
-    dtParam.applyWeight = 0;  // applyWeight appears to be always zero.
-    dtParam.stepX = stepX;
-
-    std::generate( orgBuf.begin(), orgBuf.end(), g10 );
-    std::generate( curBuf.begin(), curBuf.end(), g10 );
-
-    Distortion sum_ref = ref->m_afpDistortFunc[0][DF_SAD_WITH_MASK]( dtParam );
-    Distortion sum_opt = opt->m_afpDistortFunc[0][DF_SAD_WITH_MASK]( dtParam );
-    passed = compare_value( sstm.str(), sum_ref, sum_opt ) && passed;
-  }
-  return passed;
-}
-
 // The IBC block vector bits of a line of search positions: the SIMD line against the C line, and the column (whose
 // predictors and coordinates are transposed) against getBitsMultiplePredsIBC per vector. The predictors and positions
 // cover the 18 bits of an Mv component, multiples of 4 for the sample-precision candidates, and both orders of the two
@@ -4502,11 +4424,6 @@ static bool test_RdCost()
         }
         passed = check_HADs( &ref, &opt, num_cases, w, h, /*fast=*/true, /*generic=*/true, /*stop=*/true ) && passed;
         passed = check_HADs( &ref, &opt, num_cases, w, h, /*fast=*/false, /*generic=*/true, /*stop=*/true ) && passed;
-      }
-
-      if (w >= GEO_MIN_CU_SIZE && h >= GEO_MIN_CU_SIZE && w <= GEO_MAX_CU_SIZE && h <= GEO_MAX_CU_SIZE)
-      {
-        passed = check_SADwMask( &ref, &opt, num_cases, w, h ) && passed;
       }
     }
   }
@@ -7930,12 +7847,47 @@ static bool test_LoopFilterPelLuma()
 // The row and block kernels of the film grain analysis, as FGAnalyzer::initKernels() selects them for this CPU,
 // against the scalar kernels, on random rows of widths 1..70 and two large widths, with extreme values. Nothing may be
 // written past the row.
+
+// The 16x16 DCT-II of VTM's film grain analysis, a matrix multiplication with a rounding shift 8 after each stage
+static void fgaSquaredDct16Reference( const Pel* src, int stride, int maxRange, double* sum )
+{
+  constexpr int N = 16;
+  const TMatrixCoeff* tr = g_trCoreDCT2P16[ TRANSFORM_FORWARD ][ 0 ];
+  int horizontal[ N ][ N ];   // [horizontal frequency][row]
+  for( int u = 0; u < N; u++ )
+  {
+    for( int y = 0; y < N; y++ )
+    {
+      int acc = 0;
+      for( int k = 0; k < N; k++ )
+      {
+        acc += tr[ u * N + k ] * src[ y * stride + k ];
+      }
+      horizontal[ u ][ y ] = ( acc + 128 ) >> 8;
+    }
+  }
+  for( int u = 0; u < N; u++ )
+  {
+    for( int v = 0; v < N; v++ )
+    {
+      int acc = 0;
+      for( int k = 0; k < N; k++ )
+      {
+        acc += horizontal[ u ][ k ] * tr[ v * N + k ];
+      }
+      const int64_t c = Clip3( -maxRange, maxRange, ( acc + 128 ) >> 8 );
+      sum[ u * N + v ] += (double) ( c * c );
+    }
+  }
+}
+
 static bool test_FGAnalyzerKernels()
 {
   printf( "Testing the film grain analysis kernels\n" );
 
   vvenc::FgaRowKernels k;
   vvenc::FGAnalyzer::initKernels( k );
+  g_tCoeffOps.initTCoeffOps();   // fgaSquaredDct16 uses the transform's SIMD
 
   std::mt19937 rng( 7 );
   long long    bad = 0;
@@ -8034,13 +7986,10 @@ static bool test_FGAnalyzerKernels()
         blk[ ( rep % 16 ) * stride + ( rep / 16 ) % 16 ] = 1;   // a single non-zero sample
       }
       bad += vvenc::fgaIsZeroBlockCore( blk.data(), stride ) != k.isZeroBlock( blk.data(), stride );
-      int64_t s1, sq1, s2, sq2;
-      vvenc::fgaBlockSumsCore( blk.data(), stride, s1, sq1 );
-      k.blockSums( blk.data(), stride, s2, sq2 );
-      bad += s1 != s2 || sq1 != sq2;
+      // fgaSquaredDct16 (the transform's DCT-II) against the matrix multiplication of VTM's film grain analysis
       std::vector<double> dct1( 256, 0.5 ), dct2( 256, 0.5 );
-      vvenc::fgaSquaredDct16Core( blk.data(), stride, ( 1 << ( bd + 4 ) ) - 1, dct1.data() );
-      k.squaredDct16( blk.data(), stride, ( 1 << ( bd + 4 ) ) - 1, dct2.data() );
+      fgaSquaredDct16Reference( blk.data(), stride, ( 1 << ( bd + 4 ) ) - 1, dct1.data() );
+      vvenc::fgaSquaredDct16( blk.data(), stride, ( 1 << ( bd + 4 ) ) - 1, dct2.data() );
       bad += dct1 != dct2;
     }
   }
@@ -9032,23 +8981,6 @@ static bool check_tplPredBlock( TplPredBlockFn opt, unsigned num_cases )
   return passed;
 }
 
-// The CU-tree look-ahead's 2x2 down-sampling of one row.
-static bool check_tplDownsampleRow( TplDownsampleRowFn opt, unsigned num_cases )
-{
-  InputGenerator<Pel> pelGen( 10, /*is_signed=*/false );
-  bool passed = true;
-  for( unsigned n = 0; n < num_cases; n++ )
-  {
-    const int width = 1 + rand() % 100;
-    std::vector<Pel> src( 2 * 2 * width ), dstRef( width ), dstOpt( width );
-    for( auto& v : src ) v = pelGen();
-    tplDownsampleRowCore( src.data(), 2 * width, dstRef.data(), width );
-    opt                 ( src.data(), 2 * width, dstOpt.data(), width );
-    passed = compare_values_1d( "tplDownsampleRow width=" + std::to_string( width ), dstRef.data(), dstOpt.data(), width ) && passed;
-  }
-  return passed;
-}
-
 static bool test_CuTree()
 {
   CuTree cuTree;
@@ -9068,7 +9000,6 @@ static bool test_CuTree()
   passed = check_tplCodeBlock<16>( cuTree.m_codeBlock[TPL_BLK_16], num_cases, MinMaxGenerator<int>( 11 ) ) && passed;
   passed = check_tplPredBlock<8> ( cuTree.m_predBlock[TPL_BLK_8],  num_cases ) && passed;
   passed = check_tplPredBlock<16>( cuTree.m_predBlock[TPL_BLK_16], num_cases ) && passed;
-  passed = check_tplDownsampleRow( cuTree.m_downsampleRow, num_cases ) && passed;
   return passed;
 }
 
@@ -9138,7 +9069,7 @@ static bool test_BvSearchOps()
 #endif // ENABLE_SIMD_OPT
 
 // CuTree::selectRefs: the references the CU tree analyses a picture with are the first entries of the encoder's lists,
-// taken from the pictures still available (MAX_INT: no reference); CuTree::isCodedAsIdr: the IDR pictures.
+// taken from the pictures still available (MAX_INT: no reference); GOPCfg::isCodedAsIdr: the IDR pictures.
 static bool test_CuTreeRefs()
 {
   struct Case
@@ -9208,7 +9139,7 @@ static bool test_CuTreeRefs()
     bool idrAbove0 = false;
     for( int i = 0; i < 3; i++ )
     {
-      if( CuTree::isCodedAsIdr( true, c.pocs[i], c.cra, c.poc0idr, idrAbove0 ) != c.idr[i] )
+      if( GOPCfg::isCodedAsIdr( true, c.pocs[i], c.cra, c.poc0idr, idrAbove0 ) != c.idr[i] )
       {
         printf( "CuTreeRefs isCodedAsIdr %s: POC %d, expected %d\n", c.name, c.pocs[i], c.idr[i] );
         passed = false;

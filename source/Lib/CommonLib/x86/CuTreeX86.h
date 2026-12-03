@@ -317,30 +317,6 @@ void tplPredBlock16x16_SIMD( const Pel* src, ptrdiff_t srcStride, int fx, int fy
   }
 }
 
-// AVX2 version of tplDownsampleRowCore: 16 output samples per step, the rest scalar.
-template<X86_VEXT vext>
-void tplDownsampleRow_SIMD( const Pel* src, ptrdiff_t srcStride, Pel* dst, int dstWidth )
-{
-  const Pel*    below = src + srcStride;
-  const __m256i ones  = _mm256_set1_epi16( 1 );
-  const __m256i two   = _mm256_set1_epi32( 2 );
-  int x = 0;
-  for( ; x + 16 <= dstWidth; x += 16 )
-  {
-    const __m256i r0  = _mm256_add_epi16( _mm256_loadu_si256( ( const __m256i* ) ( src   + 2 * x ) ),      _mm256_loadu_si256( ( const __m256i* ) ( below + 2 * x ) ) );
-    const __m256i r1  = _mm256_add_epi16( _mm256_loadu_si256( ( const __m256i* ) ( src   + 2 * x + 16 ) ), _mm256_loadu_si256( ( const __m256i* ) ( below + 2 * x + 16 ) ) );
-    const __m256i s0  = _mm256_srai_epi32( _mm256_add_epi32( _mm256_madd_epi16( r0, ones ), two ), 2 );
-    const __m256i s1  = _mm256_srai_epi32( _mm256_add_epi32( _mm256_madd_epi16( r1, ones ), two ), 2 );
-    // packs works per 128-bit lane: reorder the 64-bit quarters back to sample order
-    const __m256i out = _mm256_permute4x64_epi64( _mm256_packs_epi32( s0, s1 ), 0xd8 );
-    _mm256_storeu_si256( ( __m256i* ) ( dst + x ), out );
-  }
-  for( ; x < dstWidth; x++ )
-  {
-    dst[x] = Pel( ( src[2 * x] + src[2 * x + 1] + below[2 * x] + below[2 * x + 1] + 2 ) >> 2 );
-  }
-}
-
 #endif // USE_AVX2
 
 template<X86_VEXT vext>
@@ -351,7 +327,6 @@ void CuTree::_initCuTree_X86()
   m_codeBlock[TPL_BLK_16] = tplCodeBlock16x16_SIMD<vext>;
   m_predBlock[TPL_BLK_8]  = tplPredBlock8x8_SIMD<vext>;
   m_predBlock[TPL_BLK_16] = tplPredBlock16x16_SIMD<vext>;
-  m_downsampleRow         = tplDownsampleRow_SIMD<vext>;
 #endif
 }
 

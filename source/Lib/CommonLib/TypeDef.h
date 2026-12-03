@@ -365,8 +365,6 @@ enum DFunc : uint8_t
 
   DF_HAD_2SAD        = 24,            //tbd th remove
 
-  DF_SAD_WITH_MASK   = 25,
-  
   DF_HAD_fast        = 26,            ///< general size Hadamard
   DF_HAD2_fast       = DF_HAD_fast+1,      ///<   2xM fast HAD
   DF_HAD4_fast       = DF_HAD_fast+2,      ///<   4xM fast HAD

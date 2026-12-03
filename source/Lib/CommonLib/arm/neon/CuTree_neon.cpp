@@ -113,24 +113,6 @@ static void tplPredBlock16x16_neon( const Pel* src, ptrdiff_t srcStride, int fx,
   }
 }
 
-// Neon version of tplDownsampleRowCore, identical results: 8 output samples per step, the rest by the C function.
-static void tplDownsampleRow_neon( const Pel* src, ptrdiff_t srcStride, Pel* dst, int dstWidth )
-{
-  const Pel* below = src + srcStride;
-  int x = 0;
-  for( ; x + 8 <= dstWidth; x += 8 )
-  {
-    const int16x8_t top0 = vld1q_s16( src + 2 * x );
-    const int16x8_t top1 = vld1q_s16( src + 2 * x + 8 );
-    const int16x8_t bot0 = vld1q_s16( below + 2 * x );
-    const int16x8_t bot1 = vld1q_s16( below + 2 * x + 8 );
-    // vertical pairs, then horizontal pairs: sums of four samples, at most 4092
-    const int16x8_t sum = pairwise_add_s16x8( vaddq_s16( top0, bot0 ), vaddq_s16( top1, bot1 ) );
-    vst1q_s16( dst + x, vrshrq_n_s16( sum, 2 ) );
-  }
-  tplDownsampleRowCore( src + 2 * x, srcStride, dst + x, dstWidth - x );
-}
-
 // ====================================================================================================================
 // Block coder
 // ====================================================================================================================
@@ -406,7 +388,6 @@ void CuTree::_initCuTreeARM<NEON>()
   m_codeBlock[TPL_BLK_16] = tplCodeBlock16x16_neon;
   m_predBlock[TPL_BLK_8]  = tplPredBlock8x8_neon;
   m_predBlock[TPL_BLK_16] = tplPredBlock16x16_neon;
-  m_downsampleRow         = tplDownsampleRow_neon;
 }
 
 } // namespace vvenc

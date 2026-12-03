@@ -139,6 +139,17 @@ private:
   DepQuant* m_quant;          //!< Quantizer
   TCoeff    m_tempInMatrix[48];
   TCoeff    m_lfnstFwdIn[48];     // what the forward LFNST takes from the primary transform; only xFwdLfnst writes it
+#if DEBUG_EXTRA_CHECKS
+  // the block, component and intra prediction m_lfnstFwdIn was kept for (LFNST_PRIMARY_KEEP)
+  struct LfnstFwdInKey
+  {
+    CompArea area;
+    int      intraDir;
+    bool     mip;
+    bool operator==( const LfnstFwdInKey& o ) const { return area == o.area && area.compID == o.area.compID && intraDir == o.intraDir && mip == o.mip; }
+  };
+  LfnstFwdInKey m_lfnstFwdInKey{};   // a KNOWN before any KEEP fails the check deterministically
+#endif
   TCoeff    m_tempOutMatrix[48];
   TCoeff   *m_mtsCoeffs[NUM_TRAFO_MODES_MTS];
 

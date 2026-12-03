@@ -100,11 +100,6 @@ public:
   const WPScalingParam* wpCur   = nullptr;           // weighted prediction scaling parameters for current ref
   const CPelBuf*        orgLuma = nullptr;
 
-  const Pel*            mask        = nullptr;
-  int                   maskStride  = 0;
-  int                   stepX       = 0;
-  int                   maskStride2 = 0;
-
   DistParam() = default;
 
   // org and cur have the same size and the kernels only read org's, so cur's width and height stay 0
@@ -188,7 +183,6 @@ public:
   void          setDistParam        ( DistParam &rcDP, const CPelBuf& org, const Pel* piRefY , int iRefStride, int bitDepth, ComponentID compID, int subShiftMode = 0, int useHadamard = 0 );
   DistParam     setDistParam        ( const CPelBuf& org, const CPelBuf& cur, int bitDepth, DFunc dfunc );
   DistParam     setDistParam        ( const Pel* pOrg, const Pel* piRefY, int iOrgStride, int iRefStride, int bitDepth, ComponentID compID, int width, int height, int subShift, bool isDMVR = false );
-  void          setDistParamGeo     ( DistParam &rcDP, const CPelBuf& org, const Pel *piRefY, int iRefStride, const Pel *mask, int iMaskStride, int stepX, int iMaskStride2, int bitDepth, ComponentID compID );
 
   double        getMotionLambda     ()                      const { return m_dLambdaMotionSAD; }
   void          selectMotionLambda  ()                            { if( m_motionLambda != getMotionLambda() ) { setMotionLambda( getMotionLambda() ); } }
@@ -267,7 +261,6 @@ public:
   static Distortion xGetSAD32         ( const DistParam& pcDtParam );
   static Distortion xGetSAD64         ( const DistParam& pcDtParam );
   static Distortion xGetSAD128        ( const DistParam& pcDtParam );
-  static Distortion xGetSADwMask      ( const DistParam &pcDtParam );
   
   static void       xGetSAD8X5        ( const DistParam& pcDtParam, Distortion* cost, bool isCalCentrePos );
   
@@ -299,9 +292,6 @@ public:
   static Distortion xGetHADs_SIMD   ( const DistParam& pcDtParam );
   template<X86_VEXT vext>
   static Distortion xGetHAD2SADs_SIMD( const DistParam &rcDtParam );
-
-  template<X86_VEXT vext> 
-  static Distortion xGetSADwMask_SIMD( const DistParam &pcDtParam );
 #endif
 
   unsigned int   getBitsMultiplePredsIBC(int x, int y, bool useIMV);

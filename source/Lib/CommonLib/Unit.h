@@ -315,7 +315,7 @@ struct InterPredictionData
   MergeIdxPair
               geoMergeIdx;
   uint8_t     interDir;
-  uint8_t     mcControl; // mmvd(bio), luma/chroma
+  uint8_t     mcControl; // what motion compensation leaves out: MCC_* flags, 0 for all of it
   MergeType   mergeType;
   Mv*         mvdL0SubPu;
 
@@ -325,9 +325,14 @@ struct InterPredictionData
   Mv          mv      [NUM_REF_PIC_LIST_01][3];
   int16_t     refIdx  [NUM_REF_PIC_LIST_01];
 
-  bool mccNoBdof    () const { return ( mcControl  & 1 ) == 1; }
-  bool mccNoChroma  () const { return ( mcControl >> 1 ) == 1; }
-  bool mccNoLuma    () const { return ( mcControl  > 3 ); }
+  // mcControl flags
+  static constexpr uint8_t MCC_NO_BDOF   = 1;   // no BDOF refinement (MMVD pruning)
+  static constexpr uint8_t MCC_NO_CHROMA = 2;   // luma only
+  static constexpr uint8_t MCC_NO_LUMA   = 4;   // chroma only
+
+  bool mccNoBdof    () const { return ( mcControl & MCC_NO_BDOF   ) != 0; }
+  bool mccNoChroma  () const { return ( mcControl & MCC_NO_CHROMA ) != 0; }
+  bool mccNoLuma    () const { return ( mcControl & MCC_NO_LUMA   ) != 0; }
 };
 
 

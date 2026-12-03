@@ -1161,6 +1161,19 @@ void TrQuant::xFwdLfnst(const TransformUnit &tu, const ComponentID compID, const
       lfnstTemp = m_lfnstFwdIn;   // forward low frequency non-separable transform
       coeffTemp = tempCoeff;
 
+#if DEBUG_EXTRA_CHECKS
+      // The caller's loop (IntraSearch::xIntraCodingLumaQT) keeps the input with an LFNST candidate of a TU's DCT2
+      // primary transform and uses it with the next ones of the same prediction.
+      const LfnstFwdInKey key = { area, cu.intraDir[toChannelType( compID )], cu.mipFlag };
+      if( lfnstPrimary == LFNST_PRIMARY_KEEP )
+      {
+        int trTypeHor = DCT2, trTypeVer = DCT2;
+        xSetTrTypes( tu, compID, width, height, trTypeHor, trTypeVer );
+        CHECK( tu.mtsIdx[compID] != MTS_DCT2_DCT2 || trTypeHor != DCT2 || trTypeVer != DCT2, "LFNST input kept from a primary transform other than DCT2" );
+        m_lfnstFwdInKey = key;
+      }
+      CHECK( lfnstPrimary == LFNST_PRIMARY_KNOWN && !( m_lfnstFwdInKey == key ), "the kept LFNST input is of another TU or prediction" );
+#endif
       if (lfnstPrimary == LFNST_PRIMARY_KNOWN)
       {
         // m_lfnstFwdIn holds it, and only the first coefficient group is quantized: the rest of the block isn't read

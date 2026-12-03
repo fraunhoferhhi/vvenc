@@ -671,6 +671,10 @@ bool EncCu::xCheckBestMode( CodingStructure *&tempCS, CodingStructure *&bestCS, 
   // The next mode starts from the CU's start contexts again. The reset waits for the next reader (xRestoreStartCtx): when
   // this was the CU's last mode before a split or its finish, those overwrite the contexts and the reset is skipped.
   m_startCtxPending = true;
+#if DEBUG_EXTRA_CHECKS
+  m_pendingCtx      = m_CABACEstimator->getCtx();
+  m_CABACEstimator->setCtxResetPending( true );
+#endif
   return bestCSUpdated;
 
 }
@@ -682,17 +686,44 @@ void EncCu::xRestoreStartCtx()
 {
   if( m_startCtxPending )
   {
+    xEndPendingCtx();
     m_CABACEstimator->getCtx() = m_CurrCtx->start;
-    m_startCtxPending          = false;
   }
 }
 
 // An unconditional reset to the CU's start contexts, which also makes a pending one void.
 void EncCu::xSetStartCtx()
 {
+  xEndPendingCtx();
   m_CABACEstimator->getCtx() = m_CurrCtx->start;
-  m_startCtxPending          = false;
 }
+
+// Ends a pending reset whose contexts are about to be overwritten. DEBUG_EXTRA_CHECKS checks that no one read them: a
+// reader that codes with the estimator before xRestoreStartCtx would use the last mode's contexts.
+void EncCu::xEndPendingCtx()
+{
+#if DEBUG_EXTRA_CHECKS
+  xCheckPendingCtxUnused();
+  m_CABACEstimator->setCtxResetPending( false );
+#endif
+  m_startCtxPending = false;
+}
+
+#if DEBUG_EXTRA_CHECKS
+void EncCu::xCheckPendingCtxUnused() const
+{
+  if( !m_startCtxPending )
+  {
+    return;
+  }
+  const CtxStore& pending = static_cast<const CtxStore&>( m_pendingCtx );
+  const CtxStore& cur     = static_cast<const CtxStore&>( m_CABACEstimator->getCtx() );
+  for( unsigned i = 0; i < ContextSetCfg::NumberOfContexts; i++ )
+  {
+    CHECK( memcmp( &pending[i], &cur[i], sizeof( BinProbModel ) ), "the estimator was used while a context reset was pending (no xRestoreStartCtx)" );
+  }
+}
+#endif
 
 void xCheckFastCuChromaSplitting( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner&  partitioner, ComprCUCtx& cuECtx )
 {
@@ -1217,8 +1248,8 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
   // Finishing CU
   // set context states: the best mode's contexts, which xCheckBestMode saved in this call (bestCS has a CU); swapped, not
   // copied, because m_CurrCtx->best is not read again before the next xCheckBestMode on this level overwrites it
+  xEndPendingCtx();
   m_CABACEstimator->getCtx().swap( m_CurrCtx->best );
-  m_startCtxPending = false;
 
   // QP from last processed CU for further processing
   //copy the qp of the last non-chroma CU
@@ -2203,10 +2234,8 @@ void EncCu::xCheckRDCostUnifiedMerge( CodingStructure *&tempCS, CodingStructure 
         // the pruning pass predicted only the luma of the regular candidate
         dstPredBuf.copyFrom( mrgPredBufNoCiip[mergeItem->mergeIdx], true, false );
         const uint8_t mcControl = cu->mcControl;
-        cu->mcControl = 4;
-        cu->mvRefine  = true;
-        m_cInterSearch.motionCompensation( *cu, dstPredBuf, REF_PIC_LIST_X );
-        cu->mvRefine  = false;
+        cu->mcControl = CodingUnit::MCC_NO_LUMA;
+        xPredRegularMerge( *cu, dstPredBuf );
         cu->mcControl = mcControl;
       }
       else
@@ -2290,9 +2319,18 @@ void EncCu::generateGeoCandChroma( CodingStructure* tempCS, Partitioner& partiti
   partitioner.setCUData( *cu );
   cu->geo = true;
   gpmMergeCtx.setMergeInfo( *cu, mergeCand );
-  cu->mcControl = 4;
+  cu->mcControl = CodingUnit::MCC_NO_LUMA;
   m_cInterSearch.motionCompensation( *cu, geoBuffer, REF_PIC_LIST_X );
   tempCS->initStructData( encTestMode.qp );
+}
+
+// The prediction of a regular merge candidate, with the DMVR refinement where its conditions are met; for the components
+// cu.mcControl leaves in.
+void EncCu::xPredRegularMerge( CodingUnit& cu, PelUnitBuf& dstBuf )
+{
+  cu.mvRefine = true;
+  m_cInterSearch.motionCompensation( cu, dstBuf, REF_PIC_LIST_X );
+  cu.mvRefine = false;
 }
 
 void EncCu::generateMergePrediction( const UnitArea &unitArea, MergeItem *mergeItem, CodingUnit &pu, bool luma, bool chroma,
@@ -2300,15 +2338,13 @@ void EncCu::generateMergePrediction( const UnitArea &unitArea, MergeItem *mergeI
 {
   CHECK( ( luma && mergeItem->lumaPredReady ) || ( chroma && mergeItem->chromaPredReady ), "Prediction has been avaiable" );
 
-  pu.mcControl = ( !luma ? 4 : 0 ) | ( !chroma ? 2 : 0 );
+  pu.mcControl = ( !luma ? CodingUnit::MCC_NO_LUMA : 0 ) | ( !chroma ? CodingUnit::MCC_NO_CHROMA : 0 );
 
   switch( mergeItem->mergeItemType )
   {
   case MergeItem::MergeItemType::REGULAR:
     // here predBuf1 is predBufNoCiip
-    pu.mvRefine = true;
-    m_cInterSearch.motionCompensation( pu, dstBuf, REF_PIC_LIST_X );
-    pu.mvRefine = false;
+    xPredRegularMerge( pu, dstBuf );
     if( predBuf1 != nullptr )
     {
       predBuf1->copyFrom( dstBuf, luma, chroma );
@@ -2336,7 +2372,7 @@ void EncCu::generateMergePrediction( const UnitArea &unitArea, MergeItem *mergeI
     break;
 
   case MergeItem::MergeItemType::MMVD:
-    pu.mcControl           |= finalRd ? 0 : ( pu.mmvdMergeIdx.pos.step > 2 || m_pcEncCfg->m_MMVD > 1 ) ? 1 : 0;
+    pu.mcControl           |= finalRd ? 0 : ( pu.mmvdMergeIdx.pos.step > 2 || m_pcEncCfg->m_MMVD > 1 ) ? CodingUnit::MCC_NO_BDOF : 0;
     mergeItem->noBdofRefine = pu.mccNoBdof() && pu.cs->sps->BDOF && !pu.cs->picHeader->disBdofFlag;
     m_cInterSearch.motionCompensation( pu, dstBuf, REF_PIC_LIST_X );
     break;
@@ -2731,7 +2767,7 @@ void EncCu::addGpmCandsToPruningList( const MergeCtx &mergeCtx, const UnitArea &
     m_mergeItemList        . insertMergeItemToList( best2geo[1] );
 }
 
-// The GPM SAD mask of a split direction for a block, addressed as xGetSADwMask reads it: sample x of row y is
+// The GPM SAD mask of a split direction for a block (g_globalGeoEncSADmask): sample x of row y is
 // mask[y * rowStep + x * stepX]. It is 1 on one side of the split line.
 struct GeoSadMaskWindow
 {
@@ -2882,7 +2918,7 @@ bool EncCu::prepareGpmComboList( const MergeCtx &mergeCtx, const UnitArea &local
     }
 
     mergeCtx.setMergeInfo            ( pu, mergeCand );
-    pu.mcControl = 2;   // chroma waits for the RD pass
+    pu.mcControl = CodingUnit::MCC_NO_CHROMA;   // chroma waits for the RD pass
     m_cInterSearch.motionCompensation( pu, geoBuffer[mergeCand], REF_PIC_LIST_X );
 
     g_pelBufOP.roundGeo( geoBuffer[mergeCand].Y().buf, geoTempBuf[mergeCand].Y().buf, numSamples, rshift, offset, lclpRng );
@@ -2930,7 +2966,7 @@ bool EncCu::prepareGpmComboList( const MergeCtx &mergeCtx, const UnitArea &local
 
   for( int splitDir = 0; splitDir < GEO_NUM_PARTITION_MODE; )
   {
-    // The masked SAD of the larger part (xGetSADwMask's sum with subShift 0): the mask is one side of a straight line,
+    // The masked SAD of the larger part (the mask's samples' absolute differences): the mask is one side of a straight line,
     // so in every row its samples are one run, and the sum over it is one difference of the row's prefix sums.
     const uint8_t* runStart = maskRuns.start[hIdx][wIdx][splitDir];
     const uint8_t* runEnd   = maskRuns.end  [hIdx][wIdx][splitDir];
