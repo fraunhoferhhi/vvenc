@@ -67,9 +67,9 @@ static __itt_domain* itt_domain_MCTF_flt   = __itt_domain_create( "MCTFFlt" );
 const double MCTF::m_chromaFactor     =  0.55;
 const double MCTF::m_sigmaMultiplier  =  9.0;
 const int MCTF::m_range               = VVENC_MCTF_RANGE-2;
-const int MCTF::m_motionVectorFactor  = 16;
-const int MCTF::m_padding             = MCTF_PADDING;
-const int16_t MCTF::m_interpolationFilter8[16][8] =
+const int MotionSearch::m_motionVectorFactor = 16;
+const int MotionSearch::m_padding           = MCTF_PADDING;
+const int16_t MotionSearch::m_interpolationFilter8[16][8] =
 {
   {   0,   0,   0,  64,   0,   0,   0,   0 },   //0
   {   0,   1,  -3,  64,   4,  -2,   0,   0 },   //1 -->-->
@@ -89,7 +89,7 @@ const int16_t MCTF::m_interpolationFilter8[16][8] =
   {   0,   0,  -2,   4,  64,  -3,   1,   0 }    //15-->-->
 };
 
-const int16_t MCTF::m_interpolationFilter4[16][4] =
+const int16_t MotionSearch::m_interpolationFilter4[16][4] =
 {
   {  0, 64,  0,  0 },    //0
   { -2, 62,  4,  0 },    //1 -->-->
@@ -256,7 +256,7 @@ int motionErrorLumaFrac4( const Pel* org, const ptrdiff_t origStride, const Pel*
   return error;
 }
 
-// MCTF::m_filterColumn4 in C: the horizontal pass of motionErrorLumaFrac4 for numRows rows, row r from source row r - 1.
+// MotionSearch::m_filterColumn4 in C: the horizontal pass of motionErrorLumaFrac4 for numRows rows, row r from source row r - 1.
 static void filterColumn4Core( const Pel* buf, const ptrdiff_t buffStride, const int w, const int numRows, const int16_t* xFilter, const int bitDepth, Pel* filtered )
 {
   const Pel maxSampleValue = ( 1 << bitDepth ) - 1;
@@ -273,7 +273,7 @@ static void filterColumn4Core( const Pel* buf, const ptrdiff_t buffStride, const
   }
 }
 
-// MCTF::m_motionErrorLumaFracColumn in C: the vertical pass of motionErrorLumaFrac4 for each vector, on the rows of
+// MotionSearch::m_motionErrorLumaFracColumn in C: the vertical pass of motionErrorLumaFrac4 for each vector, on the rows of
 // filterColumn4Core from rowOffset[i] on, and its exact error (no early exit).
 static void motionErrorLumaFracColumnCore( const Pel* org, const ptrdiff_t origStride, const Pel* filtered, const int w, const int h, const int num,
                                            const int16_t* const* yFilter, const int* rowOffset, const int bitDepth, int* error )
@@ -590,12 +590,9 @@ double calcVarCore( const Pel* org, const ptrdiff_t origStride, const int w, con
   return variance / 256.0;
 }
 
-MCTF::MCTF( bool enableOpt )
-  : m_encCfg     ( nullptr )
-  , m_threadPool ( nullptr )
-  , m_isFinalPass( true )
-  , m_filterPoc  ( 0 )
-  , m_lastPicIn  ( nullptr )
+MotionSearch::MotionSearch( bool enableOpt )
+  : m_encCfg    ( nullptr )
+  , m_threadPool( nullptr )
 {
   m_motionErrorLumaIntX     = motionErrorLumaInt;
   m_motionErrorLumaInt8     = motionErrorLumaInt;
@@ -606,6 +603,34 @@ MCTF::MCTF( bool enableOpt )
   m_motionErrorLumaFrac8[1] = motionErrorLumaFrac4;
   m_filterColumn4             = filterColumn4Core;
   m_motionErrorLumaFracColumn = motionErrorLumaFracColumnCore;
+  m_calcVar                 = calcVarCore;
+
+  if( enableOpt )
+  {
+#if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_OPT_MCTF
+    initMotionSearch_X86();
+#endif
+#if defined( TARGET_SIMD_ARM ) && ENABLE_SIMD_OPT_MCTF
+    initMotionSearch_ARM();
+#endif
+  }
+}
+
+void MotionSearch::initSearch( const VVEncCfg& encCfg, NoMallocThreadPool* threadPool )
+{
+  m_encCfg          = &encCfg;
+  m_threadPool      = threadPool;
+  m_lowResFltSearch = encCfg.m_vvencMCTF.MCTFSpeed > 0;
+  m_searchPttrn     = encCfg.m_vvencMCTF.MCTFSpeed > 0 ? ( encCfg.m_vvencMCTF.MCTFSpeed >= 3 ? 2 : 1 ) : 0;
+  m_mctfUnitSize    = encCfg.m_vvencMCTF.MCTFUnitSize;
+}
+
+MCTF::MCTF( bool enableOpt )
+  : MotionSearch ( enableOpt )
+  , m_isFinalPass( true )
+  , m_filterPoc  ( 0 )
+  , m_lastPicIn  ( nullptr )
+{
   m_applyFrac[0][0]         = applyFrac8Core_6Tap;
   m_applyFrac[0][1]         = applyFrac8Core_4Tap;
   m_applyFrac[1][0]         = applyFrac8Core_6Tap;
@@ -613,7 +638,6 @@ MCTF::MCTF( bool enableOpt )
   m_applyPlanarCorrection   = applyPlanarCorrectionCore;
   m_applyBlock              = applyBlockCore;
   FGAnalyzer::initKernels( m_fgaKernels );
-  m_calcVar                 = calcVarCore;
 
   if( enableOpt )
   {
@@ -634,8 +658,7 @@ void MCTF::init( const VVEncCfg& encCfg, bool isFinalPass, NoMallocThreadPool* t
 {
   CHECK( encCfg.m_vvencMCTF.numFrames != encCfg.m_vvencMCTF.numStrength, "should have been checked before" );
 
-  m_encCfg      = &encCfg;
-  m_threadPool  = threadPool;
+  initSearch( encCfg, threadPool );
   m_isFinalPass = isFinalPass;
   m_filterPoc   = 0;
   m_area        = Area( 0, 0, m_encCfg->m_PadSourceWidth, m_encCfg->m_PadSourceHeight );
@@ -644,9 +667,6 @@ void MCTF::init( const VVEncCfg& encCfg, bool isFinalPass, NoMallocThreadPool* t
   const static int sMCTFSpeed[5] { 0, 0, ((3<<12) + (2<<9) + (2<<6) + (0<<3) + 0),   ((3<<12) + (2<<9) + (2<<6) + (0<<3) + 0),   ((3<<12) + (3<<9) + (3<<6) + (2<<3) + 2) };
 
   m_MCTFSpeedVal     = sMCTFSpeed[ m_encCfg->m_vvencMCTF.MCTFSpeed ];
-  m_lowResFltSearch  = m_encCfg->m_vvencMCTF.MCTFSpeed > 0;
-  m_searchPttrn      = m_encCfg->m_vvencMCTF.MCTFSpeed > 0 ? ( m_encCfg->m_vvencMCTF.MCTFSpeed >= 3 ? 2 : 1 ) : 0;
-  m_mctfUnitSize     = m_encCfg->m_vvencMCTF.MCTFUnitSize;
 
   // The filter strength per MCTF index, from the GOP's key pictures (the last index, the pictures most others predict
   // from) down the temporal levels: the configured strength, raised for the three upper levels with MCTFLevelTilt. A
@@ -1254,7 +1274,7 @@ void MCTF::filter( const std::deque<Picture*>& picFifo, int filterIdx )
 // Private member functions
 // ====================================================================================================================
 
-void MCTF::subsampleLuma(const PelStorage &input, PelStorage &output, const int factor) const
+void MotionSearch::subsampleLuma(const PelStorage &input, PelStorage &output, const int factor) const
 {
   const int newWidth = input.Y().width / factor;
   const int newHeight = input.Y().height / factor;
@@ -1493,7 +1513,7 @@ static inline const Pel* getRefBlock( const CPelBuf& ref, const int margin, cons
   return copyClampedRefBlock( ref, x, y, w, h, stride );
 }
 
-int MCTF::motionErrorLuma(const PelStorage &orig,
+int MotionSearch::motionErrorLuma(const PelStorage &orig,
   const PelStorage &buffer,
   const int refMargin,
   const int x,
@@ -1553,7 +1573,7 @@ int MCTF::motionErrorLuma(const PelStorage &orig,
 // The filtered rows of a column are kept in columns, so a later step of the same block that needs rows of the same
 // horizontal position (the column of the best vector so far) takes them from there: they depend only on that position
 // and the reference rows.
-void MCTF::testSubpelLattice( const PelStorage& orig, const PelStorage& buffer, const int refMargin, const int x, const int y, const int bs,
+void MotionSearch::testSubpelLattice( const PelStorage& orig, const PelStorage& buffer, const int refMargin, const int x, const int y, const int bs,
                               const MotionVector& center, const int range, const int step, FilteredColumns& columns, MotionVector& best ) const
 {
   static constexpr int MAX_VECTORS = 48;   // ( 2 * 12 / 4 + 1 )^2 - 1: the widest lattice (MCTFSpeed 0)
@@ -1678,9 +1698,9 @@ namespace
 class IntegerVectorQueue
 {
 public:
-  IntegerVectorQueue( const MCTF& mctf, const Pel* org, const ptrdiff_t orgStride, const int w, const int h )
-    : m_mctf( mctf ), m_org( org ), m_orgStride( orgStride ), m_w( w ), m_h( h )
-    , m_enabled( ( w & 15 ) == 0 && w * h <= MCTF::MAX_EXACT_INT_AREA )
+  IntegerVectorQueue( const MotionSearch& search, const Pel* org, const ptrdiff_t orgStride, const int w, const int h )
+    : m_search( search ), m_org( org ), m_orgStride( orgStride ), m_w( w ), m_h( h )
+    , m_enabled( ( w & 15 ) == 0 && w * h <= MotionSearch::MAX_EXACT_INT_AREA )
   {
   }
 
@@ -1708,7 +1728,7 @@ public:
     if( ++m_num == 4 )
     {
       int errors[4];
-      m_mctf.m_motionErrorLumaInt4( m_org, m_orgStride, m_ref, m_refStride, m_w, m_h, best.error, errors );
+      m_search.m_motionErrorLumaInt4( m_org, m_orgStride, m_ref, m_refStride, m_w, m_h, best.error, errors );
       for( int k = 0; k < 4; k++ )
       {
         if( errors[k] < best.error )
@@ -1724,7 +1744,7 @@ public:
   {
     for( int k = 0; k < m_num; k++ )
     {
-      const int error = m_mctf.m_motionErrorLumaInt8( m_org, m_orgStride, m_ref[k], m_refStride, m_w, m_h, best.error );
+      const int error = m_search.m_motionErrorLumaInt8( m_org, m_orgStride, m_ref[k], m_refStride, m_w, m_h, best.error );
       if( error < best.error )
       {
         best.set( m_x[k], m_y[k], error );
@@ -1734,7 +1754,7 @@ public:
   }
 
 private:
-  const MCTF&     m_mctf;
+  const MotionSearch& m_search;
   const Pel*      m_org;
   const ptrdiff_t m_orgStride;
   const int       m_w;
@@ -1753,7 +1773,7 @@ private:
 // the block, so the window is checked against the reference's border, and copied with clamped coordinates where it
 // leaves the border, once per block instead of once per vector. The samples are the same either way: the border
 // replicates the picture's edge samples, as the clamped copy does.
-void MCTF::testIntegerLattice( const PelStorage& orig, const PelStorage& buffer, const int refMargin, const int x, const int y, const int bs,
+void MotionSearch::testIntegerLattice( const PelStorage& orig, const PelStorage& buffer, const int refMargin, const int x, const int y, const int bs,
                                const int centerX, const int centerY, const int range, const int step, const MotionVector& tested, MotionVector& best ) const
 {
   const int w = std::min<int>( bs, orig.Y().width  - x ) & ~7;
@@ -1808,7 +1828,7 @@ void MCTF::testIntegerLattice( const PelStorage& orig, const PelStorage& buffer,
   queue.flush( best );
 }
 
-bool MCTF::estimateLumaLn( std::atomic_int& blockX_, std::atomic_int* prevLineX, Array2D<MotionVector> &mvs, const PelStorage &orig, const PelStorage &buffer, const int refMargin, const int blockSize,
+bool MotionSearch::estimateLumaLn( std::atomic_int& blockX_, std::atomic_int* prevLineX, Array2D<MotionVector> &mvs, const PelStorage &orig, const PelStorage &buffer, const int refMargin, const int blockSize,
   const Array2D<MotionVector> *previous, const int factor, const bool doubleRes, int blockY, int bitDepth ) const
 {
   PROFILER_SCOPE_AND_STAGE( 1, _TPROF, P_MCTF_SEARCH );
@@ -1948,12 +1968,12 @@ bool MCTF::estimateLumaLn( std::atomic_int& blockX_, std::atomic_int* prevLineX,
   return true;
 }
 
-void MCTF::motionEstimationLuma(Array2D<MotionVector> &mvs, const PelStorage &orig, const PelStorage &buffer, const int refMargin, const int blockSize, const Array2D<MotionVector> *previous, const int factor, const bool doubleRes) const
+void MotionSearch::motionEstimationLuma(Array2D<MotionVector> &mvs, const PelStorage &orig, const PelStorage &buffer, const int refMargin, const int blockSize, const Array2D<MotionVector> *previous, const int factor, const bool doubleRes) const
 {
   motionEstimationLumaJobs( { MotionSearchJob{ &mvs, &orig, &buffer, refMargin, blockSize, previous, factor, doubleRes } } );
 }
 
-void MCTF::motionEstimationLumaJobs( const std::vector<MotionSearchJob>& jobs ) const
+void MotionSearch::motionEstimationLumaJobs( const std::vector<MotionSearchJob>& jobs ) const
 {
   const int bitDepth = m_encCfg->m_internalBitDepth[CH_L];
 
@@ -1973,7 +1993,7 @@ void MCTF::motionEstimationLumaJobs( const std::vector<MotionSearchJob>& jobs ) 
       bool  doubleRes;
       int   blockY;
       int   bitDepth;
-      const MCTF* mctf;
+      const MotionSearch* search;
     };
 
     size_t numRows = 0;
@@ -1988,7 +2008,7 @@ void MCTF::motionEstimationLumaJobs( const std::vector<MotionSearchJob>& jobs ) 
       ITT_TASKSTART( itt_domain_MCTF_est, itt_handle_est );
 
       EstParams* params = static_cast<EstParams*>( task_param );
-      bool ret = params->mctf->estimateLumaLn( params->blockX, params->prevLineX, *params->mvs, *params->orig, *params->buffer, params->refMargin, params->blockSize, params->previous, params->factor, params->doubleRes, params->blockY, params->bitDepth );
+      bool ret = params->search->estimateLumaLn( params->blockX, params->prevLineX, *params->mvs, *params->orig, *params->buffer, params->refMargin, params->blockSize, params->previous, params->factor, params->doubleRes, params->blockY, params->bitDepth );
 
       ITT_TASKEND( itt_domain_MCTF_est, itt_handle_est );
       return ret;
@@ -2024,14 +2044,14 @@ void MCTF::motionEstimationLumaJobs( const std::vector<MotionSearchJob>& jobs ) 
         cEstParams.blockSize = job.blockSize;
         cEstParams.factor = job.factor;
         cEstParams.doubleRes = job.doubleRes;
-        cEstParams.mctf = this;
+        cEstParams.search = this;
         cEstParams.blockY = blockY;
         cEstParams.bitDepth = bitDepth;
 
         m_threadPool->addBarrierTask( task, &cEstParams, &taskCounter, nullptr, {}, ready );
       }
     }
-    pollStartStage();
+    pollBeforeWait();
     taskCounter.wait();
   }
   else

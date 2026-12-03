@@ -130,33 +130,18 @@ struct TemporalFilterSourcePicInfo
 
 struct Picture;
 
-class MCTF : public EncStage
+// MCTF's motion search: a hierarchical block search to 1/16 sample, with its error kernels and its settings. MCTF
+// derives from it; the CU-tree look-ahead holds one of its own.
+class MotionSearch
 {
 public:
-  MCTF( bool enableOpt = true );
-  virtual ~MCTF();
+  MotionSearch( bool enableOpt = true );
+  virtual ~MotionSearch() = default;
 
-  void init( const VVEncCfg& encCfg, bool isFinalPass, NoMallocThreadPool* threadPool );
+  // The settings of the search from the configuration's MCTF parameters (MCTFSpeed, MCTFUnitSize), and the pool for
+  // its row tasks.
+  void initSearch( const VVEncCfg& encCfg, NoMallocThreadPool* threadPool );
 
-protected:
-  virtual void initPicture    ( Picture* pic );
-  virtual void processPictures( const PicList& picList, AccessUnitList& auList, PicList& doneList, PicList& freeList );
-private:
-  void filter( const std::deque<Picture*>& picFifo, int filterIdx );
-
-#if defined(TARGET_SIMD_X86) && ENABLE_SIMD_OPT_MCTF
-  void initMCTF_X86();
-  template <X86_VEXT vext>
-  void _initMCTF_X86();
-#endif
-
-#if defined(TARGET_SIMD_ARM) && ENABLE_SIMD_OPT_MCTF
-  void initMCTF_ARM();
-  template <ARM_VEXT vext>
-  void _initMCTF_ARM();
-#endif
-
-public:
   static const int16_t m_interpolationFilter4[16][4];
   static const int16_t m_interpolationFilter8[16][8];
 
@@ -195,50 +180,28 @@ public:
   // a multiple of 16, w and h are at most 32 (MCTFUnitSize).
   void ( *m_motionErrorLumaFracColumn )( const Pel* org, const ptrdiff_t origStride, const Pel* filtered, const int w, const int h, const int num, const int16_t* const* yFilter, const int* rowOffset, const int bitDepth, int* error );
 
-  void( *m_applyFrac[MAX_NUM_CH][2] )( const Pel* org, const ptrdiff_t origStride, Pel* dst, const ptrdiff_t dstStride, const int bsx, const int bsy, const int16_t* xFilter, const int16_t* yFilter, const int bitDepth );
-
-  void( *m_applyPlanarCorrection )( const Pel* refPel, const ptrdiff_t refStride, Pel* dstPel, const ptrdiff_t dstStride, const int32_t w, const int32_t h, const ClpRng& clpRng, const uint16_t motionError );
-  void( *m_applyBlock )( const CPelBuf& src, PelBuf& dst, const CompArea& blk, const ClpRng& clpRng, const Pel** correctedPics, int numRefs, const int* verror, const double* refStrenghts, double weightScaling, double sigmaSq );
   double( *m_calcVar ) ( const Pel* org, const ptrdiff_t origStride, const int w, const int h );
 
-  // The CU-tree look-ahead reuses the motion search.
+  // One level of the search: the vectors mvs of the bs x bs blocks of orig in buffer, starting from the vectors previous
+  // of a level factor times coarser where given.
   void motionEstimationLuma(Array2D<MotionVector> &mvs, const PelStorage &orig, const PelStorage &buffer, const int refMargin, const int bs,
     const Array2D<MotionVector> *previous=0, const int factor = 1, const bool doubleRes = false) const;
 
-private:
-  static const double   m_chromaFactor;
-  static const double   m_sigmaMultiplier;
-  static const int      m_range;
+protected:
   static const int      m_motionVectorFactor;
   static const int      m_padding;
-  static const double   m_refStrengths[2][6];
-  static const int      m_cuTreeThresh[4];
-  static const double   m_cuTreeCenter;
 
   const VVEncCfg*       m_encCfg;
   NoMallocThreadPool*   m_threadPool;
-  bool                  m_isFinalPass;
-  int                   m_filterPoc;
-  Area                  m_area;
-  int                   m_MCTFSpeedVal;
-  Picture*              m_lastPicIn;
   bool                  m_lowResFltSearch = false;  // TODO: use this to select high/low-res filter (6/4 tap) for motion search
-  bool                  m_lowResFltApply  = false;  // TODO: use this to select high/low-res filter (6/4 tap) for actual application
   int                   m_searchPttrn     = 0;
-  double                m_filterStrength[VVENC_MAX_MCTF_FRAMES];   // the strength the encoding's filter uses, per MCTF index
   int                   m_mctfUnitSize;
-  FgaRowKernels         m_fgaKernels;       // the temporal residual of the improved film grain analysis (--fga 2)
 
-  void subsampleLuma    (const PelStorage &input, PelStorage &output, const int factor = 2) const;
+  // Called before the search waits for its row tasks. MCTF lets the encoder start ready pictures meanwhile
+  // (EncStage::pollStartStage); a search held by another stage does nothing.
+  virtual void pollBeforeWait() const {}
 
-  // The temporal residual of the film grain for the improved analysis (--fga 2) of the picture orig with POC poc, from
-  // its neighbours POC - 1 and POC + 1 in picFifo, motion compensated with the vectors estimated for the filter (their
-  // entries in srcFrameInfo).
-  // Returns the variance of the residual relative to the grain variance: 6 with both neighbours, 2 with one, and 0,
-  // with no residual made, with none.
-  int  fgaTemporalResidual( const PelStorage& orig, int poc, const std::deque<Picture*>& picFifo,
-                            const std::deque<TemporalFilterSourcePicInfo>& srcFrameInfo,
-                            PelStorage& residual ) const;
+  void subsampleLuma   (const PelStorage &input, PelStorage &output, const int factor = 2) const;
 
   // refMargin is the width of the replicated border around the reference frame buffer.
   int motionErrorLuma   (const PelStorage &orig, const PelStorage &buffer, const int refMargin, const int x, const int y, int dx, int dy, const int bs, const int besterror) const;
@@ -298,10 +261,6 @@ private:
   bool estimateLumaLn   ( std::atomic_int& blockX, std::atomic_int* prevLineX, Array2D<MotionVector> &mvs, const PelStorage &orig, const PelStorage &buffer, const int refMargin, const int blockSize,
     const Array2D<MotionVector> *previous, const int factor, const bool doubleRes, int blockY, int bitDepth ) const;
 
-  void bilateralFilter  (const PelStorage &orgPic, std::deque<TemporalFilterSourcePicInfo> &srcFrameInfo, PelStorage &newOrgPic, double overallStrength) const;
-
-  void xFinalizeBlkLine (const PelStorage &orgPic, std::deque<TemporalFilterSourcePicInfo> &srcFrameInfo, PelStorage &newOrgPic, int yStart, const double sigmaSqCh[MAX_NUM_CH], double overallStrenght) const;
-
   // One level of the motion search of one reference: the arguments of motionEstimationLuma.
   struct MotionSearchJob
   {
@@ -316,6 +275,81 @@ private:
   };
   // Runs the jobs' row tasks together and waits once, so the rows of one job fill the threads the others leave idle.
   void motionEstimationLumaJobs( const std::vector<MotionSearchJob>& jobs ) const;
+
+private:
+#if defined(TARGET_SIMD_X86) && ENABLE_SIMD_OPT_MCTF
+  void initMotionSearch_X86();
+  template <X86_VEXT vext>
+  void _initMotionSearch_X86();
+#endif
+
+#if defined(TARGET_SIMD_ARM) && ENABLE_SIMD_OPT_MCTF
+  void initMotionSearch_ARM();
+  template <ARM_VEXT vext>
+  void _initMotionSearch_ARM();
+#endif
+}; // END CLASS DEFINITION MotionSearch
+
+class MCTF : public EncStage, public MotionSearch
+{
+public:
+  MCTF( bool enableOpt = true );
+  virtual ~MCTF();
+
+  void init( const VVEncCfg& encCfg, bool isFinalPass, NoMallocThreadPool* threadPool );
+
+  void( *m_applyFrac[MAX_NUM_CH][2] )( const Pel* org, const ptrdiff_t origStride, Pel* dst, const ptrdiff_t dstStride, const int bsx, const int bsy, const int16_t* xFilter, const int16_t* yFilter, const int bitDepth );
+
+  void( *m_applyPlanarCorrection )( const Pel* refPel, const ptrdiff_t refStride, Pel* dstPel, const ptrdiff_t dstStride, const int32_t w, const int32_t h, const ClpRng& clpRng, const uint16_t motionError );
+  void( *m_applyBlock )( const CPelBuf& src, PelBuf& dst, const CompArea& blk, const ClpRng& clpRng, const Pel** correctedPics, int numRefs, const int* verror, const double* refStrenghts, double weightScaling, double sigmaSq );
+
+protected:
+  virtual void initPicture    ( Picture* pic );
+  virtual void processPictures( const PicList& picList, AccessUnitList& auList, PicList& doneList, PicList& freeList );
+  virtual void pollBeforeWait() const { pollStartStage(); }
+private:
+  void filter( const std::deque<Picture*>& picFifo, int filterIdx );
+
+#if defined(TARGET_SIMD_X86) && ENABLE_SIMD_OPT_MCTF
+  void initMCTF_X86();
+  template <X86_VEXT vext>
+  void _initMCTF_X86();
+#endif
+
+#if defined(TARGET_SIMD_ARM) && ENABLE_SIMD_OPT_MCTF
+  void initMCTF_ARM();
+  template <ARM_VEXT vext>
+  void _initMCTF_ARM();
+#endif
+
+  static const double   m_chromaFactor;
+  static const double   m_sigmaMultiplier;
+  static const int      m_range;
+  static const double   m_refStrengths[2][6];
+  static const int      m_cuTreeThresh[4];
+  static const double   m_cuTreeCenter;
+
+  bool                  m_isFinalPass;
+  int                   m_filterPoc;
+  Area                  m_area;
+  int                   m_MCTFSpeedVal;
+  Picture*              m_lastPicIn;
+  bool                  m_lowResFltApply  = false;  // TODO: use this to select high/low-res filter (6/4 tap) for actual application
+  double                m_filterStrength[VVENC_MAX_MCTF_FRAMES];   // the strength the encoding's filter uses, per MCTF index
+  FgaRowKernels         m_fgaKernels;       // the temporal residual of the improved film grain analysis (--fga 2)
+
+  // The temporal residual of the film grain for the improved analysis (--fga 2) of the picture orig with POC poc, from
+  // its neighbours POC - 1 and POC + 1 in picFifo, motion compensated with the vectors estimated for the filter (their
+  // entries in srcFrameInfo).
+  // Returns the variance of the residual relative to the grain variance: 6 with both neighbours, 2 with one, and 0,
+  // with no residual made, with none.
+  int  fgaTemporalResidual( const PelStorage& orig, int poc, const std::deque<Picture*>& picFifo,
+                            const std::deque<TemporalFilterSourcePicInfo>& srcFrameInfo,
+                            PelStorage& residual ) const;
+
+  void bilateralFilter  (const PelStorage &orgPic, std::deque<TemporalFilterSourcePicInfo> &srcFrameInfo, PelStorage &newOrgPic, double overallStrength) const;
+
+  void xFinalizeBlkLine (const PelStorage &orgPic, std::deque<TemporalFilterSourcePicInfo> &srcFrameInfo, PelStorage &newOrgPic, int yStart, const double sigmaSqCh[MAX_NUM_CH], double overallStrenght) const;
 
   // The search pyramid of one reference picture: its subsampled lumas and the vectors of each level.
   struct ReferenceSearch

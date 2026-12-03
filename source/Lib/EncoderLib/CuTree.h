@@ -172,7 +172,7 @@ private:
 
   const VVEncCfg*                       m_encCfg;
   NoMallocThreadPool*                   m_threadPool;
-  MCTF                                  m_motionSearch;  // provides the integer motion search of the coarsest level
+  MotionSearch                          m_motionSearch;  // provides the integer motion search of the coarsest level
   RdCost                                m_rdCost;        // provides the SIMD Hadamard SATD
   FpDistFunc                            m_hadFunc;
   int                                   m_lookAheadPics;

@@ -2156,7 +2156,7 @@ void applyFrac4tap_SIMD( const Pel* org, const ptrdiff_t origStride, Pel* buf, c
 }
 
 template<X86_VEXT vext>
-void MCTF::_initMCTF_X86()
+void MotionSearch::_initMotionSearch_X86()
 {
   m_motionErrorLumaInt8     = motionErrorLumaInt_SIMD<vext>;
   m_motionErrorLumaInt4     = motionErrorLumaInt4Loop<motionErrorLumaInt_SIMD<vext>>;
@@ -2177,7 +2177,12 @@ void MCTF::_initMCTF_X86()
     m_motionErrorLumaFracColumn = motionErrorLumaFracColumn_loRes_AVX2;
   }
 #endif
+  m_calcVar                   = calcVarSse<vext>;
+}
 
+template<X86_VEXT vext>
+void MCTF::_initMCTF_X86()
+{
   m_applyFrac[0][0] = applyFrac6tap_SIMD_8x<vext>;
   m_applyFrac[1][0] = applyFrac6tap_SIMD_chroma<vext>;
   m_applyFrac[0][1] = applyFrac4tap_SIMD<vext>;
@@ -2185,9 +2190,10 @@ void MCTF::_initMCTF_X86()
 
   m_applyPlanarCorrection = applyPlanarCorrectionSIMD<vext>;
   m_applyBlock            = applyBlockSIMD<vext>;
-  m_calcVar               = calcVarSse<vext>;
 }
 
+template
+void MotionSearch::_initMotionSearch_X86<SIMDX86>();
 template
 void MCTF::_initMCTF_X86<SIMDX86>();
 
