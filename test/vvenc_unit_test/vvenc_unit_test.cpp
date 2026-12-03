@@ -4392,6 +4392,91 @@ static bool check_bvBitsLineIBC( RdCost* ref, RdCost* opt, unsigned num_cases )
   return true;
 }
 
+static bool check_RasterFourSads( RdCost& reference, RdCost& optimized )
+{
+  printf( "Testing four-position raster SAD and its fallback\n" );
+
+  for( int width : { 16, 32 } )
+  {
+    for( int variant = 0; variant < 7; ++variant )
+    {
+      const int height = variant == 3 ? width - 8 : width;
+      const int bitDepth = variant == 4 ? 8 : 10;
+      const int subShift = variant == 5 ? 0 : 1;
+      const int refStride = width + ( variant == 6 ? 16 : 33 );
+      const int orgStride = width + 5;
+      const int maxSample = ( 1 << bitDepth ) - 1;
+      std::vector<Pel> original( orgStride * height );
+      std::vector<Pel> current( refStride * ( height + 1 ) );
+
+      std::array<const Pel*, 4> refs;
+      for( int k = 0; k < 4; ++k )
+      {
+        const int x = variant == 1 ? 8 * ( 3 - k ) : ( variant == 6 ? 2 : 8 ) * k;
+        const int y = variant == 2 && k >= 2 ? 1 : 0;
+        refs[k] = current.data() + y * refStride + x;
+      }
+
+      DistParam cost;
+      optimized.setDistParam( cost, CPelBuf( original.data(), orgStride, width, height ), refs[0], refStride, bitDepth,
+                              COMP_Y, subShift );
+      if( cost.sadFourPositions == nullptr )
+      {
+        return true;
+      }
+      const std::string description =
+          "Raster SAD width=" + std::to_string( width ) + " geometry=" + std::to_string( variant );
+
+      InputGenerator<Pel> input( static_cast<unsigned>( bitDepth ), false );
+      for( int pattern = 0; pattern < 3; ++pattern )
+      {
+        if( pattern == 0 )
+        {
+          std::generate( original.begin(), original.end(), input );
+          std::generate( current.begin(), current.end(), input );
+        }
+        else
+        {
+          std::fill( original.begin(), original.end(), Pel( pattern == 1 ? 2 * maxSample : -maxSample ) );
+          std::fill( current.begin(), current.end(), Pel( pattern == 1 ? 0 : maxSample ) );
+        }
+
+        DistParam scalar = cost;
+        scalar.maximumDistortionForEarlyExit = MAX_DISTORTION;
+        const auto scalarSad = reference.m_afpDistortFunc[0][DF_SAD + Log2( width )];
+        std::array<Distortion, 4> expected;
+        for( int k = 0; k < 4; ++k )
+        {
+          scalar.cur.buf = refs[k];
+          expected[k] = scalarSad( scalar );
+        }
+
+        std::array<Distortion, 4> actual;
+        for( Distortion limit : { Distortion( 0 ), expected[0], MAX_DISTORTION } )
+        {
+          cost.maximumDistortionForEarlyExit = limit;
+          cost.sadFourPositions( cost, refs.data(), actual.data() );
+          for( int k = 0; k < 4; ++k )
+          {
+            if( expected[k] > limit )
+            {
+              if( !compare_value( description + " above limit", true, actual[k] > limit ) )
+              {
+                return false;
+              }
+            }
+            else if( !compare_value( description, expected[k], actual[k] ) )
+            {
+              return false;
+            }
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
 static bool test_RdCost()
 {
   RdCost ref;
@@ -4402,6 +4487,7 @@ static bool test_RdCost()
   unsigned num_cases = NUM_CASES;
   bool passed = true;
   passed = check_bvBitsLineIBC( &ref, &opt, 10 * num_cases ) && passed;
+  passed = check_RasterFourSads( ref, opt ) && passed;
   std::array<int, 8> widths = { 1, 2, 4, 8, 16, 32, 64, 128 };
   std::array<int, 7> heights = { 2, 4, 8, 16, 32, 64, 128 };
 
