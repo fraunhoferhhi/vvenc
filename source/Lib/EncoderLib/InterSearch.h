@@ -211,7 +211,7 @@ struct BlkUniMvInfoBuffer
 };
 
 class EncPicture;
-class EncModeCtrl;
+class CacheBlkInfoCtrl;
 class EncCu;
 
 struct AffineMVInfo
@@ -571,7 +571,7 @@ private:
 class InterSearch : public InterPrediction, AffineGradientSearch
 {
 private:
-  EncModeCtrl*      m_modeCtrl;
+  CacheBlkInfoCtrl* m_blkInfoCache;
 
   PelStorage        m_tmpPredStorage[NUM_REF_PIC_LIST_01];
   PelStorage        m_symStartPredB;   // luma only: the SMVD start search's list-B prediction kept for the next list-A candidate
@@ -656,13 +656,14 @@ public:
   InterSearch();
   virtual ~InterSearch();
 
-  void init                         ( const VVEncCfg& encCfg, TrQuant* pTrQuant, RdCost* pRdCost, EncModeCtrl* pModeCtrl, CodingStructure **pSaveCS );
+  void init                         ( const VVEncCfg& encCfg, TrQuant* pTrQuant, RdCost* pRdCost, CacheBlkInfoCtrl* pBlkInfoCache, CodingStructure **pSaveCS );
   void setCtuEncRsrc                ( CABACWriter* cabacEstimator, CtxCache* ctxCache, ReuseUniMv* pReuseUniMv, BlkUniMvInfoBuffer* pBlkUniMvInfoBuffer, AffineProfList* pAffineProfList, IbcBvCand* pCachedBvs );
 
   void destroy                      ();
 
   /// encoder estimation - inter prediction (non-skip)
-  bool predInterSearch              ( CodingUnit& cu, Partitioner& partitioner, double& bestCostInter);
+  // bestCU: the best CU of the CU level so far, or null
+  bool predInterSearch              ( CodingUnit& cu, Partitioner& partitioner, double& bestCostInter, const CodingUnit* bestCU );
 
   /// set ME search range
   // bestCost: the cost to beat. A candidate at or above it needs no contexts left behind.
