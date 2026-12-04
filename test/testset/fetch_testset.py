@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Common verification test set from open content: downloads chunks, converts them to raw YUV, checks MD5s.
 
-Needs python3 (standard library only), curl and ffmpeg. Only the chunks are downloaded:
+Needs python3 (standard library only) and ffmpeg. Only the chunks are downloaded:
   - Y4M sources (Xiph): exact byte ranges, frames copied without conversion (MD5 independent of any tool).
   - PNG / TIFF sequences (Xiph): only the chunk's frames; each file is checked against Xiph's SHA256SUMS or
     SHA1SUMS, then ffmpeg converts RGB (8 or 16 bit) to Y'CbCr BT.709 limited range 4:2:0 10 bit.
@@ -161,6 +161,20 @@ def fetch_mix( s, out ):
       left -= k
 
 
+def download( url, dst, tries=3 ):
+  """One file by HTTP, written to dst.part and renamed when complete; retried with a growing pause."""
+  for attempt in range( tries ):
+    try:
+      with urllib.request.urlopen( url, timeout=60 ) as r, open( dst + ".part", "wb" ) as o:
+        shutil.copyfileobj( r, o, 1 << 20 )
+      os.replace( dst + ".part", dst )
+      return
+    except OSError:
+      if attempt == tries - 1:
+        raise
+      time.sleep( 2 ** attempt )
+
+
 _sha_cache = {}
 def sha256sums( url_pattern ):
   base = url_pattern.rsplit( "/", 1 )[0]
@@ -190,7 +204,7 @@ def fetch_png( s, out, tmp, jobs ):
     want = sums.get( url.rsplit( "/", 1 )[1] )
     for attempt in range( 3 ):
       if not os.path.exists( dst ):
-        run( [ "curl", "-sfL", "--retry", "3", "-o", dst, url ] )
+        download( url, dst )
       got = hashlib.new( algo, open( dst, "rb" ).read() ).hexdigest()
       if want is None or got == want:
         return

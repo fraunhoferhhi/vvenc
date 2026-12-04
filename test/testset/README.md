@@ -9,7 +9,7 @@ to raw YUV 4:2:0, and checks each file against the reference MD5s in `testset.md
 
 ## Quick start
 
-Requirements: Python 3.8+ (standard library only), `curl` and `ffmpeg` in the PATH (or `FFMPEG=/path/to/ffmpeg`).
+Requirements: Python 3.8+ (standard library only) and `ffmpeg` in the PATH (or `FFMPEG=/path/to/ffmpeg`).
 The reference MD5s were made with **ffmpeg 6.1.1**. Linux, macOS and Windows should work.
 
 ```
