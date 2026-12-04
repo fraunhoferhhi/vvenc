@@ -1,0 +1,14 @@
+name,file,width,height,fps_num,fps_den,bit_depth,frames,source,first_source_frame
+Meridian_Office,Meridian_Office_3840x2160_59.94fps_10bit_420_600f.yuv,3840,2160,60000,1001,10,600,https://media.xiph.org/video/derf/meridian/MERIDIAN_SHR_C_EN-XX_US-NR_51_LTRT_UHD_20160909_OV/MERIDIAN_SHR_C_EN-XX_US-NR_51_LTRT_UHD_20160909_OV_01.mxf,9600
+Meridian_Beach,Meridian_Beach_3840x2160_59.94fps_10bit_420_600f.yuv,3840,2160,60000,1001,10,600,https://media.xiph.org/video/derf/meridian/MERIDIAN_SHR_C_EN-XX_US-NR_51_LTRT_UHD_20160909_OV/MERIDIAN_SHR_C_EN-XX_US-NR_51_LTRT_UHD_20160909_OV_01.mxf,22800
+SolLevante_Storm,SolLevante_Storm_3840x2160_24fps_10bit_420_240f.yuv,3840,2160,24,1,10,240,https://s3.amazonaws.com/download.opencontent.netflix.com/SolLevante/sdr/SolLevante_SDR_UHD_24fps.mov,1300
+SolLevante_Fire,SolLevante_Fire_3840x2160_24fps_10bit_420_240f.yuv,3840,2160,24,1,10,240,https://s3.amazonaws.com/download.opencontent.netflix.com/SolLevante/sdr/SolLevante_SDR_UHD_24fps.mov,2300
+Chimera_DrivingPOV,Chimera_DrivingPOV_4096x2160_60fps_10bit_420_600f.yuv,4096,2160,60,1,10,600,https://media.xiph.org/video/derf/Chimera/Netflix_DrivingPOV_4096x2160_60fps_10bit_420.y4m,300
+Chimera_DinnerScene,Chimera_DinnerScene_4096x2160_60fps_10bit_420_600f.yuv,4096,2160,60,1,10,600,https://media.xiph.org/video/derf/Chimera/Netflix_DinnerScene_4096x2160_60fps_10bit_420.y4m,300
+Sintel_City,Sintel_City_4096x1744_24fps_10bit_420_240f.yuv,4096,1744,24,1,10,240,https://media.xiph.org/sintel/sintel-4k-png/{:08d}.png,4201
+Sintel_Dragon,Sintel_Dragon_4096x1744_24fps_10bit_420_240f.yuv,4096,1744,24,1,10,240,https://media.xiph.org/sintel/sintel-4k-png/{:08d}.png,13321
+SintelTrailer,SintelTrailer_1920x1080_24fps_8bit_420_480f.yuv,1920,1080,24,1,8,480,https://media.xiph.org/video/derf/y4m/sintel_trailer_2k_1080p24.y4m,240
+TearsOfSteel_Bridge,TearsOfSteel_Bridge_4096x1712_24fps_10bit_420_240f.yuv,4096,1712,24,1,10,240,https://media.xiph.org/tearsofsteel/tearsofsteel-4k-tiff/graded_edit_{:05d}.tif,6841
+CrowdRun,CrowdRun_3840x2160_50fps_8bit_420_500f.yuv,3840,2160,50,1,8,500,https://media.xiph.org/video/derf/y4m/crowd_run_2160p50.y4m,0
+BerlinMix,BerlinMix_3840x2160_60fps_10bit_420_600f.yuv,3840,2160,60,1,10,600,mix,0
+BigBuckBunny,BigBuckBunny_1920x1080_24fps_10bit_420_240f.yuv,1920,1080,24,1,10,240,https://media.xiph.org/BBB/BBB-1080-png/big_buck_bunny_{:05d}.png,10081
