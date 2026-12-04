@@ -95,6 +95,14 @@ Feel free to contribute. To do so:
 * For non-trivial contributions, add your name to [AUTHORS.md](./AUTHORS.md)
 * Create a pull-request to the upstream repository
 
+Please report the effect of the change on the common test set in [test/testset](./test/testset/README.md), which
+`fetch_testset.py` downloads from open sources and checks against reference MD5 sums:
+
+* Changes not related to rate control: the short set, QP 22, 27, 32 and 37
+* Rate control changes: the long-rc set
+
+These results are for cross-checking and alignment between contributors (a small VVenC CTC). Further results are welcome.
+
 ## License
 
 Please see [LICENSE.txt](./LICENSE.txt) file for the terms of use of the contents of this repository.

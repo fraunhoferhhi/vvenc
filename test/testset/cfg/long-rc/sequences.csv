@@ -1,0 +1,8 @@
+name,file,width,height,fps_num,fps_den,bit_depth,frames,source,first_source_frame
+Meridian_Long,Meridian_Long_1920x1080_59.94fps_10bit_420_3600f.yuv,1920,1080,60000,1001,10,3600,https://media.xiph.org/video/derf/meridian/MERIDIAN_SHR_C_EN-XX_US-NR_51_LTRT_UHD_20160909_OV/MERIDIAN_SHR_C_EN-XX_US-NR_51_LTRT_UHD_20160909_OV_01.mxf,10800
+SolLevante_Long,SolLevante_Long_1920x1080_24fps_10bit_420_1440f.yuv,1920,1080,24,1,10,1440,https://s3.amazonaws.com/download.opencontent.netflix.com/SolLevante/sdr/SolLevante_SDR_UHD_24fps.mov,1000
+Sintel_Long,Sintel_Long_2048x872_24fps_10bit_420_1440f.yuv,2048,872,24,1,10,1440,https://media.xiph.org/sintel/sintel-2k-png/{:08d}.png,3601
+TearsOfSteel_Long,TearsOfSteel_Long_1920x800_24fps_10bit_420_1440f.yuv,1920,800,24,1,10,1440,https://media.xiph.org/tearsofsteel/tearsofsteel-1080bis-png/{:05d}.png,10801
+BigBuckBunny_Long,BigBuckBunny_Long_1920x1080_24fps_10bit_420_1440f.yuv,1920,1080,24,1,10,1440,https://media.xiph.org/BBB/BBB-1080-png/big_buck_bunny_{:05d}.png,8641
+SintelTrailer_Full,SintelTrailer_Full_1920x1080_24fps_8bit_420_1253f.yuv,1920,1080,24,1,8,1253,https://media.xiph.org/video/derf/y4m/sintel_trailer_2k_1080p24.y4m,0
+BerlinMix_Long,BerlinMix_Long_1920x1080_60fps_10bit_420_3600f.yuv,1920,1080,60,1,10,3600,mix,0
