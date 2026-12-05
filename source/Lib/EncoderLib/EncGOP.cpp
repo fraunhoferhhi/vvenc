@@ -339,7 +339,7 @@ bool EncGOP::xIsPictureReady( const Picture& pic ) const
   }
   return qpaHistoryReady && ( cfg.m_ifp || pic.slices[0]->checkAllRefPicsReconstructed() )
     && ( !cfg.m_alf || ( !pic.refApsGlobal || pic.refApsGlobal->initalized ) )
-    && ( !cfg.m_rateCap || !cfg.m_maxParallelFrames || !pic.isSceneCutGOP
+    && ( !cfg.m_rateCap || !cfg.m_maxParallelFrames || !pic.isSceneCutGOP || m_rcUpdateList.empty()
          || ( !m_rcUpdateList.front()->isSceneCutCheckAdjQP && !m_rcUpdateList.front()->gopEntry->m_isStartOfGop ) );
 }
 
@@ -706,8 +706,7 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
   // finish picture encoding and cleanup
   if( m_pcEncCfg->m_numThreads > 0 )
   {
-    if( m_pcEncCfg->m_numSlicesInPic > 1 && m_pcEncCfg->m_ifpLines > 0 && m_pcEncCfg->m_usePerceptQPA
-        && m_pcEncCfg->m_internalUsePerceptQPATempFiltISlice == 2 && m_pcEncCfg->m_salienceBasedOpt && pic->TLayer == 0 )
+    if( publishesQpaHistory( *m_pcEncCfg, pic->TLayer ) )
     {
       static auto publishHistoryTask = []( int, void* task_param )
       {
@@ -1766,6 +1765,7 @@ void EncGOP::xInitPicsInCodingOrder( const PicList& picList )
     m_gopEncListInput.push_back( pic );
     m_gopEncListOutput.push_back( pic );
 
+#if IFP_AUDIT_TRAIL
     if( m_pcEncCfg->m_numSlicesInPic > 1 && m_pcEncCfg->m_numParallelGOPs > 0 && !m_pcEncCfg->m_ifp
         && m_pcEncCfg->m_verbosity >= VVENC_DETAILS )
     {
@@ -1780,6 +1780,7 @@ void EncGOP::xInitPicsInCodingOrder( const PicList& picList )
                  distance, m_pcEncCfg->m_numParallelGOPs );
       }
     }
+#endif
 
     if( m_pcEncCfg->m_alf && m_pcEncCfg->m_alfTempPred )
     {

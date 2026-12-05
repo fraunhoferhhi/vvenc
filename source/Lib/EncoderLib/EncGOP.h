@@ -155,8 +155,8 @@ private:
   int                       m_frameParallelPass = 0;
   bool                      m_frameParallelSummaryPrinted = false;
   bool                      m_passGeometryPrinted = false;
-#endif
   int                       m_gopReadAheadPeak = 0;
+#endif
   std::condition_variable   m_gopEncCond;
   XUCache                   m_shrdUnitCache;
   std::mutex                m_unitCacheMutex;

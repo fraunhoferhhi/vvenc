@@ -1007,8 +1007,7 @@ void EncSlice::xProcessCtus( Picture* pic, const unsigned startCtuTsAddr, const 
 
   CHECK( idx != pcv.sizeInCtus, "array index out of bounds" );
 
-  m_publishQpaHistory = m_pcEncCfg->m_numSlicesInPic > 1 && m_pcEncCfg->m_ifpLines > 0 && m_pcEncCfg->m_usePerceptQPA
-    && m_pcEncCfg->m_internalUsePerceptQPATempFiltISlice == 2 && m_pcEncCfg->m_salienceBasedOpt && pic->TLayer == 0;
+  m_publishQpaHistory = publishesQpaHistory( *m_pcEncCfg, pic->TLayer );
   if( m_publishQpaHistory )
     m_ctuEncodeCompletion.reset( pcv.sizeInCtus );
 

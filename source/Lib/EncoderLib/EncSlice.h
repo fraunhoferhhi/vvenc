@@ -94,6 +94,14 @@ enum TaskType {
 
 using ProcessCtuState = std::atomic<TaskType>;
 
+/// Multi-slice IFP publishes the row-wise QPA history of the lowest temporal layer; the slice encoder and the GOP
+/// encoder both gate their publication on it, so both ask this one predicate.
+static inline bool publishesQpaHistory( const VVEncCfg& cfg, int tLayer )
+{
+  return cfg.m_numSlicesInPic > 1 && cfg.m_ifpLines > 0 && cfg.m_usePerceptQPA
+      && cfg.m_internalUsePerceptQPATempFiltISlice == 2 && cfg.m_salienceBasedOpt && tLayer == 0;
+}
+
 /// Read-only audit points of the ALF/CCALF CTU stages, see ThreadRsrcPool::auditAlfRead
 #if IFP_AUDIT_TRAIL
 enum AlfAuditSite
