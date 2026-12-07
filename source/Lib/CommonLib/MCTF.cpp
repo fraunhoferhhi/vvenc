@@ -811,6 +811,7 @@ void MCTF::motionEstimationMCTF(const std::vector<Picture*>& refPics, std::deque
     srcPic.picBuffer.createFromBuf(refPic->getOrigBuf());
     srcPic.mvs.allocate(wInBlks, hInBlks);
     srcPic.index = std::min(5, std::abs(refPic->poc - m_filterPoc) - 1);
+    srcPic.poc   = refPic->poc;
 
     refs.emplace_back();
     ReferenceSearch& ref = refs.back();
@@ -865,6 +866,89 @@ void MCTF::motionEstimationMCTF(const std::vector<Picture*>& refPics, std::deque
       minError = std::min(minError, sumErr * S);
     }
   }
+}
+
+// Film grain analysis (--fga 2): whether the luma picture `other` repeats `pic`, grain included. Film shown at another
+// frame rate repeats pictures, and a lossy source codes a repeat mostly as skipped blocks, so most of its 16x16 blocks
+// are bit-identical to the picture's. Grain never leaves a block identical in two pictures with their own grain.
+// Blocks of one constant value (black bars) are identical in every picture and are not counted.
+static bool fgaRepeatsPicture( const CPelBuf& pic, const CPelBuf& other )
+{
+  constexpr int N = 16;
+  int textured = 0, identical = 0;
+  for( int y = 0; y + N <= ( int ) pic.height; y += N )
+  {
+    for( int x = 0; x + N <= ( int ) pic.width; x += N )
+    {
+      const Pel* block    = pic.bufAt( x, y );
+      const Pel  first    = block[ 0 ];
+      bool       constant = true, same = true;
+      for( int r = 0; r < N && ( constant || same ); r++ )
+      {
+        const Pel* row      = block + r * pic.stride;
+        const Pel* rowOther = other.bufAt( x, y + r );
+        constant = constant && std::all_of( row, row + N, [ first ]( Pel v ) { return v == first; } );
+        same     = same && std::equal( row, row + N, rowOther );
+      }
+      textured  += !constant;
+      identical += !constant && same;
+    }
+  }
+  // more than half of the textured blocks: a still graphic or a clean fade shares fewer with a new picture
+  return 2 * identical > textured;
+}
+
+// Film grain analysis (--fga 2): copies of the filter's references srcFrameInfo without those that repeat the picture
+// orig with POC poc (fgaRepeatsPicture), into grainRefs. Returns false, leaving grainRefs empty, when no reference
+// repeats the picture, when every reference does, or when on one side of two or more references every one does: a
+// film's repeats end within a few pictures at a new picture on each side, while still content (an animation's
+// drawings share the parts that stand still) passes as a repeat for as long as it stands; there the analysis reads
+// all references and finds no grain in what stands still. A side with a single reference (next to the first or the
+// last picture) cannot show that; its repeat is left out as within a film.
+// The filter weighs a reference by its distance (index); a repeat is no step in time, so a kept reference counts its
+// distance in kept pictures, and the nearest one on each side filters as the adjacent picture does.
+static bool fgaLeaveOutRepeats( const PelStorage& orig, int poc,
+                                const std::deque<TemporalFilterSourcePicInfo>& srcFrameInfo,
+                                std::deque<TemporalFilterSourcePicInfo>& grainRefs )
+{
+  enum Side { BEFORE, AFTER, NUM_SIDES };
+  int  repeats[ NUM_SIDES ] = { 0, 0 };   // references on that side that repeat the picture
+  int  others [ NUM_SIDES ] = { 0, 0 };   // and those that do not
+  std::vector<bool> isRepeat( srcFrameInfo.size() );
+  for( size_t i = 0; i < srcFrameInfo.size(); i++ )
+  {
+    const Side side = srcFrameInfo[ i ].poc < poc ? BEFORE : AFTER;
+    isRepeat[ i ]   = fgaRepeatsPicture( orig.Y(), srcFrameInfo[ i ].picBuffer.Y() );
+    ( isRepeat[ i ] ? repeats : others )[ side ]++;
+  }
+  const auto repeatsEndOn = [ & ]( Side s ) { return others[ s ] > 0 || repeats[ s ] < 2; };
+  const bool anyRepeat    = repeats[ BEFORE ] + repeats[ AFTER ] > 0;
+  const bool anyKept      = others[ BEFORE ] + others[ AFTER ] > 0;
+  if( !anyRepeat || !anyKept || !repeatsEndOn( BEFORE ) || !repeatsEndOn( AFTER ) )
+  {
+    return false;
+  }
+  for( size_t i = 0; i < srcFrameInfo.size(); i++ )
+  {
+    if( isRepeat[ i ] )
+    {
+      continue;
+    }
+    const TemporalFilterSourcePicInfo& src = srcFrameInfo[ i ];
+    int nearerKept = 0;
+    for( size_t j = 0; j < srcFrameInfo.size(); j++ )
+    {
+      const bool sameSide = ( srcFrameInfo[ j ].poc < poc ) == ( src.poc < poc );
+      nearerKept += !isRepeat[ j ] && sameSide && std::abs( srcFrameInfo[ j ].poc - poc ) < std::abs( src.poc - poc );
+    }
+    grainRefs.emplace_back();
+    TemporalFilterSourcePicInfo& ref = grainRefs.back();
+    ref.picBuffer.createFromBuf( src.picBuffer );
+    ref.mvs   = src.mvs;
+    ref.index = std::min( 5, nearerKept );
+    ref.poc   = src.poc;
+  }
+  return true;
 }
 
 void MCTF::filter( const std::deque<Picture*>& picFifo, int filterIdx )
@@ -1050,7 +1134,13 @@ void MCTF::filter( const std::deque<Picture*>& picFifo, int filterIdx )
     if( fgaPicture )
     {
       static constexpr double FGA_FILTER_STRENGTH = 1.5;
-      if( isFilterThisFrame && pic->useMCTF && filterStrength == FGA_FILTER_STRENGTH )
+      // A reference that repeats the picture has the picture's own grain: the filter would keep that grain and the
+      // temporal residual would hold none of it, so the improved analysis (--fga 2) found no grain where the source
+      // repeats pictures. It reads the references without the repeats.
+      std::deque<TemporalFilterSourcePicInfo> grainRefs;
+      const bool repeatsLeftOut = m_encCfg->m_fga >= 2 && fgaLeaveOutRepeats( origBuf, pic->poc, srcFrameInfo, grainRefs );
+      std::deque<TemporalFilterSourcePicInfo>& fgaRefs = repeatsLeftOut ? grainRefs : srcFrameInfo;
+      if( isFilterThisFrame && pic->useMCTF && filterStrength == FGA_FILTER_STRENGTH && !repeatsLeftOut )
       {
         // the picture filtered for the encoding is exactly the one the analysis needs (from QP 20 on with MCTFLevelTilt
         // off; the tilt raises the upper temporal levels' strength, so for those the analysis filters its own copy)
@@ -1060,13 +1150,14 @@ void MCTF::filter( const std::deque<Picture*>& picFifo, int filterIdx )
       {
         PelStorage& fgaBuf = pic->m_picShared->getFgaFilteredBuf();
         fgaBuf.create( m_encCfg->m_internChromaFormat, m_area );
-        bilateralFilter( origBuf, srcFrameInfo, fgaBuf, FGA_FILTER_STRENGTH );
+        bilateralFilter( origBuf, fgaRefs, fgaBuf, FGA_FILTER_STRENGTH );
       }
 
       // The filtered picture gives the flat areas. With the improvements (--fga 2) the grain itself is measured from the
       // temporal residual of the picture and its neighbours, whose motion has just been estimated.
       pic->m_picShared->fgaResidualWeight() = m_encCfg->m_fga >= 2
-        ? fgaTemporalResidual( origBuf, pic->poc, picFifo, srcFrameInfo, pic->m_picShared->getFgaResidualBuf() ) : 0;
+        ? fgaTemporalResidual( origBuf, pic->poc, picFifo, fgaRefs, repeatsLeftOut, pic->m_picShared->getFgaResidualBuf() )
+        : 0;
     }
 
     if( isFilterThisFrame && ( m_encCfg->hasBlockQpOffsets() || m_encCfg->m_usePerceptQPA || pic->gopEntry->m_isStartOfGop ) )
@@ -1349,32 +1440,56 @@ static MotionVector fgaResidualVector( const MotionVector& mv )
   return mv;
 }
 
+// The neighbour of the picture with POC poc for the temporal residual, of the references refs: the adjacent picture
+// before it (direction -1) or after it (+1), nullptr without one. With repeats left out of refs (fgaLeaveOutRepeats),
+// the nearest picture on that side, but not across a scene cut PreProcess marked. The adjacent picture is taken even
+// across a cut, as before: the shot's analyses handle its start (MCTF::filter, fgaShotRestart).
+static const TemporalFilterSourcePicInfo* fgaResidualNeighbour( int poc, int direction, bool repeatsLeftOut,
+                                                                const std::deque<Picture*>& picFifo,
+                                                                const std::deque<TemporalFilterSourcePicInfo>& refs )
+{
+  const TemporalFilterSourcePicInfo* nearest = nullptr;
+  int nearestDistance = std::numeric_limits<int>::max();
+  for( const TemporalFilterSourcePicInfo& ref : refs )
+  {
+    const int distance = ( ref.poc - poc ) * direction;
+    if( distance > 0 && distance < nearestDistance )
+    {
+      nearest         = &ref;
+      nearestDistance = distance;
+    }
+  }
+  if( nearestDistance == 1 )
+  {
+    return nearest;
+  }
+  if( !nearest || !repeatsLeftOut )
+  {
+    return nullptr;
+  }
+  // the pictures from the one after the earlier of the two up to the later one: one that starts a shot parts them
+  const int firstPoc = direction > 0 ? poc + 1 : poc - nearestDistance + 1;
+  for( const Picture* p : picFifo )
+  {
+    if( p->poc >= firstPoc && p->poc < firstPoc + nearestDistance && p->m_picShared->fgaSceneCut() )
+    {
+      return nullptr;
+    }
+  }
+  return nearest;
+}
+
 // For grain that is independent from picture to picture, the residual e = 2 O - P - N of a picture O and its motion
 // compensated neighbours P and N has six times the grain variance and the spectrum of the grain, whatever the filter
 // keeps of it (one neighbour: e = O - P, twice the grain variance). The vectors are the filter's own (hierarchical
 // search over a wide range, 1/16 sample), rounded to full samples: interpolating the neighbours would low-pass their
 // grain and bias the measured spectrum.
 int MCTF::fgaTemporalResidual( const PelStorage& orig, int poc, const std::deque<Picture*>& picFifo,
-                               const std::deque<TemporalFilterSourcePicInfo>& srcFrameInfo,
+                               const std::deque<TemporalFilterSourcePicInfo>& refs, bool repeatsLeftOut,
                                PelStorage& residual ) const
 {
-  // the entries of the neighbours: an entry's buffer wraps the original of its picture
-  const TemporalFilterSourcePicInfo* prev = nullptr;
-  const TemporalFilterSourcePicInfo* next = nullptr;
-  for( const Picture* p : picFifo )
-  {
-    if( p->poc != poc - 1 && p->poc != poc + 1 )
-    {
-      continue;
-    }
-    for( const TemporalFilterSourcePicInfo& src : srcFrameInfo )
-    {
-      if( src.picBuffer.Y().buf == p->getOrigBuf( COMP_Y ).buf )
-      {
-        ( p->poc < poc ? prev : next ) = &src;
-      }
-    }
-  }
+  const TemporalFilterSourcePicInfo* prev = fgaResidualNeighbour( poc, -1, repeatsLeftOut, picFifo, refs );
+  const TemporalFilterSourcePicInfo* next = fgaResidualNeighbour( poc, +1, repeatsLeftOut, picFifo, refs );
   if( prev && next )
   {
     const double rmsPrev = fgaMeanMotionRms( prev->mvs );
