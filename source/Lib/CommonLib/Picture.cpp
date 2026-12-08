@@ -156,6 +156,8 @@ Picture::Picture()
     , isInitDone          ( false )
     , isReconstructed     ( false )
     , isEncoded           ( false )
+    , qpaHistoryReady     ( false )
+    , hasEncoderReservation( false )
     , isBorderExtended    ( false )
     , isReferenced        ( false )
     , isNeededForOutput   ( false )
@@ -227,6 +229,8 @@ void Picture::reset()
   isInitDone           = false;
   isReconstructed      = false;
   isEncoded            = false;
+  qpaHistoryReady      = false;
+  hasEncoderReservation= false;
   isBorderExtended     = false;
   isReferenced         = true;
   isNeededForOutput    = true;

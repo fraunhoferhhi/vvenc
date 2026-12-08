@@ -182,6 +182,9 @@ void EncGOP::init( const VVEncCfg& encCfg, const GOPCfg* gopCfg, RateCtrl& rateC
   m_pcRateCtrl    = &rateCtrl;
   m_threadPool    = threadPool;
   m_isPreAnalysis = isPreAnalysis;
+#if IFP_AUDIT_TRAIL
+  m_frameParallelPass = rateCtrl.rcPass + 1;
+#endif
 
   // setup parameter sets
   const int dciId = m_pcEncCfg->m_decodingParameterSetEnabled ? 1 : 0;
@@ -339,6 +342,46 @@ void EncGOP::initPicture( Picture* pic )
   pic->encTime.stopTimer();
 }
 
+bool EncGOP::xIsPictureReady( const Picture& pic ) const
+{
+  const VVEncCfg& cfg = *m_pcEncCfg;
+  const bool multiSliceIfp = cfg.m_numSlicesInPic > 1 && cfg.m_ifpLines > 0;
+  const bool qpaHistoryReady = !( cfg.m_numSlicesInPic > 1 && cfg.m_usePerceptQPA
+                                 && cfg.m_internalUsePerceptQPATempFiltISlice == 2
+                                 && cfg.m_salienceBasedOpt && pic.TLayer == 0 )
+    || std::none_of( m_gopEncListOutput.begin(), m_gopEncListOutput.end(), [&pic, multiSliceIfp]( auto earlier ) {
+      return earlier->TLayer == 0 && earlier->gopEntry->m_codingNum < pic.gopEntry->m_codingNum
+        && !earlier->isReconstructed && !( multiSliceIfp && earlier->qpaHistoryReady );
+    } );
+  if( multiSliceIfp )
+  {
+    const Slice& slice = *pic.slices[0];
+    for( int list = 0; list < NUM_REF_PIC_LIST_01; ++list )
+      for( int ref = 0; ref < slice.numRefIdx[list]; ++ref )
+      {
+        const Picture& producer = *slice.refPicList[list][ref];
+        if( !producer.isReconstructed && !producer.hasEncoderReservation )
+          return false;
+      }
+  }
+  return qpaHistoryReady && ( cfg.m_ifp || pic.slices[0]->checkAllRefPicsReconstructed() )
+    && ( !cfg.m_alf || ( !pic.refApsGlobal || pic.refApsGlobal->initalized ) )
+    && ( !cfg.m_rateCap || !cfg.m_maxParallelFrames || !pic.isSceneCutGOP || m_rcUpdateList.empty()
+         || ( !m_rcUpdateList.front()->isSceneCutCheckAdjQP && !m_rcUpdateList.front()->gopEntry->m_isStartOfGop ) );
+}
+
+bool EncGOP::xHasRunnablePictures() const
+{
+  return !m_freePicEncoderList.empty()
+    && std::any_of( m_procList.begin(), m_procList.end(), [this]( auto pic ) { return xIsPictureReady( *pic ); } );
+}
+
+bool EncGOP::xIfpProgressReady()
+{
+  return xEncodersFinished() || xHasRunnablePictures()
+    || ( !m_gopEncListOutput.empty() && m_gopEncListOutput.front()->isReconstructed );
+}
+
 bool EncGOP::waitForFreeEncoders()
 {
   std::unique_lock<std::mutex> lock( m_gopEncMutex );
@@ -350,7 +393,13 @@ bool EncGOP::waitForFreeEncoders()
   // Return as soon as a picture finished since the last return. A finish after the GOP pass released the lock and
   // before this wait notifies nobody; without the predicate the main thread would sleep until the next finish while
   // the freed encoder and the pictures waiting for that one stay idle.
-  m_gopEncCond.wait( lock, [this] { return m_numPicsFinished != m_numPicsFinishedWaited; } );
+  // With multi-slice IFP the encoders also make progress between two finishes (a CTU row can become runnable), so that
+  // case returns as soon as the stage can start another picture, not only when one finished.
+  m_gopEncCond.wait( lock, [this] {
+    return m_numPicsFinished != m_numPicsFinishedWaited
+      || ( m_pcEncCfg->m_numSlicesInPic > 1 && m_pcEncCfg->m_ifpLines > 0
+           && ( xEncodersFinished() || ( canRunStage( isFlushing() ) && xIfpProgressReady() ) ) );
+  } );
   m_numPicsFinishedWaited = m_numPicsFinished;
   return true;
 }
@@ -387,6 +436,10 @@ void EncGOP::processPictures( const PicList& picList, AccessUnitList& auList, Pi
 
   // encode pictures
   xProcessPictures( auList, doneList );
+
+#if IFP_AUDIT_TRAIL
+  xPrintFrameParallelEvents();
+#endif
 
   // output reconstructed YUV
   xOutputRecYuv( picList );
@@ -512,13 +565,9 @@ void EncGOP::xStartPictures( bool lockStepMode, bool fetchOnEveryPass, int maxSt
       // rate capping and MT frame parallel: in the first GOP after scene cut, ensure that the two first frames of 
       //                                     this GOP are finished. Their data will be used to adjust the QP of
       //                                     remaining frames of this scene-cut-GOP.
-      const std::list<Picture *>* rcUpdateList = &m_rcUpdateList;
-      const VVEncCfg* encCfg = m_pcEncCfg;
-      auto isReady = [encCfg, rcUpdateList]( const Picture* cand ) {
-        return ( encCfg->m_ifp || cand->slices[ 0 ]->checkAllRefPicsReconstructed() )
-          && ( !encCfg->m_alf || ( !cand->refApsGlobal || cand->refApsGlobal->initalized ) )
-          && ( !encCfg->m_rateCap || !encCfg->m_maxParallelFrames || !cand->isSceneCutGOP || (!rcUpdateList->front()->isSceneCutCheckAdjQP && !rcUpdateList->front()->gopEntry->m_isStartOfGop ) )
-          ; };
+      // With multi-slice IFP a picture also waits for the encoders reserved for its reference producers and for the
+      // row-wise QPA history of the lowest temporal layer, see xIsPictureReady.
+      auto isReady = [this]( const Picture* cand ) { return xIsPictureReady( *cand ); };
       auto picItr = fetchOnEveryPass ? findNextPicToStart( m_procList, m_pcEncCfg->m_ifp, isReady )
                                      : find_if( m_procList.begin(), m_procList.end(), isReady );
 
@@ -535,7 +584,12 @@ void EncGOP::xStartPictures( bool lockStepMode, bool fetchOnEveryPass, int maxSt
         }
         CHECK( m_pcEncCfg->m_numThreads <= 0, "run into MT code, but no threading enabled" );
         CHECK( xEncodersFinished(), "wait for picture to be finished, but no pic encoder running" );
-        m_gopEncCond.wait( lock );
+        // Multi-slice IFP: a CTU row of a running picture can make this one ready without any picture finishing, so
+        // wait for that progress instead of for a finish only.
+        if( m_pcEncCfg->m_numSlicesInPic > 1 && m_pcEncCfg->m_ifpLines > 0 )
+          m_gopEncCond.wait( lock, [this] { return xIfpProgressReady(); } );
+        else
+          m_gopEncCond.wait( lock );
         continue;
       }
 
@@ -547,22 +601,29 @@ void EncGOP::xStartPictures( bool lockStepMode, bool fetchOnEveryPass, int maxSt
       {
         CHECK( m_isPreAnalysis, "rate control enabled for pre analysis" );
 
-        if( pic->isFlush )
+        // Blocking preanalysis has drained at stage EOF, even if this coding-order anchor lacks its picture EOF flag.
+        const bool rcFlush = pic->isFlush || ( isFlushing() && m_pcRateCtrl->lastPOCInCache() <= pic->poc );
+        if( rcFlush )
         {
           m_pcRateCtrl->setRCRateSavingState(0); // tell budget estimation that end of video is near
         }
         if( pic->gopEntry->m_isStartOfGop )
         {
           // check the RC final pass requirement for availability of preprocessed pictures (GOP + 1)
-          if( m_pcRateCtrl->lastPOCInCache() <= pic->poc && ! pic->isFlush )
+          if( m_pcRateCtrl->lastPOCInCache() <= pic->poc && ! rcFlush )
           {
             break;
           }
-          m_pcRateCtrl->processFirstPassData( pic->isFlush, pic->poc );
+          m_pcRateCtrl->processFirstPassData( rcFlush, pic->poc );
         }
       }
 
       m_freePicEncoderList.pop_front();
+      pic->hasEncoderReservation = true;
+#if IFP_AUDIT_TRAIL
+      if( ( m_pcEncCfg->m_numSlicesInPic > 1 || m_pcEncCfg->m_numTileRows > 1 ) && m_pcEncCfg->m_maxParallelFrames > 1 && m_pcEncCfg->m_verbosity >= VVENC_DETAILS )
+        m_frameParallelEvents.push_back( { true, pic->poc, (size_t)m_pcEncCfg->m_maxParallelFrames - m_freePicEncoderList.size() } );
+#endif
     }
 
     CHECK( picEncoder == nullptr, "no free picture encoder available" );
@@ -655,7 +716,8 @@ void EncGOP::xProcessPictures( AccessUnitList& auList, PicList& doneList )
         if( pic != outPic )
         {
           pic->actualHeadBits  = outPic->actualHeadBits;
-          pic->actualTotalBits = pic->sliceDataStreams[0].getNumberOfWrittenBits();
+          pic->actualTotalBits = 0;
+          for( const auto& stream : pic->sliceDataStreams ) pic->actualTotalBits += stream.getNumberOfWrittenBits();
         }
         m_pcRateCtrl->updateAfterPicEncRC( pic );
       }
@@ -767,9 +829,16 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
   // first pass temporal down-sampling
   if( ( ! m_pcRateCtrl->rcIsFinalPass || m_isPreAnalysis ) && pic->gopEntry->m_skipFirstPass )
   {
+    std::unique_lock<std::mutex> lock( m_gopEncMutex, std::defer_lock );
+    if( m_pcEncCfg->m_numThreads > 0 ) lock.lock();
+    pic->hasEncoderReservation = false;
     pic->isReconstructed = true;
     pic->isEncoded       = true;
     m_freePicEncoderList.push_back( picEncoder );
+#if IFP_AUDIT_TRAIL
+    if( ( m_pcEncCfg->m_numSlicesInPic > 1 || m_pcEncCfg->m_numTileRows > 1 ) && m_pcEncCfg->m_maxParallelFrames > 1 && m_pcEncCfg->m_verbosity >= VVENC_DETAILS )
+      m_frameParallelEvents.push_back( { false, pic->poc, (size_t)m_pcEncCfg->m_maxParallelFrames - m_freePicEncoderList.size() } );
+#endif
     return;
   }
 
@@ -809,6 +878,14 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
   static auto finishTask = []( int, void* task_param )
   {
     FinishTaskParam* param = static_cast<FinishTaskParam*>( task_param );
+    // Multi-slice IFP: the row-wise QPA history of the lowest temporal layer is final once the CTU tasks are done, i.e.
+    // before the serial rest below, and later pictures of that layer may start on it.
+    if( publishesQpaHistory( *param->gopEncoder->m_pcEncCfg, param->pic->TLayer ) )
+    {
+      std::lock_guard<std::mutex> lock( param->gopEncoder->m_gopEncMutex );
+      param->pic->qpaHistoryReady = true;
+      param->gopEncoder->m_gopEncCond.notify_one();
+    }
     // The pictures that reference this one may start as soon as what they read is final: the reconstruction and
     // motion (done by the CTU tasks) and the ALF APSs. Writing the slice data, the distortion and the cleanup run on
     // this one thread after that and do not change the reconstruction, motion or APSs.
@@ -827,7 +904,14 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
     {
       std::lock_guard<std::mutex> lock( param->gopEncoder->m_gopEncMutex );
       param->pic->isEncoded = true;
+      param->pic->hasEncoderReservation = false;
       param->gopEncoder->m_freePicEncoderList.push_back( param->picEncoder );
+#if IFP_AUDIT_TRAIL
+      const auto* cfg = param->gopEncoder->m_pcEncCfg;
+      if( ( cfg->m_numSlicesInPic > 1 || cfg->m_numTileRows > 1 ) && cfg->m_maxParallelFrames > 1 && cfg->m_verbosity >= VVENC_DETAILS )
+        param->gopEncoder->m_frameParallelEvents.push_back( { false, param->pic->poc,
+          (size_t)cfg->m_maxParallelFrames - param->gopEncoder->m_freePicEncoderList.size() } );
+#endif
       param->gopEncoder->m_numPicsFinished++;
       param->gopEncoder->m_gopEncCond.notify_one();
     }
@@ -882,6 +966,7 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
     picEncoder->finalizeReference( *pic );
     picEncoder->finalizePicture( *pic );
     xStoreLostGrainSpectra( *pic );
+    pic->hasEncoderReservation = false;
     pic->isReconstructed = true;
     pic->isEncoded       = true;
     if( pic->picApsGlobal ) pic->picApsGlobal->initalized = true;
@@ -975,8 +1060,98 @@ void EncGOP::xReleasePictures( const PicList& picList, PicList& freeList )
   }
 }
 
+#if IFP_AUDIT_TRAIL
+void EncGOP::xPrintFrameParallelEvents()
+{
+  if( ( m_pcEncCfg->m_numSlicesInPic <= 1 && m_pcEncCfg->m_numTileRows <= 1 ) || m_pcEncCfg->m_maxParallelFrames <= 1 || m_pcEncCfg->m_verbosity < VVENC_DETAILS )
+    return;
+  std::vector<FrameParallelEvent> events;
+  {
+    std::lock_guard<std::mutex> lock( m_gopEncMutex );
+    events.swap( m_frameParallelEvents );
+  }
+  for( const auto& event : events )
+    msg.log( VVENC_DETAILS, "Frame parallel %s: POC %d, active pictures %zu; pass %d, stage %s\n",
+             event.start ? "start" : "finish", event.poc, event.active, m_frameParallelPass, m_isPreAnalysis ? "preanalysis" : "encode" );
+}
+
+bool EncGOP::xPrintPassGeometry( const char* stage )
+{
+  const PPS* pps = m_ppsMap.getFirstPS();
+  if( pps == nullptr )
+  {
+    return false;
+  }
+
+  // The rate control passes do not share a configuration: the first pass runs on m_firstPassCfg, which
+  // xInitRCCfg can rewrite after the partitioning was already normalized. Print what each pass really
+  // applied, so a stale or overridden partition setting is visible instead of inferred.
+  const size_t cfgCols = std::min<size_t>( m_pcEncCfg->m_numExpTileCols, 10 );
+  const size_t cfgRows = std::min<size_t>( m_pcEncCfg->m_numExpTileRows, 10 );
+  const size_t ppsCols = std::min<size_t>( pps->tileColWidth.size(), 10 );
+  const size_t ppsRows = std::min<size_t>( pps->tileRowHeight.size(), 10 );
+  auto join = []( const uint32_t* values, size_t count )
+  {
+    std::string text;
+    for( size_t i = 0; i < count; i++ )
+    {
+      if( i ) text += " ";
+      text += std::to_string( values[i] );
+    }
+    return text;
+  };
+
+  msg.log( VVENC_DETAILS, "Pass geometry: pass %d, stage %s, cfg tiles %dx%d, cfg explicit tiles %ux%u, "
+                          "cfg slices %u, cfg pic partition %d, cfg column widths [%s], cfg row heights [%s], "
+                          "pps tiles %ux%u, pps explicit tiles %u, pps slices %u, pps no pic partition %d, "
+                          "pps rect slice %d, pps column widths [%s], pps row heights [%s], "
+                          "RC target %d, RC passes %d, first pass mode %d, look ahead %d, "
+                          "IFP lines %d, parallel frames %d, parallel GOPs %d, CTU size %u\n",
+           m_frameParallelPass, stage, m_pcEncCfg->m_numTileCols, m_pcEncCfg->m_numTileRows,
+           m_pcEncCfg->m_numExpTileCols, m_pcEncCfg->m_numExpTileRows, m_pcEncCfg->m_numSlicesInPic,
+           m_pcEncCfg->m_picPartitionFlag ? 1 : 0, join( m_pcEncCfg->m_tileColumnWidth, cfgCols ).c_str(),
+           join( m_pcEncCfg->m_tileRowHeight, cfgRows ).c_str(), pps->numTileCols, pps->numTileRows,
+           pps->numExpTileCols, pps->numSlicesInPic, pps->noPicPartition ? 1 : 0, pps->rectSlice ? 1 : 0,
+           join( pps->tileColWidth.data(), ppsCols ).c_str(), join( pps->tileRowHeight.data(), ppsRows ).c_str(),
+           m_pcEncCfg->m_RCTargetBitrate, m_pcEncCfg->m_RCNumPasses, m_pcEncCfg->m_FirstPassMode,
+           m_pcEncCfg->m_LookAhead, m_pcEncCfg->m_ifpLines, m_pcEncCfg->m_maxParallelFrames,
+           m_pcEncCfg->m_numParallelGOPs, m_pcEncCfg->m_CTUSize );
+  return true;
+}
+#endif
+
+void EncGOP::printFrameParallelism()
+{
+#if IFP_AUDIT_TRAIL
+  const char* stage = m_isPreAnalysis ? "preanalysis" : "encode";
+
+  // The rate control passes do not share a configuration, and the first of them can rewrite the partitioning to
+  // a single tile and a single slice. The summary below only exists for a partitioned picture, so a pass that
+  // lost its partitioning would print nothing at all and the rewrite would stay invisible. A rate control pass
+  // therefore reports its own geometry independently of that gate.
+  if( ! m_passGeometryPrinted && m_pcEncCfg->m_verbosity >= VVENC_DETAILS
+      && ( m_pcEncCfg->m_RCNumPasses > 1 || m_pcEncCfg->m_RCTargetBitrate > 0 ) )
+  {
+    m_passGeometryPrinted = xPrintPassGeometry( stage );
+  }
+
+  if( m_frameParallelSummaryPrinted || ( m_pcEncCfg->m_numSlicesInPic <= 1 && m_pcEncCfg->m_numTileRows <= 1 ) || m_pcEncCfg->m_maxParallelFrames <= 1 || m_pcEncCfg->m_verbosity < VVENC_DETAILS )
+    return;
+  m_frameParallelSummaryPrinted = true;
+  xPrintFrameParallelEvents();
+  msg.log( VVENC_DETAILS, "Frame parallel stage: pass %d, stage %s, CTU size %d, slices %d, parallel frames %d, threads %d\n",
+           m_frameParallelPass, stage, m_pcEncCfg->m_CTUSize, m_pcEncCfg->m_numSlicesInPic, m_pcEncCfg->m_maxParallelFrames, m_pcEncCfg->m_numThreads );
+  if( ! m_passGeometryPrinted )
+  {
+    m_passGeometryPrinted = xPrintPassGeometry( stage );
+  }
+  m_threadRsrc.printFrameParallelism( msg, m_frameParallelPass, stage );
+#endif
+}
+
 void EncGOP::printOutSummary( const bool printMSEBasedSNR, const bool printSequenceMSE, const bool printHexPsnr )
 {
+  printFrameParallelism();
   //--CFG_KDY
   //const int rateMultiplier = 1;
   double fps = m_pcEncCfg->m_FrameRate/(double)m_pcEncCfg->m_FrameScale;
@@ -1366,6 +1541,7 @@ void EncGOP::xInitPPS(PPS &pps, const SPS &sps) const
   pps.subPics.clear();
   pps.subPics.resize(1);
   pps.subPics[0].init( pps.picWidthInCtu, pps.picHeightInCtu, pps.picWidthInLumaSamples, pps.picHeightInLumaSamples);
+  pps.subPics[0].numSlicesInSubPic  = m_pcEncCfg->m_numSlicesInPic;
   pps.useDQP                        = bUseDQP;
 
   if ( m_pcEncCfg->m_cuChromaQpOffsetSubdiv >= 0 )
@@ -1442,7 +1618,7 @@ void EncGOP::xInitPPS(PPS &pps, const SPS &sps) const
   CHECK( pps.numRefIdxL0DefaultActive > 15, "num default ref index active exceeds maximum value");
   CHECK( pps.numRefIdxL1DefaultActive > 15, "num default ref index active exceeds maximum value");
 
-  pps.noPicPartition = !m_pcEncCfg->m_picPartitionFlag;
+  pps.noPicPartition = !( m_pcEncCfg->m_picPartitionFlag || m_pcEncCfg->m_numSlicesInPic > 1 );
   pps.ctuSize        = sps.CTUSize;
   pps.log2CtuSize    = Log2( sps.CTUSize );
 
@@ -1465,6 +1641,7 @@ void EncGOP::xInitPPSforTiles(PPS &pps,const SPS &sps) const
     pps.sliceMap.clear();
     pps.sliceMap.resize(1);
     pps.sliceMap[0].addCtusToSlice(0, pps.picWidthInCtu, 0, pps.picHeightInCtu, pps.picWidthInCtu);
+    pps.ctuToSliceIdx.assign( pps.picWidthInCtu * pps.picHeightInCtu, 0 );
   }
   else
   {
@@ -1479,7 +1656,7 @@ void EncGOP::xInitPPSforTiles(PPS &pps,const SPS &sps) const
     pps.initTiles();
     pps.rectSlice            = true;
     pps.tileIdxDeltaPresent  = false;
-    pps.initRectSliceMap( &sps );
+    pps.initRectSliceMap( &sps, m_pcEncCfg->m_rectSliceTileBounds, m_pcEncCfg->m_rectSliceCtuHeights );
   }
 }
 
@@ -1850,6 +2027,23 @@ void EncGOP::xInitPicsInCodingOrder( const PicList& picList )
     m_gopEncListInput.push_back( pic );
     m_gopEncListOutput.push_back( pic );
 
+#if IFP_AUDIT_TRAIL
+    if( m_pcEncCfg->m_numSlicesInPic > 1 && m_pcEncCfg->m_numParallelGOPs > 0 && !m_pcEncCfg->m_ifp
+        && m_pcEncCfg->m_verbosity >= VVENC_DETAILS )
+    {
+      auto earlier = std::find_if( m_gopEncListOutput.begin(), m_gopEncListOutput.end(),
+                                   []( auto pending ) { return !pending->isReconstructed; } );
+      const int distance = pic->gopEntry->m_gopNum - ( *earlier )->gopEntry->m_gopNum;
+      if( distance > m_gopReadAheadPeak )
+      {
+        m_gopReadAheadPeak = distance;
+        msg.log( VVENC_DETAILS, "GOP read-ahead: POC %d GOP %d queued while POC %d GOP %d unfinished; distance %d, configured %d\n",
+                 pic->poc, pic->gopEntry->m_gopNum, ( *earlier )->poc, ( *earlier )->gopEntry->m_gopNum,
+                 distance, m_pcEncCfg->m_numParallelGOPs );
+      }
+    }
+#endif
+
     if( m_pcEncCfg->m_alf && m_pcEncCfg->m_alfTempPred )
     {
         xSetupPicAps( pic );
@@ -1889,7 +2083,8 @@ void EncGOP::xUpdateRcIfp()
       auto pic = *it;
       if( pic->isEncoded )
       {
-        pic->actualTotalBits = pic->sliceDataStreams[0].getNumberOfWrittenBits();
+        pic->actualTotalBits = 0;
+        for( const auto& stream : pic->sliceDataStreams ) pic->actualTotalBits += stream.getNumberOfWrittenBits();
         pic->refCounter--;
         m_pcRateCtrl->updateAfterPicEncRC( pic );
         it = m_rcUpdateList.erase( it );
@@ -2055,7 +2250,8 @@ void EncGOP::xUpdateRateCap()
     auto pic = *it;
     if( pic->isEncoded )
     {
-      const unsigned uibits = pic->sliceDataStreams[0].getNumberOfWrittenBits();
+      unsigned uibits = 0;
+      for( const auto& stream : pic->sliceDataStreams ) uibits += stream.getNumberOfWrittenBits();
 
       if( !pic->gopEntry->m_isStartOfIntra && pic->gopEntry->m_scType == SCT_NONE )
       {
@@ -2786,10 +2982,28 @@ int EncGOP::xWritePictureSlices( Picture& pic, AccessUnitList& accessUnit, HLSWr
   Slice* slice        = pic.slices[ 0 ];
   const int numSlices = (int)( pic.slices.size() );
   unsigned  numBytes  = 0;
+  unsigned  pictureHeaderBytes = 0;
+
+  // A separate PH avoids repeating picture-level state in every slice.
+  if ( numSlices > 1 )
+  {
+    for ( int i = 0; i < numSlices; i++ )
+    {
+      pic.slices[ i ]->pictureHeaderInSliceHeader = false;
+    }
+    pic.cs->slice = pic.slices[ 0 ];
+    OutputNALUnit nalu( VVENC_NAL_UNIT_PH, slice->TLayer );
+    hlsWriter.setBitstream( &nalu.m_Bitstream );
+    hlsWriter.codePictureHeader( pic.cs->picHeader, true );
+    pic.actualHeadBits += hlsWriter.getNumberOfWrittenBits();
+    accessUnit.push_back( new NALUnitEBSP( nalu ) );
+    pictureHeaderBytes = unsigned( accessUnit.back()->m_nalUnitData.str().size() );
+  }
 
   for ( int sliceIdx = 0; sliceIdx < numSlices; sliceIdx++ )
   {
     slice = pic.slices[ sliceIdx ];
+    pic.cs->slice = slice;
 
     if ( sliceIdx > 0 && slice->sliceType != VVENC_I_SLICE )
     {
@@ -2813,7 +3027,7 @@ int EncGOP::xWritePictureSlices( Picture& pic, AccessUnitList& accessUnit, HLSWr
 
   xCabacZeroWordPadding( pic, slice, pic.sliceDataNumBins, numBytes, accessUnit.back()->m_nalUnitData );
 
-  return numBytes * 8;
+  return ( numBytes + pictureHeaderBytes ) * 8;
 }
 
 // True when the two film grain characteristics SEI messages would be written with the same syntax element values.

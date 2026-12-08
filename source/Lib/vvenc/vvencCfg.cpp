@@ -670,6 +670,8 @@ VVENC_DECL void vvenc_config_default(vvenc_config *c )
   c->m_numTileCols                             = -1;
   c->m_numTileRows                             = -1;
   c->m_numSlicesInPic                          = 1;
+  memset( c->m_rectSliceTileBounds, 0, sizeof(c->m_rectSliceTileBounds) );
+  memset( c->m_rectSliceCtuHeights, 0, sizeof(c->m_rectSliceCtuHeights) );
 
   memset( c->m_summaryOutFilename    , '\0', sizeof(c->m_summaryOutFilename) );
   memset( c->m_summaryPicFilenameBase, '\0', sizeof(c->m_summaryPicFilenameBase) );
@@ -742,9 +744,16 @@ static bool canStartLaterGops( const vvenc_config *c )
 VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
 {
   c->m_confirmFailed = false;
+  if( vvenc_confirmParameter( c, !memchr( c->m_rectSliceTileBounds, 0, sizeof(c->m_rectSliceTileBounds) ), "RectSliceTileBounds must be null-terminated" )
+      || vvenc_confirmParameter( c, !memchr( c->m_rectSliceCtuHeights, 0, sizeof(c->m_rectSliceCtuHeights) ), "RectSliceCtuHeights must be null-terminated" ) )
+  {
+    return true;
+  }
 
   // check for valid base parameter
   vvenc_confirmParameter( c,  (c->m_SourceWidth <= 0 || c->m_SourceHeight <= 0), "Input resolution not set");
+  vvenc_confirmParameter( c, c->m_numSlicesInPic < 1 || c->m_numSlicesInPic > vvenc::MAX_SLICES, "Number of slices must be between 1 and MAX_SLICES" );
+  vvenc_confirmParameter( c, c->m_CTUSize != 32 && c->m_CTUSize != 64 && c->m_CTUSize != 128, "CTUSize must be 32, 64, or 128" );
 
   vvenc_confirmParameter( c, c->m_inputBitDepth[0] < 8 || c->m_inputBitDepth[0] > 16,                    "InputBitDepth must be at least 8" );
   vvenc_confirmParameter( c, c->m_inputBitDepth[0] != 8 && c->m_inputBitDepth[0] != 10,                  "Input bitdepth must be 8 or 10 bit" );
@@ -976,6 +985,16 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
     const int numCores = std::thread::hardware_concurrency();
     c->m_numThreads = getNumThreadsDefault( c );
     c->m_numThreads = std::min( c->m_numThreads, numCores );
+  }
+
+  if( c->m_numSlicesInPic > 1 )
+  {
+    c->m_picPartitionFlag = true;
+    if( c->m_numThreads == 0 ) c->m_numThreads = 1;
+    if( c->m_maxParallelFrames < 0 ) c->m_maxParallelFrames = 0;
+    if( c->m_numParallelGOPs < 0 ) c->m_numParallelGOPs = 0;
+    if( c->m_ifp < 0 ) c->m_ifp = 0;
+    if( !c->m_ifp ) c->m_ifpLines = 0;
   }
 
   initMultithreading( c );
@@ -2252,7 +2271,8 @@ static bool checkCfgParameter( vvenc_config *c )
     vvenc_confirmParameter(c, c->m_traceFile[0] != '\0' && c->m_maxParallelFrames > 1 && c->m_numThreads > 1, "Tracing and frame parallel encoding not supported" );
 #endif
     vvenc_confirmParameter(c, c->m_maxParallelFrames > c->m_GOPSize && c->m_GOPSize != 1, "Max parallel frames should be less then GOP size" );
-    vvenc_confirmParameter(c, c->m_ifpLines && c->m_numTileRows > 1,  "IFP: Only single tile row is supported" );
+    // IFP with several tile rows (and ALF temporal prediction) is supported; the restrictions that remain are checked
+    // after the partition is normalized, see the m_ifp && ( numSlicesInPic > 1 || numTileRows > 1 ) block below.
     vvenc_confirmParameter(c, c->m_ifpLines < 0, "IFPLines must be >= 0" );
     vvenc_confirmParameter(c, c->m_ifp && c->m_ifpLines == 0, "IFP requires IFPLines=[-1 or >0]" );
   }
@@ -2351,11 +2371,27 @@ static bool checkCfgParameter( vvenc_config *c )
 
   vvenc_confirmParameter(c, c->m_fastLocalDualTreeMode < 0 || c->m_fastLocalDualTreeMode > 2, "FastLocalDualTreeMode must be in range [0..2]" );
 
-  if( c->m_picPartitionFlag || c->m_numTileCols > 1 || c->m_numTileRows > 1 || c->m_tileColumnWidth[0] > 0 || c->m_tileRowHeight[0] > 0 )
+  if( c->m_picPartitionFlag || c->m_numTileCols > 1 || c->m_numTileRows > 1 || c->m_tileColumnWidth[0] > 0 || c->m_tileRowHeight[0] > 0 || c->m_rectSliceTileBounds[0] || c->m_rectSliceCtuHeights[0] )
   {
     if( !c->m_picPartitionFlag ) c->m_picPartitionFlag = true;
 
     checkCfgPicPartitioningParameter( c );
+  }
+  if( c->m_ifp && ( c->m_numSlicesInPic > 1 || c->m_numTileRows > 1 ) )
+  {
+    vvenc_confirmParameter(c, c->m_maxParallelFrames <= 1, "Multi-slice IFP requires MaxParallelFrames > 1" );
+    vvenc_confirmParameter(c, c->m_numParallelGOPs != 0, "Multi-slice IFP does not support GOP read-ahead" );
+    // ALF temporal prediction is allowed with IFP now (it was auto-disabled before), also with several slices: the
+    // reference APS is global, and EncPicture::finalizeReference aligns the per-slice ALF parameters before the
+    // picture is published as a reference.
+    // Rate control and look-ahead are allowed here; keeping the result reproducible across worker counts is the
+    // IFP_RC_DETERMINISTIC build option's job, and an off build says so in its config echo.
+    if( c->m_numTileRows > 1 && ( c->m_alf || c->m_ccalf ) )
+    {
+      // ALF statistics and reconstruction are synchronized per CTU row, so an ALF unit must not span tile rows
+      vvenc_confirmParameter(c, c->m_alfUnitSize != c->m_CTUSize,
+                             "IFP: Multiple tile rows with ALF or CCALF require ALFUnitSize equal to CTUSize" );
+    }
   }
   vvenc_confirmParameter(c, c->m_GOPQPA < 0, "GOPQPA must be >= 0");
 
@@ -2405,19 +2441,20 @@ static void initMultithreading( vvenc_config *c )
     if( c->m_ifp < 0 ) c->m_ifp =  ( !isHD || mtProfile >= 2 ) ? 1 : 0;
   }
   
-  if( isHD && isTileDefault )
+  if( isHD && isTileDefault && c->m_numSlicesInPic == 1 )
   {
     c->m_numTileRows = c->m_ifp == 1 ? 1 : 2;
     c->m_numTileCols = 2;
   }
+
 }
 
 static void checkCfgPicPartitioningParameter( vvenc_config *c )
 {
   vvenc::PPS pps;
 
-  pps.picWidthInLumaSamples  = c->m_SourceWidth;
-  pps.picHeightInLumaSamples = c->m_SourceHeight;
+  pps.picWidthInLumaSamples  = c->m_numSlicesInPic > 1 ? c->m_PadSourceWidth  : c->m_SourceWidth;
+  pps.picHeightInLumaSamples = c->m_numSlicesInPic > 1 ? c->m_PadSourceHeight : c->m_SourceHeight;
   pps.log2CtuSize            = vvenc::ceilLog2( c->m_CTUSize );
   pps.picWidthInCtu          = ( pps.picWidthInLumaSamples + c->m_CTUSize - 1 ) / c->m_CTUSize;
   pps.picHeightInCtu         = ( pps.picHeightInLumaSamples + c->m_CTUSize - 1 ) / c->m_CTUSize;
@@ -2431,6 +2468,9 @@ static void checkCfgPicPartitioningParameter( vvenc_config *c )
 
   bool colWidth_all_zero  = lastNonZeroColumn == -1;
   bool rowHeight_all_zero = lastNonZeroRow == -1;
+  const bool normalizedTileArrays = ( c->m_numTileCols > 1 || c->m_numTileRows > 1 ) && !colWidth_all_zero && !rowHeight_all_zero;
+  const uint32_t signaledTileCols = c->m_numExpTileCols;
+  const uint32_t signaledTileRows = c->m_numExpTileRows;
 
   //number of tiles is set explicitly, e.g. Tiles=2x2
   //TileColumnWidthArray and TileRowHeightArray have to be not set
@@ -2439,8 +2479,11 @@ static void checkCfgPicPartitioningParameter( vvenc_config *c )
     vvenc_confirmParameter( c, !colWidth_all_zero  && ( lastNonZeroColumn + 1 ) != c->m_numTileCols, "Explicit number of tile columns and column widths are given, but not consistent!" );
     vvenc_confirmParameter( c, !rowHeight_all_zero && ( lastNonZeroRow    + 1 ) != c->m_numTileRows, "Explicit number of tile rows and column heights are given, but not consistent!" );
 
-    if( !colWidth_all_zero || !rowHeight_all_zero ) return;
+    if( c->m_confirmFailed ) return;
+  }
 
+  if( ( c->m_numTileCols > 1 || c->m_numTileRows > 1 ) && colWidth_all_zero && rowHeight_all_zero )
+  {
     if( c->m_numTileCols > 1 )
     {
       unsigned int tileWidth = pps.picWidthInCtu / c->m_numTileCols;
@@ -2542,6 +2585,46 @@ static void checkCfgPicPartitioningParameter( vvenc_config *c )
   pps.numExpTileRows  = numTileRowHeights;
   c->m_numExpTileRows = numTileRowHeights;
   pps.initTiles();
+
+  if( normalizedTileArrays )
+  {
+    // Revalidation must not turn previously inferred tile sizes into new PPS syntax.
+    const auto canInferTileSizes = []( const std::vector<uint32_t>& sizes, uint32_t explicitCount )
+    {
+      if( explicitCount == 0 || explicitCount > sizes.size() ) return false;
+      uint32_t remaining = 0;
+      for( size_t i = explicitCount; i < sizes.size(); i++ ) remaining += sizes[i];
+      for( size_t i = explicitCount; i < sizes.size(); i++ )
+      {
+        if( sizes[i] != std::min( remaining, sizes[explicitCount - 1] ) ) return false;
+        remaining -= sizes[i];
+      }
+      return true;
+    };
+    if( canInferTileSizes( pps.tileColWidth, signaledTileCols ) ) c->m_numExpTileCols = signaledTileCols;
+    if( canInferTileSizes( pps.tileRowHeight, signaledTileRows ) ) c->m_numExpTileRows = signaledTileRows;
+  }
+
+  vvenc_confirmParameter( c, pps.getNumTiles() == 1 && c->m_numSlicesInPic > pps.picHeightInCtu, "Number of slices exceeds the number of CTU rows" );
+  vvenc_confirmParameter( c, c->m_numSlicesInPic > vvenc::LevelTierFeatures::getMaxSlicesPerLevel( c->m_level ),
+                          "Number of slices exceeds maximum number allowed according to specified level" );
+  if( c->m_rectSliceTileBounds[0] || c->m_rectSliceCtuHeights[0] )
+  {
+    pps.numSlicesInPic = c->m_numSlicesInPic;
+    try
+    {
+      pps.initRectSliceMap( nullptr, c->m_rectSliceTileBounds, c->m_rectSliceCtuHeights );
+    }
+    catch( const vvenc::Exception& e )
+    {
+      vvenc_confirmParameter( c, true, e.what() );
+    }
+  }
+  else
+  {
+    vvenc_confirmParameter( c, c->m_numSlicesInPic > 1 && pps.getNumTiles() > 1 && c->m_numSlicesInPic != pps.getNumTiles(),
+                            "Multiple tiles require one slice per tile; slice count must equal tile count" );
+  }
 
   uint32_t maxTileCols, maxTileRows;
   vvenc::LevelTierFeatures::getMaxTileColsRowsPerLevel( c->m_level, maxTileCols, maxTileRows );
@@ -3371,6 +3454,8 @@ VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLeve
 
     css << "Tiles:" << c->m_numTileCols << "x" << c->m_numTileRows << " ";
     css << "Slices:"<< c->m_numSlicesInPic << " ";
+    if( c->m_rectSliceTileBounds[0] ) css << "RectSliceTileBounds:[" << c->m_rectSliceTileBounds << "] ";
+    if( c->m_rectSliceCtuHeights[0] ) css << "RectSliceCtuHeights:[" << c->m_rectSliceCtuHeights << "] ";
 
     const int iWaveFrontSubstreams = c->m_entropyCodingSyncEnabled ? ( c->m_PadSourceHeight + c->m_CTUSize - 1 ) / c->m_CTUSize : 1;
     css << "WPP:" << (c->m_entropyCodingSyncEnabled ? 1 : 0) << " ";

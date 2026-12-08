@@ -55,6 +55,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/TimeProfiler.h"
 #include "CommonLib/dtrace_codingstruct.h"
 #include "Utilities/NoMallocThreadPool.h"
+#include "Utilities/MsgLog.h"
 
 #include <math.h>
 #include "vvenc/vvencCfg.h"
@@ -164,6 +165,11 @@ void ThreadRsrcPool::init( const VVEncCfg& encCfg, const SPS& sps, const PPS& pp
   // The quantizers of all sets share the read-only tables of the first set's quantizer.
   TrQuant* firstTrQuant = nullptr;
 
+#if IFP_AUDIT_TRAIL
+  m_recordFrameParallelism = ( encCfg.m_numSlicesInPic > 1 || encCfg.m_numTileRows > 1 ) && encCfg.m_maxParallelFrames > 1 && encCfg.m_verbosity >= VVENC_DETAILS;
+  m_recordIfp = m_recordFrameParallelism && encCfg.m_ifpLines > 0;
+  if( m_recordFrameParallelism ) m_activeCtus.resize( numSets );
+#endif
   m_sets.resize( numSets, nullptr );
   for( PerThreadRsrc*& set : m_sets )
   {
@@ -177,6 +183,129 @@ void ThreadRsrcPool::init( const VVEncCfg& encCfg, const SPS& sps, const PPS& pp
     }
   }
 }
+
+#if IFP_AUDIT_TRAIL
+void ThreadRsrcPool::beginCtu( const int threadIdx, const Slice& slice, const int ctuRsAddr )
+{
+  if( !m_recordFrameParallelism ) return;
+  m_sets[threadIdx]->m_encCu.resetIfpReferenceUse( m_recordIfp );
+  std::lock_guard<std::mutex> lock( m_activeCtuMutex );
+  m_activeCtus[threadIdx] = { slice.pic, slice.poc, ctuRsAddr, (int)slice.independentSliceIdx };
+  unsigned distinct = 0;
+  int first = -1, second = -1;
+  for( int i = 0; i < (int)m_activeCtus.size(); ++i )
+  {
+    if( !m_activeCtus[i].pic ) continue;
+    bool duplicate = false;
+    for( int j = 0; j < i; ++j )
+      duplicate |= m_activeCtus[j].pic == m_activeCtus[i].pic;
+    if( !duplicate )
+    {
+      ++distinct;
+      if( first < 0 ) first = i;
+      else if( second < 0 ) second = i;
+    }
+  }
+  if( distinct > m_peakConcurrentPictures )
+  {
+    m_peakConcurrentPictures = distinct;
+    if( second >= 0 ) m_overlapWitness = { m_activeCtus[first], m_activeCtus[second] };
+  }
+}
+
+void ThreadRsrcPool::endCtu( const int threadIdx )
+{
+  if( !m_recordFrameParallelism ) return;
+  std::lock_guard<std::mutex> lock( m_activeCtuMutex );
+  const auto& use = m_sets[threadIdx]->m_encCu.getIfpReferenceUse();
+  if( m_recordIfp && use.consumed && !m_ifpCtus++ )
+  {
+    m_ifpWitness = m_activeCtus[threadIdx];
+    m_ifpRefPoc = use.refPoc;
+    m_ifpRow = use.checkedRow;
+    m_ifpReady = use.ready;
+    m_ifpRequired = use.required;
+    m_ifpPendingRow = use.pendingRow;
+    m_ifpPendingReady = use.pendingReady;
+  }
+  m_activeCtus[threadIdx].pic = nullptr;
+}
+
+void ThreadRsrcPool::printFrameParallelism( MsgLog& msg, int pass, const char* stage )
+{
+  if( !m_recordFrameParallelism ) return;
+  unsigned peak, active = 0;
+  std::array<ActiveCtu, 2> witness;
+  {
+    std::lock_guard<std::mutex> lock( m_activeCtuMutex );
+    peak = m_peakConcurrentPictures;
+    witness = m_overlapWitness;
+    for( const auto& ctu : m_activeCtus ) active += ctu.pic != nullptr;
+  }
+  msg.log( VVENC_DETAILS, "Frame CTU parallelism: peak distinct pictures %u, active workers %u; witness POC %d CTU %d slice %d and POC %d CTU %d slice %d; pass %d, stage %s\n",
+           peak, active, witness[0].poc, witness[0].ctu, witness[0].slice, witness[1].poc, witness[1].ctu, witness[1].slice, pass, stage );
+  if( m_recordIfp )
+  {
+    std::lock_guard<std::mutex> lock( m_activeCtuMutex );
+    msg.log( VVENC_DETAILS, "IFP reference sample use: CTUs %u; witness POC %d CTU %d slice %d ref POC %d checked row %d ready %d required %d pending row %d ready %d; pass %d, stage %s\n",
+             m_ifpCtus, m_ifpWitness.poc, m_ifpWitness.ctu, m_ifpWitness.slice, m_ifpRefPoc,
+             m_ifpRow, m_ifpReady, m_ifpRequired, m_ifpPendingRow, m_ifpPendingReady, pass, stage );
+    msg.log( VVENC_DETAILS, "IFP row publication audit: tile publications %u, row-ready publications %u, horizontal tile boundary publications %u, "
+                            "own chain violations %u, below row dbf violations %u, ready count violations %u; "
+                            "first bad kind %d POC %d row %d CTU %d state %d ready %d expected %d; pass %d, stage %s\n",
+             m_pubTiles, m_pubRows, m_pubBoundary, m_pubBadOwn, m_pubBadBelow, m_pubBadReady,
+             m_pubBadKind, m_pubBadPoc, m_pubBadRow, m_pubBadCtu, m_pubBadState, m_pubBadValue, m_pubBadExpected, pass, stage );
+    msg.log( VVENC_DETAILS, "IFP ALF/CCALF audit: below row CTUs checked alf-stat %u alf-recon %u ccalf-stat %u ccalf-recon %u, "
+                            "derive barrier CTU tails checked alf %u ccalf %u, derive barrier waits %u, ALF unit spanning rows %u; "
+                            "violations alf-stat %u alf-recon %u ccalf-stat %u ccalf-recon %u alf %u ccalf %u spanning %u; "
+                            "first bad site %d POC %d row %d CTU %d state %d; pass %d, stage %s\n",
+             m_alfScans[ALF_AUDIT_STAT], m_alfScans[ALF_AUDIT_RECON], m_alfScans[CCALF_AUDIT_STAT], m_alfScans[CCALF_AUDIT_RECON],
+             m_alfScans[ALF_AUDIT_DERIVE], m_alfScans[CCALF_AUDIT_DERIVE], m_alfScans[ALF_AUDIT_DERIVE_WAIT], m_alfScans[ALF_AUDIT_ASU],
+             m_alfBads[ALF_AUDIT_STAT], m_alfBads[ALF_AUDIT_RECON], m_alfBads[CCALF_AUDIT_STAT], m_alfBads[CCALF_AUDIT_RECON],
+             m_alfBads[ALF_AUDIT_DERIVE], m_alfBads[CCALF_AUDIT_DERIVE], m_alfBads[ALF_AUDIT_ASU],
+             m_alfBadSite, m_alfBadPoc, m_alfBadRow, m_alfBadCtu, m_alfBadState, pass, stage );
+  }
+}
+
+void ThreadRsrcPool::auditRowPublication( int poc, int row, int boundary, int badOwn, int badBelow, int badCtu, int badState, int readyValue, int readyExpected )
+{
+  std::lock_guard<std::mutex> lock( m_activeCtuMutex );
+  ++m_pubTiles;
+  m_pubBoundary += boundary;
+  const bool readyBad = readyValue >= 0 && readyValue != readyExpected;
+  if( readyValue == readyExpected ) ++m_pubRows;
+  if( ! badOwn && ! badBelow && ! readyBad ) return;
+  if( ! m_pubBadKind )
+  {
+    m_pubBadKind  = badOwn ? 1 : badBelow ? 2 : 3;
+    m_pubBadPoc   = poc;
+    m_pubBadRow   = row;
+    m_pubBadCtu   = badCtu;
+    m_pubBadState = badState;
+    m_pubBadValue = readyValue;
+    m_pubBadExpected = readyExpected;
+  }
+  m_pubBadOwn   += badOwn;
+  m_pubBadBelow += badBelow;
+  m_pubBadReady += readyBad;
+}
+
+void ThreadRsrcPool::auditAlfRead( int poc, int row, int site, int examined, int badCtu, int badState )
+{
+  std::lock_guard<std::mutex> lock( m_activeCtuMutex );
+  m_alfScans[site] += (unsigned) examined;
+  if( badCtu < 0 || site == ALF_AUDIT_DERIVE_WAIT ) return;
+  if( ! m_alfBadSite )
+  {
+    m_alfBadSite  = site + 1;
+    m_alfBadPoc   = poc;
+    m_alfBadRow   = row;
+    m_alfBadCtu   = badCtu;
+    m_alfBadState = badState;
+  }
+  ++m_alfBads[site];
+}
+#endif
 
 struct CtuEncParam
 {
@@ -306,6 +435,8 @@ void EncSlice::init( const VVEncCfg& encCfg,
   setArbitraryWppPattern( *pps.pcv, m_ctuAddrMap, 3 );
 
   const unsigned asuHeightInCtus = m_pALF->getAsuHeightInCtus();
+  CHECK( encCfg.m_ifp && pps.numTileRows > 1 && ( encCfg.m_alf || encCfg.m_ccalf ) && asuHeightInCtus != 1,
+         "IFP with multiple tile rows and ALF or CCALF requires an ALF unit of one CTU row" );
   const unsigned numDeriveLines  = encCfg.m_ifpLines ? 
     std::min( ((encCfg.m_ifpLines & (~(asuHeightInCtus - 1))) + asuHeightInCtus), pps.pcv->heightInCtus ) : pps.pcv->heightInCtus;
   m_alfDeriveCtu  = numDeriveLines * pps.pcv->widthInCtus - 1;
@@ -317,12 +448,17 @@ void EncSlice::initPic( Picture* pic )
 {
   Slice* slice = pic->cs->slice;
 
-  if( slice->pps->numTileCols * slice->pps->numTileRows > 1 )
+  if( slice->pps->numSlicesInPic > 1 )
+  {
+    slice->sliceMap = slice->pps->sliceMap[slice->independentSliceIdx];
+  }
+  else if( slice->pps->numTileCols * slice->pps->numTileRows > 1 )
   {
     slice->sliceMap = slice->pps->sliceMap[0];
   }
   else
   {
+    slice->sliceMap.initSliceMap();
     slice->sliceMap.addCtusToSlice( 0, pic->cs->pcv->widthInCtus, 0, pic->cs->pcv->heightInCtus, pic->cs->pcv->widthInCtus);
   }
 
@@ -882,6 +1018,10 @@ void EncSlice::xProcessCtus( Picture* pic, const unsigned startCtuTsAddr, const 
 
   CHECK( idx != pcv.sizeInCtus, "array index out of bounds" );
 
+  m_publishQpaHistory = publishesQpaHistory( *m_pcEncCfg, pic->TLayer );
+  if( m_publishQpaHistory )
+    m_ctuEncodeCompletion.reset( pcv.sizeInCtus );
+
   // process ctu's until last ctu is done
   if( m_pcEncCfg->m_numThreads > 0 )
   {
@@ -957,6 +1097,57 @@ bool EncSlice::xCcAlfStatsUnused( const ProcessCtuState* processStates, const in
   return !ccAlfParam.ccAlfFilterEnabled[COMP_Cb - 1] && !ccAlfParam.ccAlfFilterEnabled[COMP_Cr - 1];
 }
 
+// Read-only audit: check the whole segment, not only its tail, because the CTU row below shares the
+// pre-ALF buffer with the ALF/CCALF read of every CTU of the segment.
+#if IFP_AUDIT_TRAIL
+static void auditBelowRowReadRegion( ThreadRsrcPool* pool, const PPS& pps, const ProcessCtuState* processStates, const int poc,
+                                     const int firstCtuInRow, const int lastCtuInRow, const int ctuPosY, const TaskType readyAbove, const int site )
+{
+  if( ! pool->recordRowPublication() ) return;
+  const int widthInCtus = (int) pps.pcv->widthInCtus;
+  int examined = 0;
+  if( ctuPosY + 1 < (int) pps.pcv->heightInCtus )
+  {
+    for( int ctu = firstCtuInRow; ctu <= lastCtuInRow; ctu++ )
+    {
+      if( ! pps.canFilterCtuBdry( ctu % widthInCtus, ctuPosY, 0, 1 ) ) continue;
+      const int state = (int) processStates[ ctu + widthInCtus ];
+      if( state <= (int) readyAbove )
+      {
+        pool->auditAlfRead( poc, ctuPosY, site, examined + 1, ctu + widthInCtus, state );
+        return;
+      }
+      ++examined;
+    }
+  }
+  pool->auditAlfRead( poc, ctuPosY, site, examined, -1, -1 );
+}
+
+// Read-only audit: witness of the derive barrier, which waits for the segment tails of all checked CTU rows
+static void auditDeriveWindow( ThreadRsrcPool* pool, const PPS& pps, const ProcessCtuState* processStates, const int poc,
+                               const int numCheckLines, const TaskType readyAbove, const int site )
+{
+  if( ! pool->recordRowPublication() ) return;
+  const int widthInCtus = (int) pps.pcv->widthInCtus;
+  int examined = 0;
+  for( int y = 0; y < numCheckLines; y++ )
+  {
+    for( int tileCol = 0; tileCol < pps.numTileCols; tileCol++ )
+    {
+      const int tailCtu = y * widthInCtus + pps.tileColBd[tileCol] + pps.tileColWidth[tileCol] - 1;
+      const int state = (int) processStates[ tailCtu ];
+      if( state <= (int) readyAbove )
+      {
+        pool->auditAlfRead( poc, y, site, examined + 1, tailCtu, state );
+        return;
+      }
+      ++examined;
+    }
+  }
+  pool->auditAlfRead( poc, numCheckLines - 1, site, examined, -1, -1 );
+}
+#endif
+
 template<bool checkReadyState>
 bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
 {
@@ -968,6 +1159,7 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
   const PPS&       pps           = *slice.pps;
   const PreCalcValues& pcv       = *cs.pcv;
   const int ctuRsAddr            = ctuEncParam->ctuRsAddr;
+  const Slice& ctuSlice          = *pic->ctuSlice[ctuRsAddr];
   const int ctuPosX              = ctuEncParam->ctuPosX;
   const int ctuPosY              = ctuEncParam->ctuPosY;
   const int x                    = ctuPosX << pcv.maxCUSizeLog2;
@@ -1002,14 +1194,15 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
         if( syncLines )
         {
           const bool lineStart = ctuPosX == 0 || ( tileParallel && slice.pps->getTileIdx( ctuPosX, ctuPosY ) != slice.pps->getTileIdx( ctuPosX - 1, ctuPosY ) );
-          if( lineStart && !refPicCtuLineReady( slice, ctuPosY + (int)syncLines, pcv ) )
+          if( lineStart && !refPicCtuLineReady( ctuSlice, ctuPosY + (int)syncLines, pcv ) )
           {
             return false;
           }
         }
 
         // general wpp conditions, top and top-right ctu have to be encoded
-        if( encSlice->m_pcEncCfg->m_tileParallelCtuEnc && ctuPosY > 0 && slice.pps->getTileIdx( ctuPosX, ctuPosY ) != slice.pps->getTileIdx( ctuPosX, ctuPosY - 1 ) )
+        const bool qpaNeedsAbove = pps.numSlicesInPic > 1 && encSlice->m_pcEncCfg->m_internalUsePerceptQPATempFiltISlice == 2;
+        if( encSlice->m_pcEncCfg->m_tileParallelCtuEnc && !qpaNeedsAbove && ctuPosY > 0 && slice.pps->getTileIdx( ctuPosX, ctuPosY ) != slice.pps->getTileIdx( ctuPosX, ctuPosY - 1 ) )
           ; // allow parallel processing of CTU-encoding on independent tiles
         else if( ctuPosY > 0                                  && processStates[ ctuRsAddr - ctuStride     ] <= CTU_ENCODE )
           return false;
@@ -1032,7 +1225,13 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
 
         encCu.bindToPicture( encSlice->m_picEncState );
         encCu.setCtuEncRsrc( &lineEncRsrc->m_CABACEstimator, &taskRsrc->m_CtxCache, &lineEncRsrc->m_ReuseUniMv, &lineEncRsrc->m_BlkUniMvInfoBuffer, &lineEncRsrc->m_AffineProfList, &lineEncRsrc->m_CachedBvs );
+#if IFP_AUDIT_TRAIL
+        encSlice->m_threadRsrc->beginCtu( threadIdx, ctuSlice, ctuRsAddr );
+#endif
         encCu.encodeCtu( pic, lineEncRsrc->m_prevQp, ctuPosX, ctuPosY );
+#if IFP_AUDIT_TRAIL
+        encSlice->m_threadRsrc->endCtu( threadIdx );
+#endif
 
         // cleanup line memory when last ctu in line done to reduce overall memory consumption
         if( encSlice->m_pcEncCfg->m_ensureWppBitEqual && ( ctuPosX == pcv.widthInCtus - 1 || slice.pps->getTileIdx( ctuPosX, ctuPosY ) != slice.pps->getTileIdx( ctuPosX + 1, ctuPosY ) ) )
@@ -1053,6 +1252,8 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
         ITT_TASKEND( itt_domain_encode, itt_handle_ctuEncode );
 
         processStates[ ctuRsAddr ] = LF_VER;
+        if( encSlice->m_publishQpaHistory )
+          encSlice->m_ctuEncodeCompletion.complete();
       }
       break;
 
@@ -1227,9 +1428,16 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
       {
         // ensure all surrounding ctu's are filtered (ALF will use pixels of adjacent CTU's)
         // due to wpp condition above in SAO_FILTER, only right, bottom and bottom-right ctu have to be checked
-        if( checkCtuTaskNbRgt   ( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, SAO_FILTER ) ) return false;
-        if( checkCtuTaskNbBot   ( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, SAO_FILTER ) ) return false;
-        if( checkCtuTaskNbBotRgt( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, SAO_FILTER ) ) return false;
+        const bool waitAcrossBoundaries = pps.numSlicesInPic > 1;
+        if( checkCtuTaskNbRgt   ( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, SAO_FILTER, waitAcrossBoundaries ) ) return false;
+        if( checkCtuTaskNbBot   ( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, SAO_FILTER, waitAcrossBoundaries ) ) return false;
+        if( checkCtuTaskNbBotRgt( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, SAO_FILTER, 1, waitAcrossBoundaries ) ) return false;
+
+#if IFP_AUDIT_TRAIL
+        const int firstCtuInSegment = ctuRsAddr + 1 - pps.tileColWidth[pps.ctuToTileCol[ctuPosX]];
+        if( slice.sps->alfEnabled )
+          auditBelowRowReadRegion( encSlice->m_threadRsrc, pps, processStates, slice.poc, firstCtuInSegment, ctuRsAddr, ctuPosY, SAO_FILTER, ALF_AUDIT_STAT );
+#endif
 
         if( checkReadyState )
           return true;
@@ -1270,7 +1478,13 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
             {
               const int lastCtuInTileRow = y * pcv.widthInCtus + slice.pps->tileColBd[tileCol] + slice.pps->tileColWidth[tileCol] - 1;
               if( processStates[lastCtuInTileRow] <= ALF_GET_STATISTICS )
+              {
+#if IFP_AUDIT_TRAIL
+                if( encSlice->m_threadRsrc->recordRowPublication() )
+                  encSlice->m_threadRsrc->auditAlfRead( slice.poc, y, ALF_AUDIT_DERIVE_WAIT, 1, lastCtuInTileRow, (int) processStates[lastCtuInTileRow] );
+#endif
                 return false;
+              }
             }
           }
         }
@@ -1290,6 +1504,9 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
           PROFILER_EXT_ACCUM_AND_START_NEW_SET( 1, _TPROF, P_ALF, &cs, CH_L );
           if( ctuRsAddr == deriveFilterCtu )
           {
+#if IFP_AUDIT_TRAIL
+            auditDeriveWindow( encSlice->m_threadRsrc, pps, processStates, slice.poc, deriveFilterCtu / pcv.widthInCtus + 1, ALF_GET_STATISTICS, ALF_AUDIT_DERIVE );
+#endif
             encSlice->m_pALF->initDerivation( slice );
             encSlice->m_pALF->deriveFilter( *cs.picture, cs, slice.getLambdas(), deriveFilterCtu + 1 );
             encSlice->m_pALF->reconstructCoeffAPSs( cs, cs.slice->alfEnabled[COMP_Y], cs.slice->alfEnabled[COMP_Cb] || cs.slice->alfEnabled[COMP_Cr], false );
@@ -1321,11 +1538,23 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
           return false;
         else if( syncLines && ctuRsAddr > deriveFilterCtu && encSlice->m_pALF->getAsuHeightInCtus() > 1 )
         {
+#if IFP_AUDIT_TRAIL
+          if( encSlice->m_threadRsrc->recordRowPublication() )
+            encSlice->m_threadRsrc->auditAlfRead( slice.poc, ctuPosY, ALF_AUDIT_ASU, 1, ctuRsAddr, (int) processStates[ctuRsAddr] );
+#endif
           const int asuHeightInCtus = encSlice->m_pALF->getAsuHeightInCtus();
           const int botCtuLineInAsu = std::min( (( ctuPosY & ( ~(asuHeightInCtus - 1) ) ) + asuHeightInCtus - 1), (int)pcv.heightInCtus - 1 );
           if( processStates[botCtuLineInAsu * ctuStride + ctuPosX] < ALF_RECONSTRUCT ) 
             return false;
         }
+
+#if IFP_AUDIT_TRAIL
+        if( slice.sps->alfEnabled )
+        {
+          const int firstCtuInSeg = ctuRsAddr + 1 - pps.tileColWidth[pps.ctuToTileCol[ctuPosX]];
+          auditBelowRowReadRegion( encSlice->m_threadRsrc, pps, processStates, slice.poc, firstCtuInSeg, ctuRsAddr, ctuPosY, SAO_FILTER, ALF_AUDIT_RECON );
+        }
+#endif
 
         if( checkReadyState )
           return true;
@@ -1398,7 +1627,13 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
             {
               const int lastCtuInTileRow = y * pcv.widthInCtus + slice.pps->tileColBd[tileCol] + slice.pps->tileColWidth[tileCol] - 1;
               if( processStates[lastCtuInTileRow] <= CCALF_GET_STATISTICS )
+              {
+#if IFP_AUDIT_TRAIL
+                if( encSlice->m_threadRsrc->recordRowPublication() )
+                  encSlice->m_threadRsrc->auditAlfRead( slice.poc, y, ALF_AUDIT_DERIVE_WAIT, 1, lastCtuInTileRow, (int) processStates[lastCtuInTileRow] );
+#endif
                 return false;
+              }
             }
           }
         }
@@ -1418,6 +1653,9 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
         {
           if( ctuRsAddr == deriveFilterCtu )
           {
+#if IFP_AUDIT_TRAIL
+            auditDeriveWindow( encSlice->m_threadRsrc, pps, processStates, slice.poc, deriveFilterCtu / pcv.widthInCtus + 1, CCALF_GET_STATISTICS, CCALF_AUDIT_DERIVE );
+#endif
             encSlice->m_pALF->deriveCcAlfFilter( *cs.picture, cs, encSlice->m_ccalfDeriveCtu + 1 );
           }
           else if( syncLines )
@@ -1455,6 +1693,14 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
           if( checkCtuTaskNbTop( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, CCALF_RECONSTRUCT ) ) return false;
         }
 
+#if IFP_AUDIT_TRAIL
+        if( slice.sps->ccalfEnabled )
+        {
+          const int firstCtuInSeg = ctuRsAddr + 1 - pps.tileColWidth[pps.ctuToTileCol[ctuPosX]];
+          auditBelowRowReadRegion( encSlice->m_threadRsrc, pps, processStates, slice.poc, firstCtuInSeg, ctuRsAddr, ctuPosY, SAO_FILTER, CCALF_AUDIT_RECON );
+        }
+#endif
+
         if( checkReadyState )
           return true;
 
@@ -1474,6 +1720,39 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
 
         // extend pic border
         // CCALF reconstruction stage is done per tile, ensure that all tiles in current CTU row are done  
+#if IFP_AUDIT_TRAIL
+        const bool   auditPublication = encSlice->m_threadRsrc->recordRowPublication();
+        const int    firstCtuInTile   = ctuRsAddr + 1 - pps.tileColWidth[pps.ctuToTileCol[ctuPosX]];
+        const int    expectedReady    = pps.numTileCols + (int) !!syncLines;
+        const int    ownRequired      = slice.sps->ccalfEnabled ? (int) CCALF_RECONSTRUCT
+                                        : slice.sps->alfEnabled ? (int) CCALF_GET_STATISTICS
+                                                                : (int) ALF_GET_STATISTICS;
+        int          badOwn = 0, badBelow = 0, badCtu = -1, badState = -1;
+        bool         crossBdry        = false;
+        if( auditPublication )
+        {
+          if( ctuPosY + 1 < (int) pcv.heightInCtus )
+          {
+            crossBdry = pps.ctuToTileRow[ctuPosY] != pps.ctuToTileRow[ctuPosY + 1]
+                     || pps.ctuToSliceIdx[ ctuPosY * ctuStride + ctuPosX ]
+                     != pps.ctuToSliceIdx[ ( ctuPosY + 1 ) * ctuStride + ctuPosX ];
+          }
+          for( int ctu = firstCtuInTile; ctu <= ctuRsAddr; ctu++ )
+          {
+            const int own = (int) processStates[ ctu ];
+            if( own < ownRequired )
+            {
+              badOwn = 1; badCtu = ctu; badState = own;
+              break;
+            }
+            if( ctuPosY + 1 < (int) pcv.heightInCtus && (int) processStates[ ctu + ctuStride ] <= LF_HOR )
+            {
+              badBelow = 1; badCtu = ctu + ctuStride; badState = (int) processStates[ ctu + ctuStride ];
+              break;
+            }
+          }
+        }
+#endif
         if( ++(pic->m_tileColsDone->at(ctuPosY)) >= pps.numTileCols )
         {
           PelUnitBuf recoBuf = cs.picture->getRecoBuf();
@@ -1488,7 +1767,19 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
           // for IFP lines synchro, do an additional increment signaling that CTU row is ready
           if( syncLines )
             ++(pic->m_tileColsDone->at( ctuPosY ));
+
+#if IFP_AUDIT_TRAIL
+          if( auditPublication )
+            encSlice->m_threadRsrc->auditRowPublication( slice.poc, ctuPosY, (int) crossBdry, badOwn, badBelow, badCtu, badState,
+                                                         pic->m_tileColsDone->at( ctuPosY ), expectedReady );
+#endif
         }
+#if IFP_AUDIT_TRAIL
+        else if( auditPublication && ( badOwn | badBelow ) )
+        {
+          encSlice->m_threadRsrc->auditRowPublication( slice.poc, ctuPosY, (int) crossBdry, badOwn, badBelow, badCtu, badState, -1, expectedReady );
+        }
+#endif
 
         // perform finish only once for whole picture
         const unsigned finishCtu = pcv.sizeInCtus - 1;
@@ -1537,12 +1828,12 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
   return false;
 }
 
-void EncSlice::encodeSliceData( Picture* pic )
+void EncSlice::encodeSliceData( Picture* pic, int sliceIdx )
 {
   CodingStructure& cs              = *pic->cs;
   Slice* const slice               = cs.slice;
+  const uint32_t numCtuInSlice     = slice->sliceMap.numCtuInSlice;
   const uint32_t startCtuTsAddr    = slice->sliceMap.ctuAddrInSlice[0];
-  const uint32_t boundingCtuTsAddr = cs.pcv->sizeInCtus;
   const bool wavefrontsEnabled     = slice->sps->entropyCodingSyncEnabled;
 
   // this ensures that independently encoded bitstream chunks can be combined to bit-equal
@@ -1560,16 +1851,25 @@ void EncSlice::encodeSliceData( Picture* pic )
   const PreCalcValues& pcv        = *cs.pcv;
   const uint32_t widthInCtus      = pcv.widthInCtus;
   uint32_t uiSubStrm              = 0;
-  const int numSubstreamsColumns  = slice->pps->numTileCols;
-  const int numSubstreamRows      = slice->sps->entropyCodingSyncEnabled ? pic->cs->pcv->heightInCtus : slice->pps->numTileRows;
-  const int numSubstreams         = std::max<int>( numSubstreamRows * numSubstreamsColumns, 0/*(int)pic->brickMap->bricks.size()*/ );
+  uint32_t numSubstreams         = 1;
+  for( uint32_t i = 1; i < numCtuInSlice; i++ )
+  {
+    const uint32_t previous = slice->sliceMap.ctuAddrInSlice[i - 1];
+    const uint32_t current  = slice->sliceMap.ctuAddrInSlice[i];
+    if( slice->pps->getTileIdx( previous ) != slice->pps->getTileIdx( current )
+        || ( wavefrontsEnabled && previous / widthInCtus != current / widthInCtus ) )
+    {
+      numSubstreams++;
+    }
+  }
   std::vector<OutputBitstream> substreamsOut( numSubstreams );
 
   slice->clearSubstreamSizes();
 
-  for( uint32_t ctuTsAddr = startCtuTsAddr; ctuTsAddr < boundingCtuTsAddr; ctuTsAddr++ )
+  for( uint32_t ctuIdx = 0; ctuIdx < numCtuInSlice; ctuIdx++ )
   {
-    const uint32_t ctuRsAddr            = slice->sliceMap.ctuAddrInSlice[ctuTsAddr];
+    const uint32_t ctuTsAddr            = startCtuTsAddr + ctuIdx;
+    const uint32_t ctuRsAddr            = slice->sliceMap.ctuAddrInSlice[ctuIdx];
     const uint32_t ctuXPosInCtus        = ctuRsAddr % widthInCtus;
     const uint32_t ctuYPosInCtus        = ctuRsAddr / widthInCtus;
     const uint32_t tileXPosInCtus       = slice->pps->tileColBd[cs.pps->ctuToTileCol[ctuXPosInCtus]];
@@ -1615,9 +1915,10 @@ void EncSlice::encodeSliceData( Picture* pic )
     }
 
     // terminate the sub-stream, if required (end of slice-segment, end of tile, end of wavefront-CTU-row):
-    bool isMoreCTUsinSlice = ctuTsAddr != (boundingCtuTsAddr - 1);
-    bool isLastCTUinTile   = isMoreCTUsinSlice && slice->pps->getTileIdx( ctuRsAddr ) != slice->pps->getTileIdx( slice->sliceMap.ctuAddrInSlice[ctuTsAddr+1] );
-    bool isLastCTUinWPP    = wavefrontsEnabled && isMoreCTUsinSlice && !isLastCTUinTile && ( (slice->sliceMap.ctuAddrInSlice[ctuTsAddr+1] % widthInCtus) == cs.pps->tileColBd[cs.pps->ctuToTileCol[slice->sliceMap.ctuAddrInSlice[ctuTsAddr+1] % widthInCtus]] ); //TODO: adjust tile bound condition
+    bool isMoreCTUsinSlice = ctuIdx + 1 < numCtuInSlice;
+    const uint32_t nextCtuRsAddr = isMoreCTUsinSlice ? slice->sliceMap.ctuAddrInSlice[ctuIdx+1] : 0;
+    bool isLastCTUinTile   = isMoreCTUsinSlice && slice->pps->getTileIdx( ctuRsAddr ) != slice->pps->getTileIdx( nextCtuRsAddr );
+    bool isLastCTUinWPP    = wavefrontsEnabled && isMoreCTUsinSlice && !isLastCTUinTile && ( ( nextCtuRsAddr % widthInCtus ) == cs.pps->tileColBd[cs.pps->ctuToTileCol[ nextCtuRsAddr % widthInCtus ]] ); //TODO: adjust tile bound condition
 
     if (isLastCTUinWPP || !isMoreCTUsinSlice || isLastCTUinTile )         // this the the last CTU of either tile/brick/WPP/slice
     {
@@ -1645,7 +1946,7 @@ void EncSlice::encodeSliceData( Picture* pic )
   }
 
   // concatenate substreams
-  OutputBitstream& outStream = pic->sliceDataStreams[ 0/*slice->sliceIdx*/ ];
+  OutputBitstream& outStream = pic->sliceDataStreams[ sliceIdx ];
   for ( int i = 0; i < slice->getNumberOfSubstreamSizes() + 1; i++ )
   {
     outStream.addSubstream( &(substreamsOut[ i ]) );

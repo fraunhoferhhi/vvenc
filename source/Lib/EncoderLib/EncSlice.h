@@ -50,9 +50,12 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/CommonDef.h"
 #include "CommonLib/Picture.h"
 #include "InterSearch.h"
+#include "Utilities/NoMallocThreadPool.h"
 
 #include <atomic>
+#include <array>
 #include <functional>
+#include <mutex>
 
 //! \ingroup EncoderLib
 //! \{
@@ -65,6 +68,7 @@ class EncAdaptiveLoopFilter;
 class EncPicture;
 class NoMallocThreadPool;
 struct WaitCounter;
+class MsgLog;
 
 // ====================================================================================================================
 // Class definition
@@ -91,6 +95,51 @@ enum TaskType {
 
 using ProcessCtuState = std::atomic<TaskType>;
 
+/// Multi-slice IFP publishes the row-wise QPA history of the lowest temporal layer; the slice encoder and the GOP
+/// encoder both gate their publication on it, so both ask this one predicate.
+static inline bool publishesQpaHistory( const VVEncCfg& cfg, int tLayer )
+{
+  return cfg.m_numSlicesInPic > 1 && cfg.m_ifpLines > 0 && cfg.m_usePerceptQPA
+      && cfg.m_internalUsePerceptQPATempFiltISlice == 2 && cfg.m_salienceBasedOpt && tLayer == 0;
+}
+
+/// Read-only audit points of the ALF/CCALF CTU stages, see ThreadRsrcPool::auditAlfRead
+#if IFP_AUDIT_TRAIL
+enum AlfAuditSite
+{
+  ALF_AUDIT_STAT = 0,       ///< ALF_GET_STATISTICS: segment CTUs of the CTU row below read from the pre-ALF buffer
+  ALF_AUDIT_RECON,          ///< ALF_RECONSTRUCT: same region read while the ALF filter writes the reconstruction
+  CCALF_AUDIT_STAT,         ///< CCALF_GET_STATISTICS: luma of the CTU row below read from the pre-ALF buffer
+  CCALF_AUDIT_RECON,        ///< CCALF_RECONSTRUCT: same region read while CCALF filters the reconstruction
+  ALF_AUDIT_DERIVE,         ///< ALF derive barrier: segment tails of all checked CTU rows before derivation
+  CCALF_AUDIT_DERIVE,       ///< CCALF derive barrier: segment tails of all checked CTU rows before derivation
+  ALF_AUDIT_DERIVE_WAIT,    ///< derive barrier observed a segment tail that is not ready yet
+  ALF_AUDIT_ASU,            ///< ALF_RECONSTRUCT waited for the last CTU row of an ALF unit spanning several rows
+  ALF_AUDIT_SITES
+};
+#endif
+
+struct CtuEncodeCompletion
+{
+  void reset( unsigned numCtus )
+  {
+    done.lock();
+    m_remaining.store( numCtus, std::memory_order_relaxed );
+  }
+
+  void complete()
+  {
+    // The last worker acquires all preceding workers' writes before publishing the barrier.
+    if( m_remaining.fetch_sub( 1, std::memory_order_acq_rel ) == 1 )
+      done.unlock();
+  }
+
+  Barrier done;
+
+private:
+  std::atomic<unsigned> m_remaining{ 0 };
+};
+
 /// CU encoders and scratch buffers for CTU tasks, one set per worker thread.
 /// A worker runs one task at a time, so the slice encoders of all pictures that are encoded in
 /// parallel can share these sets instead of owning one each. A set takes about 12 MB with 128x128
@@ -111,8 +160,37 @@ public:
     return *m_sets[threadIdx];
   }
 
+#if IFP_AUDIT_TRAIL
+  void beginCtu( const int threadIdx, const Slice& slice, const int ctuRsAddr );
+  void endCtu( const int threadIdx );
+  void printFrameParallelism( MsgLog& msg, int pass, const char* stage );
+
+  bool recordRowPublication() const { return m_recordIfp; }
+  void auditRowPublication( int poc, int row, int boundary, int badOwn, int badBelow, int badCtu, int badState, int readyValue, int readyExpected );
+  void auditAlfRead( int poc, int row, int site, int examined, int badCtu, int badState );
+
+private:
+  struct ActiveCtu { const Picture* pic = nullptr; int poc = 0; int ctu = 0; int slice = 0; };
+  std::vector<PerThreadRsrc*> m_sets;
+  bool m_recordFrameParallelism = false;
+  std::mutex m_activeCtuMutex;
+  std::vector<ActiveCtu> m_activeCtus;
+  std::array<ActiveCtu, 2> m_overlapWitness;
+  unsigned m_peakConcurrentPictures = 0;
+  bool m_recordIfp = false;
+  unsigned m_ifpCtus = 0;
+  ActiveCtu m_ifpWitness;
+  int m_ifpRefPoc = 0, m_ifpRow = 0, m_ifpReady = 0, m_ifpRequired = 0, m_ifpPendingRow = 0, m_ifpPendingReady = 0;
+  unsigned m_pubTiles = 0, m_pubRows = 0, m_pubBoundary = 0;
+  unsigned m_pubBadOwn = 0, m_pubBadBelow = 0, m_pubBadReady = 0;
+  int m_pubBadKind = 0, m_pubBadPoc = 0, m_pubBadRow = 0, m_pubBadCtu = 0, m_pubBadState = 0, m_pubBadValue = 0, m_pubBadExpected = 0;
+  unsigned m_alfScans[ALF_AUDIT_SITES] = { 0 };
+  unsigned m_alfBads[ALF_AUDIT_SITES]  = { 0 };
+  int m_alfBadSite = 0, m_alfBadPoc = 0, m_alfBadRow = 0, m_alfBadCtu = 0, m_alfBadState = 0;
+#else
 private:
   std::vector<PerThreadRsrc*> m_sets;
+#endif
 };
 
 /// slice encoder class
@@ -128,6 +206,8 @@ private:
   std::vector<TileLineEncRsrc*>m_TileLineEncRsrc;
   NoMallocThreadPool*          m_threadPool;
   WaitCounter*                 m_ctuTasksDoneCounter;
+  CtuEncodeCompletion          m_ctuEncodeCompletion;
+  bool                         m_publishQpaHistory = false;
   std::vector<ProcessCtuState> m_processStates;
   int                          m_ctuEncDelay;
   PelStorage                   m_ctuLineBottoms;                     ///< the encoded picture's unfiltered CTU line bottoms (Picture::m_ctuLineBottoms)
@@ -174,9 +254,10 @@ public:
 
   // compress and encode slice
   void    compressSlice       ( Picture* pic );      ///< analysis stage of slices
-  void    encodeSliceData     ( Picture* pic );
+  void    encodeSliceData     ( Picture* pic, int sliceIdx );
   void    saoDisabledRate     ( CodingStructure& cs, SAOBlkParam* reconParams );
   void    finishCompressSlice ( Picture* pic, Slice& slice );
+  const Barrier& getCtuEncodeDoneBarrier() const { return m_ctuEncodeCompletion.done; }
 
 private:
   void    xInitSliceLambdaQP  ( Slice* slice );

@@ -351,6 +351,10 @@ public:
   // tables, such as the dependent quantization scan tables (see DepQuant::DepQuant).
   void  init                  ( const VVEncCfg& encCfg, const SPS& sps, std::vector<int>* const globalCtuQpVector, RateCtrl* pRateCtrl, TrQuant* otherTrQuant );
   TrQuant& getTrQuant         ()                            { return m_cTrQuant; }
+#if IFP_AUDIT_TRAIL
+  void resetIfpReferenceUse( bool enabled ) { m_cInterSearch.resetIfpReferenceUse( enabled ); }
+  const InterPredInterpolation::IfpReferenceUse& getIfpReferenceUse() const { return m_cInterSearch.getIfpReferenceUse(); }
+#endif
   void  setCtuEncRsrc         ( CABACWriter* cabacEstimator, CtxCache* ctxCache, ReuseUniMv* pReuseUniMv, BlkUniMvInfoBuffer* pBlkUniMvInfoBuffer, AffineProfList* pAffineProfList, IbcBvCand* pCachedBvs );
   void  destroy               ();
 
@@ -370,7 +374,7 @@ private:
   void  setUpLambda           ( Slice& slice, const double dLambda, const int iQP, const bool setSliceLambda, const bool saveUnadjusted);
   void  updateLambda          ( const Slice& slice, const double ctuLambda, const int ctuQP, const int newQP, const bool saveUnadjusted);
 
-  void  xCompressCtu          ( CodingStructure& cs, const UnitArea& area, const unsigned ctuRsAddr, const int prevQP[] );
+  void  xCompressCtu          ( CodingStructure& cs, const UnitArea& area, const unsigned ctuRsAddr, const int prevQP[], Slice& slice );
 
   void xCalDebCost            ( CodingStructure& cs, Partitioner& partitioner );
   Distortion xGetDistortionDb ( CodingStructure& cs, CPelBuf& org, CPelBuf& reco, const CompArea& compArea, bool beforeDb );

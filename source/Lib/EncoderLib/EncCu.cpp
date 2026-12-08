@@ -495,8 +495,10 @@ EncCu::~EncCu()
 void EncCu::encodeCtu( Picture* pic, int (&prevQP)[MAX_NUM_CH], uint32_t ctuXPosInCtus, uint32_t ctuYPosInCtus )
 {
   CodingStructure&     cs          = *pic->cs;
-  Slice*               slice       = cs.slice;
   const PreCalcValues& pcv         = *cs.pcv;
+  const int ctuRsAddr = ctuYPosInCtus * pcv.widthInCtus + ctuXPosInCtus;
+  Slice* const slice = pic->ctuSlice[ctuRsAddr];
+  const bool firstCtuInSlice = ctuRsAddr == slice->sliceMap.ctuAddrInSlice[0];
 
 #if ENABLE_MEASURE_SEARCH_SPACE
   if( ctuXPosInCtus == 0 && ctuYPosInCtus == 0 )
@@ -507,8 +509,6 @@ void EncCu::encodeCtu( Picture* pic, int (&prevQP)[MAX_NUM_CH], uint32_t ctuXPos
   }
 
 #endif
-  const int ctuRsAddr                 = ctuYPosInCtus * pcv.widthInCtus + ctuXPosInCtus;
-
   const Position pos (ctuXPosInCtus * pcv.maxCUSize, ctuYPosInCtus * pcv.maxCUSize);
   const UnitArea ctuArea( cs.area.chromaFormat, Area( pos.x, pos.y, pcv.maxCUSize, pcv.maxCUSize ) );
   DTRACE_UPDATE( g_trace_ctx, std::make_pair( "ctu", ctuRsAddr ) );
@@ -516,7 +516,7 @@ void EncCu::encodeCtu( Picture* pic, int (&prevQP)[MAX_NUM_CH], uint32_t ctuXPos
   const int tileXPosInCtus = cs.pps->tileColBd[cs.pps->ctuToTileCol[ctuXPosInCtus]];
   const int tileYPosInCtus = cs.pps->tileRowBd[cs.pps->ctuToTileRow[ctuYPosInCtus]];
 
-  if( ( cs.slice->sliceType != VVENC_I_SLICE || cs.sps->IBC ) && ctuXPosInCtus == tileXPosInCtus )
+  if( ( slice->sliceType != VVENC_I_SLICE || cs.sps->IBC ) && ctuXPosInCtus == tileXPosInCtus )
   {
     const int tileRowId = cs.pps->getTileLineId( ctuXPosInCtus, ctuYPosInCtus );
     cs.motionLutBuf[tileRowId].lut.resize( 0 );
@@ -527,23 +527,24 @@ void EncCu::encodeCtu( Picture* pic, int (&prevQP)[MAX_NUM_CH], uint32_t ctuXPos
   {
     m_CABACEstimator->initCtxModels( *slice );
 
-    if( m_pcEncCfg->m_entropyCodingSyncEnabled && ( ctuYPosInCtus > tileYPosInCtus ) )
+    if( m_pcEncCfg->m_entropyCodingSyncEnabled && ctuYPosInCtus > tileYPosInCtus
+        && pic->ctuSlice[ctuRsAddr - pcv.widthInCtus] == slice )
     {
       m_CABACEstimator->getCtx() = m_syncPicCtx[slice->pps->getTileLineId( ctuXPosInCtus, ctuYPosInCtus - 1 )];
     }
 
     prevQP[CH_L] = prevQP[CH_C] = slice->sliceQp; // hlm: call CU::predictQP() here!
   }
-  else if( ctuXPosInCtus == tileXPosInCtus && ctuYPosInCtus == tileYPosInCtus )
+  else if( firstCtuInSlice || ( ctuXPosInCtus == tileXPosInCtus && ctuYPosInCtus == tileYPosInCtus ) )
   {
     m_CABACEstimator->initCtxModels( *slice );
-    prevQP[CH_L] = prevQP[CH_C] = slice->sliceQp; // hlm: call CU::predictQP() here!
+    prevQP[CH_L] = prevQP[CH_C] = slice->sliceQp;
   }
 
-  xCompressCtu( cs, ctuArea, ctuRsAddr, prevQP );
+  xCompressCtu( cs, ctuArea, ctuRsAddr, prevQP, *slice );
 
   m_CABACEstimator->resetBits();
-  m_CABACEstimator->coding_tree_unit( cs, ctuArea, prevQP, ctuRsAddr, true, true );
+  m_CABACEstimator->coding_tree_unit( cs, ctuArea, prevQP, ctuRsAddr, true, true, slice );
 
   // Store probabilities of second CTU in line into buffer - used only if wavefront-parallel-processing is enabled.
   if( ctuXPosInCtus == tileXPosInCtus && m_pcEncCfg->m_entropyCodingSyncEnabled )
@@ -558,15 +559,15 @@ void EncCu::encodeCtu( Picture* pic, int (&prevQP)[MAX_NUM_CH], uint32_t ctuXPos
 // Protected member functions
 // ====================================================================================================================
 
-void EncCu::xCompressCtu( CodingStructure& cs, const UnitArea& area, const unsigned ctuRsAddr, const int prevQP[] )
+void EncCu::xCompressCtu( CodingStructure& cs, const UnitArea& area, const unsigned ctuRsAddr, const int prevQP[], Slice& slice )
 {
   m_tileIdx = cs.pps->getTileIdx( area.lumaPos() );
 
-  xInitCtuCaches( *cs.slice );
+  xInitCtuCaches( slice );
 
   // init the partitioning manager
   Partitioner *partitioner = &m_partitioner;
-  partitioner->initCtu( area, CH_L, *cs.slice );
+  partitioner->initCtu( area, CH_L, slice );
   
   const Position& lumaPos = area.lumaPos();
   const bool leftSameTile  = lumaPos.x == 0 || m_tileIdx == cs.pps->getTileIdx( lumaPos.offset(-1, 0) );
@@ -584,8 +585,8 @@ void EncCu::xCompressCtu( CodingStructure& cs, const UnitArea& area, const unsig
   PelStorage* orgBuffer = &m_pOrgBuffer[0];
   CodingStructure *tempCS =  m_pTempCS [0];
   CodingStructure *bestCS =  m_pBestCS [0];
-  cs.initSubStructure( *tempCS, partitioner->chType, partitioner->currArea(), false, orgBuffer );
-  cs.initSubStructure( *bestCS, partitioner->chType, partitioner->currArea(), false, orgBuffer );
+  cs.initSubStructure( *tempCS, partitioner->chType, partitioner->currArea(), false, orgBuffer, &slice );
+  cs.initSubStructure( *bestCS, partitioner->chType, partitioner->currArea(), false, orgBuffer, &slice );
   PROFILER_SCOPE_AND_STAGE_EXT( 1, _TPROF, P_COMPRESS_CU, tempCS, CH_L );
 
   // copy the relevant area
@@ -593,7 +594,7 @@ void EncCu::xCompressCtu( CodingStructure& cs, const UnitArea& area, const unsig
   CPelUnitBuf org = cs.picture->getFilteredOrigBuffer().valid() ? cs.picture->getFiltOrigBuf( clippedArea ) : cs.picture->getOrigBuf( clippedArea );
   tempCS->getOrgBuf( clippedArea ).copyFrom( org );
   tempCS->currQP[CH_L] = bestCS->currQP[CH_L] =
-  tempCS->baseQP       = bestCS->baseQP       = cs.slice->sliceQp;
+  tempCS->baseQP       = bestCS->baseQP       = slice.sliceQp;
   tempCS->prevQP[CH_L] = bestCS->prevQP[CH_L] = prevQP[CH_L];
 
   xCompressCU( tempCS, bestCS, *partitioner );
@@ -615,12 +616,12 @@ void EncCu::xCompressCtu( CodingStructure& cs, const UnitArea& area, const unsig
   {
     m_CABACEstimator->getCtx() = m_CurrCtx->start;
 
-    partitioner->initCtu( area, CH_C, *cs.slice );
+    partitioner->initCtu( area, CH_C, slice );
 
-    cs.initSubStructure( *tempCS, partitioner->chType, partitioner->currArea(), false, orgBuffer );
-    cs.initSubStructure( *bestCS, partitioner->chType, partitioner->currArea(), false, orgBuffer );
+    cs.initSubStructure( *tempCS, partitioner->chType, partitioner->currArea(), false, orgBuffer, &slice );
+    cs.initSubStructure( *bestCS, partitioner->chType, partitioner->currArea(), false, orgBuffer, &slice );
     tempCS->currQP[CH_C] = bestCS->currQP[CH_C] =
-    tempCS->baseQP       = bestCS->baseQP       = cs.slice->sliceQp;
+    tempCS->baseQP       = bestCS->baseQP       = slice.sliceQp;
     tempCS->prevQP[CH_C] = bestCS->prevQP[CH_C] = prevQP[CH_C];
 
     xCompressCU( tempCS, bestCS, *partitioner );
@@ -4493,6 +4494,9 @@ void EncCu::xCalDebCost( CodingStructure &cs, Partitioner &partitioner )
     leftEdgeAvai &= horOffset != 0;
   }
 
+  const LFCUParam lfParam = xGetLoopfilterParam( *cu );
+  const bool topNeighborAvai = topEdgeAvai && lfParam.topEdge;
+  const bool leftNeighborAvai = leftEdgeAvai && lfParam.leftEdge;
   const UnitArea  areaTop  = UnitArea( format, Area( lumaPos.x,             lumaPos.y - verOffset, lumaSize.width, verOffset       ) );
   const UnitArea  areaLeft = UnitArea( format, Area( lumaPos.x - horOffset, lumaPos.y,             horOffset,      lumaSize.height ) );
   // at a CTU top the area above lies in the CTU line above, which may be deblocked meanwhile: it is read as it was encoded
@@ -4513,7 +4517,7 @@ void EncCu::xCalDebCost( CodingStructure &cs, Partitioner &partitioner )
       PelBuf reco = cs.getRecoBuf( compId );
       dbReco.copyFrom( reco );
     //left neighbour
-    if ( leftEdgeAvai )
+    if ( leftNeighborAvai )
     {
       const CompArea&  compArea = areaLeft.block(compId);
       CompArea         locArea = compArea;
@@ -4523,7 +4527,7 @@ void EncCu::xCalDebCost( CodingStructure &cs, Partitioner &partitioner )
         dbReco.copyFrom( cs.picture->getRecoBuf( compArea ) );
       }
     //top neighbour
-    if ( topEdgeAvai )
+    if ( topNeighborAvai )
     {
       const CompArea&  compArea = areaTop.block( compId );
       CompArea         locArea = compArea;
@@ -4567,7 +4571,7 @@ void EncCu::xCalDebCost( CodingStructure &cs, Partitioner &partitioner )
       distCur += xGetDistortionDb( cs, org, reco, compArea, false );
     }
 
-    if ( leftEdgeAvai )
+    if ( leftNeighborAvai )
     {
       const CompArea&  compArea = areaLeft.block( compId );
       CompArea         locArea  = compArea;
@@ -4584,7 +4588,7 @@ void EncCu::xCalDebCost( CodingStructure &cs, Partitioner &partitioner )
       distAfterDb   += xGetDistortionDb( cs, org, recoDb, compArea, false  );
     }
 
-    if ( topEdgeAvai )
+    if ( topNeighborAvai )
     {
       const CompArea&  compArea = areaTop.block( compId );
       CompArea         locArea  = compArea;

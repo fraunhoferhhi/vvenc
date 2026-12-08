@@ -296,6 +296,12 @@ public:
   };
 
 protected:
+  bool isFlushing() const { return m_flush; }
+  bool canRunStage( bool flush ) const
+  {
+    return hasEnoughPictures( m_procList ) || ( !m_procList.empty() && flush );
+  }
+
   virtual void initPicture    ( Picture* pic ) = 0;
   virtual void processPictures( const PicList& picList, AccessUnitList& auList, PicList& doneList, PicList& freeList ) = 0;
   // Whether the stage holds the pictures it needs to process: minQueueSize pictures; stages may override
@@ -459,8 +465,7 @@ public:
     }
 
     // ready to go?
-    if( hasEnoughPictures( m_procList )
-        || ( m_procList.size() && flush ) )
+    if( canRunStage( flush ) )
     {
       // process always one picture or all if encoder should be flushed
       do
