@@ -878,14 +878,6 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
   static auto finishTask = []( int, void* task_param )
   {
     FinishTaskParam* param = static_cast<FinishTaskParam*>( task_param );
-    // Multi-slice IFP: the row-wise QPA history of the lowest temporal layer is final once the CTU tasks are done, i.e.
-    // before the serial rest below, and later pictures of that layer may start on it.
-    if( publishesQpaHistory( *param->gopEncoder->m_pcEncCfg, param->pic->TLayer ) )
-    {
-      std::lock_guard<std::mutex> lock( param->gopEncoder->m_gopEncMutex );
-      param->pic->qpaHistoryReady = true;
-      param->gopEncoder->m_gopEncCond.notify_one();
-    }
     // The pictures that reference this one may start as soon as what they read is final: the reconstruction and
     // motion (done by the CTU tasks) and the ALF APSs. Writing the slice data, the distortion and the cleanup run on
     // this one thread after that and do not change the reconstruction, motion or APSs.
@@ -919,6 +911,22 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
     return true;
   };
 
+  // Multi-slice IFP: the row-wise QPA history of the lowest temporal layer is final once every CTU finished its encode
+  // stage, which is before all CTU tasks are done. Publish it then, so that later pictures of that layer may start on
+  // it while this picture's loop filter stages still run. Counted like a CTU task, so that finalization does not
+  // recycle the picture or the encoder before the publication returns.
+  static auto publishHistoryTask = []( int, void* task_param )
+  {
+    FinishTaskParam* param = static_cast<FinishTaskParam*>( task_param );
+    {
+      std::lock_guard<std::mutex> lock( param->gopEncoder->m_gopEncMutex );
+      param->pic->qpaHistoryReady = true;
+      param->gopEncoder->m_gopEncCond.notify_one();
+    }
+    delete param;
+    return true;
+  };
+
   if( m_picSetupTasks )
   {
     // compress next picture in a thread pool task, see init(). The setups run one at a time in start order, as they did on
@@ -934,6 +942,7 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
       // encoder's CTU task counter is still open from its previous picture. Once it is added, the finish task may run,
       // delete param and let the encoder finish, so nothing is touched after it. It has the same priority as the
       // picture's CTU tasks (EncSlice::xProcessCtus).
+      gopEncoder->xAddPublishHistoryTask( publishHistoryTask, param->picEncoder, param->pic );
       gopEncoder->m_threadPool->addBarrierTask( finishTask, param, nullptr, nullptr, { &param->picEncoder->m_ctuTasksDoneCounter.done }, nullptr,
                                                 1 + param->pic->encStartOrder );
       return true;
@@ -956,6 +965,7 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
   // finish picture encoding and cleanup
   if( m_pcEncCfg->m_numThreads > 0 )
   {
+    xAddPublishHistoryTask( publishHistoryTask, picEncoder, pic );
     FinishTaskParam* param = new FinishTaskParam( this, picEncoder, pic );
     // the priority of the picture's CTU tasks (EncSlice::xProcessCtus): it frees the picture encoder, so it ranks with them
     m_threadPool->addBarrierTask( finishTask, param, nullptr, nullptr, { &picEncoder->m_ctuTasksDoneCounter.done }, nullptr,
@@ -972,6 +982,19 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
     if( pic->picApsGlobal ) pic->picApsGlobal->initalized = true;
     m_freePicEncoderList.push_back( picEncoder );
   }
+}
+
+void EncGOP::xAddPublishHistoryTask( bool ( *task )( int, void* ), EncPicture* picEncoder, Picture* pic )
+{
+  if( m_pcEncCfg->m_numThreads <= 0 || ! publishesQpaHistory( *m_pcEncCfg, pic->TLayer ) )
+  {
+    return;
+  }
+  // Counted like a CTU task: finalization must not recycle the picture or the encoder before the publication returns.
+  // Gated on the CTU encode stage only, which finishes before the loop filter stages of the same picture.
+  FinishTaskParam* historyParam = new FinishTaskParam( this, picEncoder, pic );
+  m_threadPool->addBarrierTask( task, historyParam, &picEncoder->m_ctuTasksDoneCounter, nullptr,
+                                { &picEncoder->getCtuEncodeDoneBarrier() }, nullptr, 1 + pic->encStartOrder );
 }
 
 void EncGOP::xOutputRecYuv( const PicList& picList )

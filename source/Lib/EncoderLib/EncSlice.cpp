@@ -1587,6 +1587,16 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
       {
         // No wait for the lines above and below: the statistics read their luma from the pre-ALF copy, complete since
         // ALF_GET_STATISTICS waited for SAO below, and their chroma only inside this line
+#if IFP_AUDIT_TRAIL
+        // The read region is unchanged, so the read-only audit of it stays: it witnesses that dropping the wait above
+        // is safe, independently of the other stages' waits.
+        if( slice.sps->ccalfEnabled )
+        {
+          const int firstCtuInSeg = ctuRsAddr + 1 - pps.tileColWidth[pps.ctuToTileCol[ctuPosX]];
+          auditBelowRowReadRegion( encSlice->m_threadRsrc, pps, processStates, slice.poc, firstCtuInSeg, ctuRsAddr, ctuPosY, SAO_FILTER, CCALF_AUDIT_STAT );
+        }
+#endif
+
         if( checkReadyState )
           return true;
 
