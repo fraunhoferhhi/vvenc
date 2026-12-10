@@ -276,6 +276,26 @@ static void LMLumaDownsample420_Core( const Pel* src, const ptrdiff_t srcStride,
   }
 }
 
+// Each input row supplies 2 * width luma samples. The first upper row may come from the CTU-top cache.
+static void LMLumaDownsampleCollocated420_Core( const Pel* src, ptrdiff_t srcStride, const Pel* firstAbove, Pel* dst,
+                                                ptrdiff_t dstStride, int width, int height, bool leftAvailable )
+{
+  for( int y = 0; y < height; ++y )
+  {
+    const Pel* center = src + 2 * y * srcStride;
+    const Pel* above = y == 0 ? firstAbove : center - srcStride;
+    const Pel* below = center + srcStride;
+    Pel* out = dst + y * dstStride;
+    for( int x = 0; x < width; ++x )
+    {
+      const int col = 2 * x;
+      const int left = ( x || leftAvailable ) ? col - 1 : col;
+      const int sum = 4 * center[col] + center[left] + center[col + 1] + above[col] + below[col];
+      out[x] = ( sum + 4 ) >> 3;
+    }
+  }
+}
+
 IntraPrediction::IntraPrediction( bool enableOpt )
 :  m_pMdlmTemp( nullptr )
 ,  m_currChromaFormat( NUM_CHROMA_FORMAT )
@@ -288,6 +308,7 @@ IntraPrediction::IntraPrediction( bool enableOpt )
   IntraPredSampleFilter = IntraPredSampleFilter_Core;
   xPredIntraPlanar      = xPredIntraPlanar_Core;
   LMLumaDownsample420   = LMLumaDownsample420_Core;
+  LMLumaDownsampleCollocated420 = LMLumaDownsampleCollocated420_Core;
   IntraFilterRefSamples = IntraFilterRefSamples_Core;
 
 #if ENABLE_SIMD_OPT_INTRAPRED
@@ -1394,9 +1415,18 @@ void IntraPrediction::loadLMLumaRecPels(const CodingUnit& cu, const CompArea& ch
   }
 
   // inner part from reconstructed picture buffer
-  if( cu.chromaFormat == CHROMA_420 && !cu.cs->sps->verCollocatedChroma )
+  if( cu.chromaFormat == CHROMA_420 )
   {
-    LMLumaDownsample420( pRecSrc0, iRecStride, pDst0, iDstStride, uiCWidth, uiCHeight, leftIsAvailable );
+    if( cu.cs->sps->verCollocatedChroma )
+    {
+      const Pel* firstAbove = aboveIsAvailable ? lumaAbove : pRecSrc0;
+      LMLumaDownsampleCollocated420( pRecSrc0, iRecStride, firstAbove, pDst0, iDstStride, uiCWidth, uiCHeight,
+                                     leftIsAvailable );
+    }
+    else
+    {
+      LMLumaDownsample420( pRecSrc0, iRecStride, pDst0, iDstStride, uiCWidth, uiCHeight, leftIsAvailable );
+    }
   }
   else
   {
@@ -1404,36 +1434,23 @@ void IntraPrediction::loadLMLumaRecPels(const CodingUnit& cu, const CompArea& ch
     {
       for( int i = 0; i < uiCWidth; i++ )
       {
-        if (cu.chromaFormat == CHROMA_444)
+        if( cu.chromaFormat == CHROMA_444 )
         {
           pDst0[i] = pRecSrc0[i];
         }
-        else if (cu.chromaFormat == CHROMA_422)
+        else if( cu.chromaFormat == CHROMA_422 )
         {
-          const bool leftPadding  = i == 0 && !leftIsAvailable;
+          const bool leftPadding = i == 0 && !leftIsAvailable;
 
           int s = 2;
           s += pRecSrc0[2 * i] * 2;
-          s += pRecSrc0[2 * i - (leftPadding ? 0 : 1)];
+          s += pRecSrc0[2 * i - ( leftPadding ? 0 : 1 )];
           s += pRecSrc0[2 * i + 1];
           pDst0[i] = s >> 2;
         }
-        else
-        {
-          CHECKD( !cu.cs->sps->verCollocatedChroma, "the 4:2:0 6-tap case is handled by LMLumaDownsample420" );
-          const bool leftPadding  = i == 0 && !leftIsAvailable;
-
-          int s = 4;
-          s += j > 0 ? pRecSrc0[2 * i - iRecStride] : aboveIsAvailable ? lumaAbove[2 * i] : pRecSrc0[2 * i];
-          s += pRecSrc0[2 * i] * 4;
-          s += pRecSrc0[2 * i - (leftPadding ? 0 : 1)];
-          s += pRecSrc0[2 * i + 1];
-          s += pRecSrc0[2 * i + iRecStride];
-          pDst0[i] = s >> 3;
-        }
       }
 
-      pDst0    += iDstStride;
+      pDst0 += iDstStride;
       pRecSrc0 += iRecStride2;
     }
   }
