@@ -1025,10 +1025,16 @@ void EncSlice::xProcessCtus( Picture* pic, const unsigned startCtuTsAddr, const 
   // process ctu's until last ctu is done
   if( m_pcEncCfg->m_numThreads > 0 )
   {
-    // the picture started first gets free threads first: it frees its picture encoder soonest for the next ready picture
-    const int64_t taskPriority = 1 + pic->encStartOrder;
+    // The picture started first gets free threads first: it frees its picture encoder soonest for the next ready
+    // picture. Multi-slice IFP needs the opposite order: its whole point is that a picture reads the reference of the
+    // previous one line by line while that one still encodes, so its CTU tasks have to be ordered by CTU line, which
+    // interleaves the active pictures line by line. Ordering them by picture drains each picture before the next one
+    // reads a single reference sample, which leaves the line-wise overlap and its speedup on the table.
+    const bool rowMajorTasks = m_pcEncCfg->m_numSlicesInPic > 1 && m_pcEncCfg->m_ifpLines > 0;
     for( auto& ctuEncParam : ctuEncParams )
     {
+      const int64_t taskPriority = rowMajorTasks ? (int64_t) ctuEncParam.ctuPosY
+                                                 : (int64_t) ( 1 + pic->encStartOrder );
       m_threadPool->addBarrierTask( EncSlice::xProcessCtuTask<false>,
                                     &ctuEncParam,
                                     m_ctuTasksDoneCounter,
