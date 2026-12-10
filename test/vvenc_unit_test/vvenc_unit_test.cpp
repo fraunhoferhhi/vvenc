@@ -4378,6 +4378,42 @@ static bool check_HADs( RdCost* ref, RdCost* opt, unsigned num_cases, int width,
     passed = compare_value( sstm.str(), sum_ref, sum_opt ) && passed;
   }
 
+  if( width == 8 && height == 8 && !fast && !generic && !stop )
+  {
+    constexpr int orgStride = 13;
+    constexpr int curStride = 17;
+    std::array<Pel, orgStride * 8 + 1> org{};
+    std::array<Pel, curStride * 8 + 3> cur{};
+    for( int y = 0; y < 8; ++y )
+    {
+      for( int x = 0; x < 8; ++x )
+      {
+        org[1 + y * orgStride + x] = Pel( ( 37 * x + 109 * y + 13 * x * y ) & 1023 );
+        cur[3 + y * curStride + x] = Pel( ( 119 * x + 11 * y + 7 * x * x ) & 1023 );
+      }
+    }
+
+    const CPelBuf original( org.data() + 1, orgStride, 8, 8 );
+    const CPelBuf current( cur.data() + 3, curStride, 8, 8 );
+    const DistParam scalar = ref->setDistParam( original, current, 10, DF_HAD );
+    const DistParam active = opt->setDistParam( original, current, 10, DF_HAD );
+    for( int position = 0; position < 64; ++position )
+    {
+      const int x = position % 8;
+      const int y = position / 8;
+      Pel& orgSample = org[1 + y * orgStride + x];
+      Pel& curSample = cur[3 + y * curStride + x];
+      const Pel savedOrg = orgSample;
+      const Pel savedCur = curSample;
+      orgSample = ( position & 1 ) ? 1023 : 0;
+      curSample = ( position & 1 ) ? 0 : 1023;
+      const std::string label = "8x8 Hadamard parity impulse " + std::to_string( position );
+      passed = compare_value( label, scalar.distFunc( scalar ), active.distFunc( active ) ) && passed;
+      orgSample = savedOrg;
+      curSample = savedCur;
+    }
+  }
+
   // 64 rows are at least two rows of tiles in every kernel, so a kernel that never stops early ignores the limit
   if( stop && height >= 64 && !( stoppedEarly[0] && stoppedEarly[1] ) )
   {
