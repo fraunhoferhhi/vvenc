@@ -928,8 +928,12 @@ void InterPredInterpolation::xPredInterBlk( const ComponentID compID, const Codi
   }
 
 #if IFP_AUDIT_TRAIL
+  // The witness looks at the reference's per-row completion, not at isReconstructed: since the two-phase picture
+  // finalization that flag turns true as soon as the picture is usable as a reference, i.e. once its CTU tasks are
+  // done, which is later than the row this read touches. The rows themselves are the ground truth, and when the
+  // reference is fully done the pending-row loop below finds nothing to record.
   if( m_recordIfpReference && !m_ifpReferenceUse.consumed && !srcPadBuf && !isIBC
-      && cu.cs->picture != refPic && !refPic->isReconstructed )
+      && cu.cs->picture != refPic )
   {
     const PreCalcValues& pcv = *cu.cs->pcv;
     const int row = std::min( (cu.ly() >> pcv.maxCUSizeLog2) + m_ifpLines, (int)pcv.heightInCtus - 1 );
