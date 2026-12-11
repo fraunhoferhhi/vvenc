@@ -47,6 +47,7 @@ POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <limits.h>
@@ -4473,6 +4474,108 @@ static bool check_bvBitsLineIBC( RdCost* ref, RdCost* opt, unsigned num_cases )
   return true;
 }
 
+static bool check_verticalHalfPelHad8x8( const RdCost& reference, const RdCost& opt )
+{
+  const auto kernel = opt.m_verticalHalfPelHad8x8;
+  if( reference.m_verticalHalfPelHad8x8 )
+  {
+    std::cerr << "Unexpected scalar RdCost::verticalHalfPelHad8x8 registration\n";
+    return false;
+  }
+  if( !kernel )
+  {
+    return true;
+  }
+
+  constexpr int side = 8;
+  constexpr int srcStride = 17;
+  constexpr int orgStride = 13;
+  constexpr int dstStride = 19;
+  constexpr int phase = LUMA_INTERPOLATION_FILTER_SUB_SAMPLE_POSITIONS / 2;
+  constexpr Pel padding = -1234;
+  using Output = std::array<Pel, dstStride * 11>;
+  using Costs = std::array<Distortion, 2>;
+
+  InterpolationFilter scalar;
+  scalar.initInterpolationFilter( false );
+  std::array<Pel, 12 * srcStride> samples{};
+  std::array<Pel, side * orgStride> original{};
+  Output sentinel;
+  sentinel.fill( padding );
+  const Pel* src = samples.data() + 2 * srcStride + 1;
+  const Pel* org = original.data() + 1;
+  const auto had = opt.m_afpDistortFunc[0][DF_HAD8];
+  const auto scalarHad = reference.m_afpDistortFunc[0][DF_HAD8];
+  std::minstd_rand random( 3821 );
+  for( int bitDepth : { 8, 10 } )
+  {
+    const int maxPel = ( 1 << bitDepth ) - 1;
+    for( bool extremes : { false, true } )
+    {
+      for( size_t i = 0; i < samples.size(); ++i )
+      {
+        const size_t row = i / srcStride;
+        const size_t col = i % srcStride;
+        const int sample = extremes ? ( ( row + col % 3 ) % 5 < 2 ? 0 : maxPel ) : random() & maxPel;
+        samples[i] = static_cast<Pel>( sample );
+      }
+      for( size_t i = 0; i < original.size(); ++i )
+      {
+        const int sample = extremes ? ( i % 3 == 0 ? maxPel : 0 ) : random() & maxPel;
+        original[i] = static_cast<Pel>( sample );
+      }
+
+      Output expected = sentinel;
+      Output actual = sentinel;
+      Pel* expectedBlock = expected.data() + dstStride + 1;
+      Pel* actualBlock = actual.data() + dstStride + 1;
+      const ClpRng range{ bitDepth };
+      scalar.filterVer( COMP_Y, src - srcStride, srcStride, expectedBlock, dstStride, side, side + 1, phase, true, true,
+                        VVENC_CHROMA_420, range, false, 0, 2 );
+      DistParam scalarParams( org, orgStride, expectedBlock, dstStride, side, side, scalarHad, bitDepth, 0, COMP_Y );
+      const Distortion upper = scalarHad( scalarParams );
+      scalarParams.cur.buf += dstStride;
+      const Costs expectedCosts{ upper, scalarHad( scalarParams ) };
+      const DistParam params( org, orgStride, actualBlock, dstStride, side, side, had, bitDepth, 0, COMP_Y );
+      Costs costs{};
+      if( !kernel( params, src, srcStride, actualBlock, dstStride, costs.data() ) || costs != expectedCosts ||
+          actual != expected )
+      {
+        std::cerr << "RdCost::verticalHalfPelHad8x8 mismatch at depth=" << bitDepth << ", extrema=" << extremes << '\n';
+        return false;
+      }
+    }
+  }
+
+  Output output = sentinel;
+  Pel* dst = output.data() + dstStride + 1;
+  const DistParam params( org, orgStride, dst, dstStride, side, side, had, 10, 0, COMP_Y );
+  std::array<DistParam, 8> rejected;
+  rejected.fill( params );
+  rejected[0].applyWeight = true;
+  rejected[1].subShift = 1;
+  rejected[2].compID = COMP_Cb;
+  rejected[3].org.width = 4;
+  rejected[4].org.height = 4;
+  rejected[5].bitDepth = 12;
+  rejected[6].distFunc = nullptr;
+  rejected[7].distFunc = scalarHad;
+  const Costs initialCosts{ 17, 23 };
+  for( size_t i = 0; i < rejected.size(); ++i )
+  {
+    Costs costs = initialCosts;
+    if( kernel( rejected[i], src, srcStride, dst, dstStride, costs.data() ) || costs != initialCosts ||
+        output != sentinel )
+    {
+      std::cerr << "RdCost::verticalHalfPelHad8x8 modified rejected case " << i << '\n';
+      return false;
+    }
+  }
+
+  std::cout << "RdCost::verticalHalfPelHad8x8 passed 4 selected and 8 rejected cases\n";
+  return true;
+}
+
 static bool test_RdCost()
 {
   RdCost ref;
@@ -4482,6 +4585,7 @@ static bool test_RdCost()
 
   unsigned num_cases = NUM_CASES;
   bool passed = true;
+  passed = check_verticalHalfPelHad8x8( ref, opt ) && passed;
   passed = check_bvBitsLineIBC( &ref, &opt, 10 * num_cases ) && passed;
   std::array<int, 8> widths = { 1, 2, 4, 8, 16, 32, 64, 128 };
   std::array<int, 7> heights = { 2, 4, 8, 16, 32, 64, 128 };

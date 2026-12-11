@@ -261,18 +261,9 @@ Distortion xCalcHAD16x16_fast_neon( const Pel* piOrg, const Pel* piCur, const pt
   return sad << 2;
 }
 
-Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t iStrideOrg,
-                             const ptrdiff_t iStrideCur )
+static ALWAYS_INLINE Distortion calcHAD8x8FromDiff_neon( int16x8_t* m2 )
 {
-  int16x8_t m1[8], m2[8];
-  int32x4_t m3[8];
-  for( int i = 0; i < 8; i++ )
-  {
-    const int16x8_t org = vld1q_s16( piOrg + iStrideOrg * i );
-    const int16x8_t cur = vld1q_s16( piCur + iStrideCur * i );
-    m2[i] = vsubq_s16( org, cur ); // 12-bit
-  }
-
+  int16x8_t m1[8];
   // Vertical Hadamard.
   m1[0] = vaddq_s16( m2[0], m2[4] );
   m1[1] = vaddq_s16( m2[1], m2[5] );
@@ -319,6 +310,7 @@ Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t
   m2[7] = u3.val[1];
 
   // First horizontal butterfly.
+  int32x4_t m3[8];
   m3[0] = vreinterpretq_s32_s16( vaddq_s16( m2[0], m2[1] ) );
   m3[1] = vreinterpretq_s32_s16( vsubq_s16( m2[0], m2[1] ) );
   m3[2] = vreinterpretq_s32_s16( vaddq_s16( m2[2], m2[3] ) );
@@ -368,6 +360,19 @@ Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t
   sad = ( sad + 2 ) >> 2;
 
   return sad;
+}
+
+Distortion xCalcHAD8x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t iStrideOrg,
+                             const ptrdiff_t iStrideCur )
+{
+  int16x8_t diff[8];
+  for( int row = 0; row < 8; ++row )
+  {
+    const int16x8_t original = vld1q_s16( piOrg + row * iStrideOrg );
+    const int16x8_t current  = vld1q_s16( piCur + row * iStrideCur );
+    diff[row] = vsubq_s16( original, current );
+  }
+  return calcHAD8x8FromDiff_neon( diff );
 }
 
 Distortion xCalcHAD16x8_neon( const Pel* piOrg, const Pel* piCur, const ptrdiff_t iStrideOrg,
@@ -2116,9 +2121,59 @@ Distortion xGetSSE_NxN_neon( const DistParam& rcDtParam )
   return Distortion( horizontal_add_long_u32x4( vreinterpretq_u32_s32( lanes ) ) ) >> shift;
 }
 
+static inline int16x8_t halfPelRow_neon( int16x8_t a, int16x8_t b, int16x8_t c, int16x8_t d, int16x8_t maxValue )
+{
+  // The four taps are -4, 36, 36, -4. Divide the numerator and rounding by four.
+  // On clipped input of up to 10 bits the new numerator is in [-2046, 18414].
+  const int16x8_t outer = vaddq_s16( a, d );
+  const int16x8_t inner = vaddq_s16( b, c );
+  const int16x8_t scaled = vmlaq_n_s16( inner, inner, 8 );
+  const int16x8_t rounded = vrshrq_n_s16( vsubq_s16( scaled, outer ), 4 );
+  return vminq_s16( vmaxq_s16( rounded, vdupq_n_s16( 0 ) ), maxValue );
+}
+
+static bool verticalHalfPelHad8x8_neon( const DistParam& params, const Pel* ref, int refStride, Pel* dst, int dstStride,
+                                        Distortion* costs )
+{
+  if( params.distFunc != xGetHADs_neon<8> || params.applyWeight || params.subShift != 0 || params.compID != COMP_Y ||
+      params.org.width != 8 || params.org.height != 8 || ( params.bitDepth != 8 && params.bitDepth != 10 ) )
+  {
+    return false;
+  }
+
+  // The negative half-pel position starts one row before ref and the first tap starts one row earlier.
+  const Pel* src = ref - 2 * refStride;
+  const int16x8_t maxValue = vdupq_n_s16( static_cast<int16_t>( ( 1 << params.bitDepth ) - 1 ) );
+  int16x8_t a = vld1q_s16( src + 0 * refStride );
+  int16x8_t b = vld1q_s16( src + 1 * refStride );
+  int16x8_t c = vld1q_s16( src + 2 * refStride );
+  int16x8_t d = vld1q_s16( src + 3 * refStride );
+  int16x8_t previous = halfPelRow_neon( a, b, c, d, maxValue );
+  vst1q_s16( dst, previous );
+  int16x8_t upper[8];
+  int16x8_t lower[8];
+  for( int y = 0; y < 8; ++y )
+  {
+    a = b;
+    b = c;
+    c = d;
+    d = vld1q_s16( src + ( y + 4 ) * refStride );
+    const int16x8_t current = halfPelRow_neon( a, b, c, d, maxValue );
+    vst1q_s16( dst + ( y + 1 ) * dstStride, current );
+    const int16x8_t org = vld1q_s16( params.org.buf + y * params.org.stride );
+    upper[y] = vsubq_s16( org, previous );
+    lower[y] = vsubq_s16( org, current );
+    previous = current;
+  }
+  costs[0] = calcHAD8x8FromDiff_neon( upper ) >> DISTORTION_PRECISION_ADJUSTMENT( params.bitDepth );
+  costs[1] = calcHAD8x8FromDiff_neon( lower ) >> DISTORTION_PRECISION_ADJUSTMENT( params.bitDepth );
+  return true;
+}
+
 template<>
 void RdCost::_initRdCostARM<NEON>()
 {
+  m_verticalHalfPelHad8x8 = verticalHalfPelHad8x8_neon;
   m_afpDistortFuncX5[0] = xGetSADX5_8xN_neon;
   m_afpDistortFuncX5[1] = xGetSADX5_16xN_neon;
 
