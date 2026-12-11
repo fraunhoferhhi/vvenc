@@ -257,6 +257,12 @@ void TCoeffOps::initTCoeffOpsARM()
   {
     _initTCoeffOpsARM<NEON>();
   }
+#if TARGET_SIMD_ARM_I8MM
+  if( vext >= I8MM )
+  {
+    _initTCoeffOpsARM<I8MM>();
+  }
+#endif  // TARGET_SIMD_ARM_I8MM
 #if TARGET_SIMD_ARM_SVE
   if( vext >= SVE )
   {

@@ -66,6 +66,11 @@ static inline bool any_lane_set_u32x4( const uint32x4_t v )
 #endif
 }
 
+static inline bool any_lane_set_u8x16( const uint8x16_t v )
+{
+  return any_lane_set_u32x4( vreinterpretq_u32_u8( v ) );
+}
+
 static inline uint16x8_t vvenc_vabaq_s16( uint16x8_t acc, int16x8_t x, int16x8_t y )
 {
   return vreinterpretq_u16_s16( vabaq_s16( vreinterpretq_s16_u16( acc ), x, y ) );

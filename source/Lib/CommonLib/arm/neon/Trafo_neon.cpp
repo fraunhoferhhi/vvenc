@@ -1333,7 +1333,7 @@ static void fastFwdPel4_neon( const Pel* src, ptrdiff_t stride, TCoeff* dst, int
 
 // DCT-II, 8 to 64 points, as fastForwardDCT2_EvenOdd_neon
 template<int N>
-static void fastFwdPelDCT2_neon( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line, int iSkipLine2 )
+void fastFwdPelDCT2_neon( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line, int iSkipLine2 )
 {
   const int cutoff = N - iSkipLine2;
 
@@ -1349,10 +1349,18 @@ static void fastFwdPelDCT2_neon( const Pel* src, ptrdiff_t stride, TCoeff* dst, 
 
 // DST-VII and DCT-VIII, 8 to 32 points: the matrix multiply, as their C kernels through fastFwdCore_2D
 template<int trType, int N>
-static void fastFwdPelMatMul_neon( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line, int iSkipLine2 )
+void fastFwdPelMatMul_neon( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line, int iSkipLine2 )
 {
   fwdMatMul_neon<N>( fwdMatrix_neon<trType, N>(), src, stride, dst, line, line, N - iSkipLine2, shift );
 }
+
+template void fastFwdPelDCT2_neon<16>( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line, int iSkipLine2 );
+template void fastFwdPelDCT2_neon<32>( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line, int iSkipLine2 );
+template void fastFwdPelDCT2_neon<64>( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line, int iSkipLine2 );
+template void fastFwdPelMatMul_neon<DST7, 16>( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line, int iSkipLine2 );
+template void fastFwdPelMatMul_neon<DST7, 32>( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line, int iSkipLine2 );
+template void fastFwdPelMatMul_neon<DCT8, 16>( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line, int iSkipLine2 );
+template void fastFwdPelMatMul_neon<DCT8, 32>( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line, int iSkipLine2 );
 
 template<int N>
 static void fastForwardDCT2_EvenOdd_neon( const TCoeff* src, TCoeff* dst, int shift, int line, int iSkipLine, int iSkipLine2 )
