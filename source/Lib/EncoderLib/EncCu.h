@@ -376,7 +376,7 @@ private:
   Distortion xGetDistortionDb ( CodingStructure& cs, CPelBuf& org, CPelBuf& reco, const CompArea& compArea, bool beforeDb );
 
   void xCompressCU            ( CodingStructure*& tempCS, CodingStructure*& bestCS, Partitioner& pm );
-  bool xCheckBestMode         ( CodingStructure*& tempCS, CodingStructure*& bestCS, const bool useEDO = false );
+  bool xCheckBestMode         ( CodingStructure*& tempCS, CodingStructure*& bestCS, const bool useEDO = false, const bool isSplit = false );
   void xRestoreStartCtx       ();
   void xSetStartCtx           ();
   void xEndPendingCtx         ();
@@ -427,7 +427,7 @@ private:
     {
       return true;
     }
-    return( (m_pcEncCfg->m_QP > 32) && ((cu.slice->TLayer >= 4)
+    return( (m_pcEncCfg->m_configuredQP > 32) && ((cu.slice->TLayer >= 4)
             || ((cu.refIdx[0] >= 0 && cu.refIdx[1] >= 0)
               && (  abs(cu.slice->poc - cu.slice->getRefPOC(REF_PIC_LIST_0, cu.refIdx[0])) == 1
                 ||  abs(cu.slice->poc - cu.slice->getRefPOC(REF_PIC_LIST_1, cu.refIdx[1])) == 1

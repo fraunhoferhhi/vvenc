@@ -47,9 +47,33 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #define DONT_UNDEF_SIZE_AWARE_PER_EL_OP
 
+// Portions of this file are ported from SVT-AV1-HDR (https://github.com/juliobbv-p/SVT-AV1-HDR, as carried in
+// https://github.com/Uranite/svt-av1-tritium at 6ae295f8) and SVT-AV1-Essential
+// (https://github.com/nekotrix/SVT-AV1-Essential at 9f7ebdc); the comments name the source file and lines of each
+// part. The notices of those files:
+//   ac_bias.c: Copyright(c) 2024-2025 Psychovisual Experts Group
+//   pic_operators.c, enc_inter_prediction.c: Copyright(c) 2019 Intel Corporation; Copyright (c) 2016, Alliance for Open Media. All rights reserved
+// subject to the terms of the BSD 2 Clause License and the Alliance for Open Media Patent License 1.0
+// (https://www.aomedia.org/license/software-license, https://www.aomedia.org/license/patent-license):
+//   Redistribution and use in source and binary forms, with or without modification, are permitted provided that the
+//   following conditions are met:
+//   1. Redistributions of source code must retain the above copyright notice, this list of conditions and the
+//      following disclaimer.
+//   2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the
+//      following disclaimer in the documentation and/or other materials provided with the distribution.
+//   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+//   INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+//   DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+//   SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+//   SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+//   WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
+//   USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
 #include "RdCost.h"
+#include "PsyTune.h"
 #include "Rom.h"
 #include "UnitPartitioner.h"
+#include "UnitTools.h"
 #include "SearchSpaceCounter.h"
 
 
@@ -79,6 +103,344 @@ void RdCost::setLambda( double dLambda, const BitDepths &bitDepths )
   m_dLambdaMotionSAD = sqrt(m_dLambda);
 }
 
+
+// in place: the unnormalized Walsh-Hadamard transform of an 8x8 block (natural order), rows first, then columns
+static void hadamard8x8( int* blk )
+{
+  for( int len = 1; len < 8; len <<= 1 )   // along the rows
+    for( int y = 0; y < 8; y++ )
+      for( int x = 0; x < 8; x += 2 * len )
+        for( int k = x; k < x + len; k++ )
+        {
+          const int a = blk[y * 8 + k], b = blk[y * 8 + k + len];
+          blk[y * 8 + k] = a + b; blk[y * 8 + k + len] = a - b;
+        }
+  for( int len = 1; len < 8; len <<= 1 )   // along the columns
+    for( int y = 0; y < 8; y += 2 * len )
+      for( int k = y; k < y + len; k++ )
+        for( int x = 0; x < 8; x++ )
+        {
+          const int a = blk[k * 8 + x], b = blk[( k + len ) * 8 + x];
+          blk[k * 8 + x] = a + b; blk[( k + len ) * 8 + x] = a - b;
+        }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The tunes' AC bias and TX bias (SVT-AV1-HDR's film-grain tune)
+// ---------------------------------------------------------------------------------------------------------------------
+
+// AC bias: the strength by picture type (ac_bias.c 177-191 get_effective_ac_bias, 193-209
+// get_effective_ac_bias_mds0)
+static double effectiveAcBias( double acBias, bool intraSlice, int temporalId )
+{
+  if( intraSlice )
+  {
+    return acBias * 0.3;
+  }
+  switch( temporalId )
+  {
+  case 0:  return acBias * 0.6;
+  case 1:  return acBias * 0.8;
+  case 2:  return acBias * 0.9;
+  default: return acBias;
+  }
+}
+
+static double effectiveAcBiasFast( double acBias, bool intraSlice, int temporalId )
+{
+  if( intraSlice )
+  {
+    return 0.05;   // absolute in SVT-AV1-HDR, not a factor on the strength
+  }
+  switch( temporalId )
+  {
+  case 0:  return acBias * 0.1;
+  case 1:  return acBias * 0.2;
+  case 2:  return acBias * 0.3;
+  case 3:  return acBias * 0.5;
+  default: return acBias * 0.7;
+  }
+}
+
+void RdCost::setPsyTuneSlice( const PsyTuneCfg& psyTune, bool intraSlice, int temporalId )
+{
+  m_acBias     = psyTune.acBias > 0.0 ? effectiveAcBias( psyTune.acBias, intraSlice, temporalId ) : 0.0;
+  // complex-hvs: Tritium's first-stage strengths (1), or Essential's, the full-RD ones (2: its product_coding_loop.c
+  // 1021, 1175, 1333 call get_effective_ac_bias)
+  m_acBiasFast = psyTune.acBias <= 0.0      ? 0.0
+                  : psyTune.acBiasFast == 2 ? effectiveAcBias    ( psyTune.acBias, intraSlice, temporalId )
+                  : psyTune.acBiasFast == 1 ? effectiveAcBiasFast( psyTune.acBias, intraSlice, temporalId ) : 0.0;
+  m_txBiasLevel     = psyTune.txBias;
+  // Essential's first stage measures the plain SSE (no TX-bias facade), and Essential's tx-bias levels above 1 have no
+  // prediction-mode factor to rank there
+  m_txBiasFast = psyTune.acBiasFast != 2 && psyTune.txBias == 1;
+  m_psyTemporalId = temporalId;
+}
+
+// The AC energy of the 8x8 block a (+ b): SVT-AV1-HDR's highbd_psy_energy_8x8_c (ac_bias.c 89-95), the L1 norm of the
+// unnormalized Hadamard transform and its DC, each a quarter, rounded
+static int acEnergy8x8( const Pel* a, ptrdiff_t aStride, const Pel* b, ptrdiff_t bStride )
+{
+  int blk[64];
+  for( int y = 0; y < 8; y++ )
+    for( int x = 0; x < 8; x++ )
+      blk[y * 8 + x] = a[y * aStride + x] + ( b ? b[y * bStride + x] : 0 );
+  hadamard8x8( blk );
+  int satd = 0;
+  for( int i = 0; i < 64; i++ )
+    satd += std::abs( blk[i] );
+  return ( ( satd + 2 ) >> 2 ) - ( ( blk[0] + 2 ) >> 2 );
+}
+
+// The AC energy of the 4x4 block a (+ b): SVT-AV1-HDR's highbd_psy_energy_4x4_c (ac_bias.c 81-87). Its 4x4 Hadamard
+// (C_DEFAULT/picture_operators_c.c 76-118) halves the first butterfly of each pass, rounding down, so psyHadamard's
+// coefficients / 4 would differ in the last bit: the transform is written out here.
+static int acEnergy4x4( const Pel* a, ptrdiff_t aStride, const Pel* b, ptrdiff_t bStride )
+{
+  const auto halvedButterflies = []( const int in[4], int out[4] )
+  {
+    const int b0 = ( in[0] + in[1] ) >> 1;
+    const int b1 = ( in[0] - in[1] ) >> 1;
+    const int b2 = ( in[2] + in[3] ) >> 1;
+    const int b3 = ( in[2] - in[3] ) >> 1;
+    out[0] = b0 + b2;
+    out[1] = b1 + b3;
+    out[2] = b0 - b2;
+    out[3] = b1 - b3;
+  };
+  int firstPass[4][4];   // [column][coefficient]
+  for( int x = 0; x < 4; x++ )
+  {
+    int column[4];
+    for( int y = 0; y < 4; y++ )
+      column[y] = a[y * aStride + x] + ( b ? b[y * bStride + x] : 0 );
+    halvedButterflies( column, firstPass[x] );
+  }
+  int satd = 0, dc = 0;
+  for( int k = 0; k < 4; k++ )
+  {
+    const int row[4] = { firstPass[0][k], firstPass[1][k], firstPass[2][k], firstPass[3][k] };
+    int coef[4];
+    halvedButterflies( row, coef );
+    for( int i = 0; i < 4; i++ )
+      satd += std::abs( coef[i] );
+    if( k == 0 )
+      dc = coef[0];
+  }
+  return ( satd << 1 ) - dc;
+}
+
+// The source's energies are the same for every candidate of a block, and blocks overlap from one split to the next: a
+// 1080p picture's search evaluates about 2 million source tiles where it has 0.4 million grid positions (luma and
+// chroma, both tile sizes; fast preset). So they are computed once per picture, on the 4-sample grid
+// every coding block starts on, from the samples the CU search copies its source from (EncCu: the filtered source
+// where MCTF made one). 8x8 tiles crossing the right or bottom edge are never looked up: their entries stay 0.
+void RdCost::buildOrgAcEnergies( Picture& pic ) const
+{
+  const bool filtered = pic.getFilteredOrigBuffer().valid();
+  for( int c = 0; c < getNumberValidComponents( pic.chromaFormat ); c++ )
+  {
+    const ComponentID compID = ComponentID( c );
+    const CPelBuf     src    = filtered ? pic.getFiltOrigBuf( compID ) : pic.getOrigBuf( compID );
+    const int         gridW  = int( src.width ) / 4, gridH = int( src.height ) / 4;
+    std::vector<int32_t>& energies8x8 = pic.orgAcEnergy[c][0];
+    std::vector<int32_t>& energies4x4 = pic.orgAcEnergy[c][1];
+    pic.acGridW[c] = gridW;
+    energies8x8.assign( size_t( gridW ) * gridH, 0 );
+    energies4x4.assign( size_t( gridW ) * gridH, 0 );
+    const int num8x8 = gridW > 1 ? gridW - 1 : 0;   // the grid positions with a whole 8x8 tile right of them
+    for( int y = 0; y < gridH; y++ )
+    {
+      m_acTileEnergies( src.bufAt( 0, 4 * y ), src.stride, 4, 4, gridW, &energies4x4[size_t( y ) * gridW] );
+      if( 4 * y + 8 <= int( src.height ) )
+      {
+        m_acTileEnergies( src.bufAt( 0, 4 * y ), src.stride, 8, 4, num8x8, &energies8x8[size_t( y ) * gridW] );
+      }
+    }
+  }
+}
+
+// SVT-AV1-HDR's svt_psy_distortion_hbd_c (ac_bias.c 98-124): 8x8 tiles where the block is at least 8 wide and high, 4x4
+// tiles otherwise; the sum is x 4 at high bit depth ("scaled to approximately match equivalent 8-bit strengths").
+// VVenC codes every source at an internal bit depth of 10 (vvencCfg.cpp 401), so the high-bit-depth rule holds for
+// all of them.
+// Blocks under 4 wide or high (ISP slivers, 2xN chroma), which AV1 does not have, get no term.
+int64_t RdCost::getAcEnergyGap( const Picture& pic, const CompArea& block, const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi ) const
+{
+  CHECKD( org.width != block.width || org.height != block.height, "the source buffer is not the block's" );
+  const int width = org.width, height = org.height;
+  if( width < 4 || height < 4 )
+  {
+    return 0;
+  }
+  const int                   tile   = width >= 8 && height >= 8 ? 8 : 4;
+  const std::vector<int32_t>& table  = pic.orgAcEnergy[block.compID][tile == 8 ? 0 : 1];
+  if( !table.empty() && !( ( block.x | block.y ) & 3 ) )
+  {
+    const ptrdiff_t gridW = pic.acGridW[block.compID];
+    CHECKD( !std::equal( org.buf, org.buf + width, ( pic.getFiltOrigBuf().valid() ? pic.getFiltOrigBuf( block ) : pic.getOrigBuf( block ) ).buf ),
+            "the tables were built from another source than the block's" );
+    const int32_t*  first = &table[size_t( block.y >> 2 ) * gridW + ( block.x >> 2 )];
+    return m_acEnergyGap( first, tile / 4 * gridW, tile / 4, rec.buf, rec.stride, resi.buf, resi.stride, width, height ) << 2;
+  }
+  // off the tables' grid (chroma blocks on the 2-sample grid) or no tables: the source's energies of this block's tiles
+  int32_t   energies[( MAX_CU_SIZE / 8 ) * ( MAX_CU_SIZE / 8 )];   // 8x8 tiles fill a whole block, 4x4 tiles one row or column
+  const int tilesWide = width / tile;
+  for( int y = 0; y + tile <= height; y += tile )
+  {
+    m_acTileEnergies( org.bufAt( 0, y ), org.stride, tile, tile, tilesWide, energies + y / tile * tilesWide );
+  }
+  return m_acEnergyGap( energies, tilesWide, 1, rec.buf, rec.stride, resi.buf, resi.stride, width, height ) << 2;
+}
+
+// the C version of m_acEnergyGap
+int64_t RdCost::xAcEnergyGap( const int32_t* orgEnergies, ptrdiff_t orgEnergyStride, int orgEnergyStep, const Pel* rec, ptrdiff_t recStride, const Pel* resi, ptrdiff_t resiStride, int width, int height )
+{
+  const int  tile   = width >= 8 && height >= 8 ? 8 : 4;
+  const auto energy = tile == 8 ? acEnergy8x8 : acEnergy4x4;
+  int64_t energyGap = 0;
+  for( int y = 0; y + tile <= height; y += tile, orgEnergies += orgEnergyStride )
+  {
+    for( int x = 0, i = 0; x + tile <= width; x += tile, i += orgEnergyStep )
+    {
+      const int recEnergy = energy( rec + y * recStride + x, recStride, resi ? resi + y * resiStride + x : nullptr, resiStride );
+      energyGap += std::abs( orgEnergies[i] - recEnergy );
+    }
+  }
+  return energyGap;
+}
+
+// the C version of m_acTileEnergies
+void RdCost::xAcTileEnergies( const Pel* src, ptrdiff_t stride, int tile, int step, int numTiles, int32_t* energies )
+{
+  const auto energy = tile == 8 ? acEnergy8x8 : acEnergy4x4;
+  for( int i = 0; i < numTiles; i++ )
+  {
+    energies[i] = energy( src + i * step, stride, nullptr, 0 );
+  }
+}
+
+// AC bias in the full-RD distortion: SVT-AV1-HDR's get_svt_psy_full_dist (ac_bias.c 130-142),
+// llrint( energy gap x AC bias ).
+//
+// UNITS. SVT-AV1-HDR adds the term to the block's sample SSE at the mode decision's bit depth, with no lambda, before
+// the shift both share (full_loop.c 2771-2820: SSE + term, then << 4), and its RD cost is
+//   RDCOST = ( rate x lambda + 256 ) >> 9  +  distortion << 7      (rd_cost.h 34-38; AV1_PROB_COST_SHIFT 9:
+//          = 2048 x [ ( SSE + term ) + bits x lambda / 2048 ].      512 rate units per bit)
+// So the term is in units of the SSE of the 10-bit samples: at 10 bit both are 16 times their 8-bit values (the energy
+// gap is 4 times as large and is multiplied by 4, ac_bias.c 122-123), so the ratio term : SSE is the 8-bit one.
+// VVenC: cost = SSE x 2^15 / lambda + fracBits (RdCost.h calcRdCost; 2^15 fractional bits per bit), SSE of the internal
+// 10-bit samples with no further scaling (TypeDef.h 169: DISTORTION_PRECISION_ADJUSTMENT is 0; getDistPart above),
+// = ( 2^15 / lambda ) x [ ( SSE ) + bits x lambda ].
+// Both costs are a sum of 10-bit SSE units and bits x the encoder's own lambda, so the term goes into VVenC's
+// distortion unchanged: the ratio term : SSE is exactly SVT-AV1-HDR's, and term : rate follows from each encoder's
+// lambda per bit (SVT-AV1-HDR's lambda / 2048 against VVenC's lambda), which is the SSE : rate ratio the
+// encoders already have.
+// Chroma: VVenC weighs a chroma block's SSE by m_distortionWeight (getDistPart); the term gets the same weight, which
+// keeps term : SSE within the component.
+Distortion RdCost::xAcBiasDist( const Picture& pic, const CompArea& block, const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi, double acBias ) const
+{
+  if( acBias <= 0.0 )
+  {
+    return 0;
+  }
+  const double term = double( std::llrint( double( getAcEnergyGap( pic, block, org, rec, resi ) ) * acBias ) );
+  return Distortion( isChroma( block.compID ) ? m_distortionWeight[block.compID] * term : term );
+}
+
+// TX bias 1, the parts that run in SVT-AV1-HDR's film-grain tune (pic_operators.c 276-351, the same on the
+// transform-domain distortion 182-273; enc_inter_prediction.c 2310-2321), applied to the SSE before the AC-bias
+// term is added, as there.
+// Integer arithmetic as SVT-AV1-HDR's.
+//   intra blocks:  x 9/8, 10/8, 11/8, 12/8 at temporal layers 2, 3, 4, 5 and above; then x 3/2 for a 64x64 transform
+//                  block, x 17/16 for one of at most 32x32 samples (the transform block's size, chroma's own).
+//   inter blocks:  x 5/4 for bi-prediction, with equal weights (AV1's COMPOUND_AVERAGE) or BCW's unequal ones
+//                  (COMPOUND_DISTWTD), CIIP on a bi-predicted merge candidate included. As SVT-AV1-HDR's code runs: its
+//                  inter-intra factor is under is_inter_compound_mode, where AV1 allows no inter-intra, so it never
+//                  runs (no factor for CIIP); and its x 9/8 is for COMPOUND_DIFFWTD, while GPM is the counterpart of
+//                  COMPOUND_WEDGE, which it leaves alone (no factor for GPM).
+//                  x 5/4 for the half-sample smoothing filter (cu.imv == IMV_HPEL, AMVR's or a merge candidate's):
+//                  SVT-AV1-HDR multiplies the cost of AV1's regular filter by 0.80 in its filter search; 1 / 0.80 on
+//                  the smooth one is the same order of the two. Here it is on the distortion of the CU's full-RD cost,
+//                  which is where VVenC chooses the filter. AV1's sharp filter ( x 0.75 ) has no VVC counterpart.
+// Not ported: the DC / SMOOTH intra-mode factors (they run only with AC bias off).
+// Essential's --tx-bias level L (pic_operators.c 252-325, enc_inter_prediction.c 2213-2222): the layer factors,
+// the factor of small intra blocks and the inter-mode factors only at L 1 (265, 318), the intra 64x64 factor at L 1 and
+// 2 (313-317), the smooth-filter factor at every level.
+Distortion RdCost::scaleTxBias( Distortion sse, const CodingUnit& cu, const CompArea& block ) const
+{
+  if( m_txBiasLevel == 0 )
+  {
+    return sse;
+  }
+  const bool level1 = m_txBiasLevel == 1;
+  if( CU::isIntra( cu ) )
+  {
+    if( m_psyTemporalId >= 2 && level1 )
+    {
+      static const int eighthsOfLayer[] = { 8, 8, 9, 10, 11, 12 };
+      sse = ( sse * eighthsOfLayer[std::min( m_psyTemporalId, 5 )] ) / 8;
+    }
+    if( block.width == 64 && block.height == 64 )
+    {
+      if( m_txBiasLevel <= 2 )
+      {
+        sse = ( sse * 3 ) / 2;
+      }
+    }
+    else if( block.width * block.height <= 32 * 32 && level1 )
+    {
+      sse = ( sse * 17 ) / 16;
+    }
+  }
+  else if( CU::isInter( cu ) )
+  {
+    if( level1 && !cu.geo && cu.interDir == 3 )
+    {
+      sse = ( sse * 5 ) / 4;
+    }
+    if( cu.imv == IMV_HPEL )
+    {
+      sse = ( sse * 5 ) / 4;
+    }
+  }
+  return sse;
+}
+
+Distortion RdCost::getPsyTuneDist( Distortion sse, const CodingUnit& cu, const CompArea& block, const CPelBuf& org, const CPelBuf& rec, const CPelBuf& resi ) const
+{
+  return scaleTxBias( sse, cu, block ) + xAcBiasDist( *cu.cs->picture, block, org, rec, resi, m_acBias );
+}
+
+// AC bias in the first, SATD-based stage. SVT-AV1-HDR's tune makes SVT's first stage SSE-based
+// (complex-hvs, enc_mode_config.c 9531), and that stage adds the term with its own strengths (product_coding_loop.c
+// 1053, 1254, 1420). VVenC's first stages rank by SATD + sadLambda x bits, where sadLambda is about sqrt( lambda ): a
+// term of the SSE-domain cost D + lambda x bits weighs the same against the bits there when it is x sadLambda / lambda.
+double RdCost::getAcBiasFastCost( const Picture& pic, const CompArea& block, const CPelBuf& org, const CPelBuf& pred, double sadLambda ) const
+{
+  return double( xAcBiasDist( pic, block, org, pred, CPelBuf(), m_acBiasFast ) ) * sadLambda / m_dLambda;
+}
+
+// TX bias in the first stage. With complex-hvs SVT-AV1-HDR's first stage measures the candidate's SSE through the same
+// facade as the full RD (product_coding_loop.c 1040-1052, 1242-1253, 1408-1419:
+// svt_spatial_full_distortion_kernel_facade), so a compound candidate's SSE is x 5/4 there too, before the AC-bias term
+// is added. In VVenC's SATD list: the SSE the factor adds, weighed against the bits as getAcBiasFastCost weighs the
+// AC-bias term. Only the merge list mixes candidates with different factors (the candidates of an intra list all carry
+// the same); the interpolation-filter factor is not part of the facade. Not with Essential's first stage, which has no
+// facade, nor at tx-bias levels above 1, which have no inter-mode factor (m_txBiasFast).
+double RdCost::getTxBiasFastCost( const CodingUnit& cu, const CPelBuf& org, const CPelBuf& pred, int bitDepth, double sadLambda )
+{
+  if( m_txBiasLevel == 0 || !m_txBiasFast || !CU::isInter( cu ) )
+  {
+    return 0.0;
+  }
+  if( cu.geo || cu.interDir != 3 )   // the bi-prediction factor of scaleTxBias is the only one of the facade
+  {
+    return 0.0;
+  }
+  const Distortion sse = getDistPart( org, pred, bitDepth, COMP_Y, DF_SSE );
+  return double( ( sse * 10 ) / 8 - sse ) * sadLambda / m_dLambda;
+}
 
 // Initialize Function Pointer by [eDFunc]
 void RdCost::create( bool enableOpt )
@@ -131,6 +493,8 @@ void RdCost::create( bool enableOpt )
 
   m_fxdWtdPredPtr = fixWeightedSSE_Core;
   m_bvBitsLineIBC = bvBitsLineCore;
+  m_acEnergyGap         = RdCost::xAcEnergyGap;
+  m_acTileEnergies      = RdCost::xAcTileEnergies;
 
   m_afpDistortFuncX5[0] = RdCost::xGetSAD8X5;
   m_afpDistortFuncX5[1] = RdCost::xGetSAD16X5;

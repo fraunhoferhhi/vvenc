@@ -214,6 +214,7 @@ struct ComprCUCtx
   CodingStructure*  bestCS               = nullptr;
   CodingUnit*       bestCU               = nullptr;
   TransformUnit*    bestTU               = nullptr;
+  bool              bestIsSplit          = false;            // the best result is a split's
   // what the non-split modes found
   double            bestCostBeforeSplit  = MAX_DOUBLE;
   bool              bestNsIsIntra        = false;            // the best non-split mode is intra

@@ -717,6 +717,64 @@ static uint32_t sumAbsDeviationCore( const Pel* src, const ptrdiff_t stride, con
   return sum;
 }
 
+static int64_t sumShiftedCore( const Pel* src, const ptrdiff_t stride, const int width, const int height, const int shift )
+{
+  int64_t sum = 0;
+  for( int y = 0; y < height; y++, src += stride )
+  {
+    for( int x = 0; x < width; x++ )
+    {
+      sum += src[x] >> shift;
+    }
+  }
+  return sum;
+}
+
+static void blockSumsShifted8x8Core( const Pel* src, const ptrdiff_t stride, const int numBlocks, const int shift, int* sum, int* sumSquares )
+{
+  for( int b = 0; b < numBlocks; b++, src += 8 )
+  {
+    int s = 0, sq = 0;
+    for( int h = 0; h < 8; h++ )
+    {
+      for( int w = 0; w < 8; w++ )
+      {
+        const int p = src[h * stride + w] >> shift;
+        s  += p;
+        sq += p * p;
+      }
+    }
+    sum[b]        = s;
+    sumSquares[b] = sq;
+  }
+}
+
+void smoothLaplacianSumsCore( const Pel* src, const ptrdiff_t stride, const int width, const int height, const int bitDepth, const int edgeThreshold, int64_t& sum, int64_t& count )
+{
+  const int  shift  = bitDepth - 8;
+  const auto to8Bit = [shift]( int value ) { return ( value + ( ( 1 << shift ) >> 1 ) ) >> shift; };
+  sum   = 0;
+  count = 0;
+  for( int y = 1; y < height - 1; y++ )
+  {
+    const Pel* above = src + ( y - 1 ) * stride;
+    const Pel* row   = src + y * stride;
+    const Pel* below = src + ( y + 1 ) * stride;
+    for( int x = 1; x < width - 1; x++ )
+    {
+      const int gx = ( above[x - 1] - above[x + 1] ) + ( below[x - 1] - below[x + 1] ) + 2 * ( row[x - 1] - row[x + 1] );
+      const int gy = ( above[x - 1] - below[x - 1] ) + ( above[x + 1] - below[x + 1] ) + 2 * ( above[x] - below[x] );
+      if( to8Bit( abs( gx ) + abs( gy ) ) < edgeThreshold )
+      {
+        const int laplacian = 4 * row[x] - 2 * ( row[x - 1] + row[x + 1] + above[x] + below[x] )
+                              + ( above[x - 1] + above[x + 1] + below[x - 1] + below[x + 1] );
+        sum += to8Bit( abs( laplacian ) );
+        count++;
+      }
+    }
+  }
+}
+
 // One candidate after the other: the prefix sums of lane l start at prefix + l * ( width + 1 ) * height.
 static void geoPrefixSumsCore( const Pel* org, int orgStride, const Pel* const* pred, int predStride, int width, int height, const bool* laneUsed, uint32_t* prefix )
 {
@@ -824,6 +882,9 @@ PelBufferOps::PelBufferOps()
   blockStats4x4       = blockStats4x4Core;
   absGradientSums     = absGradientSumsCore;
   sumAbsDeviation     = sumAbsDeviationCore;
+  sumShifted          = sumShiftedCore;
+  blockSumsShifted8x8 = blockSumsShifted8x8Core;
+  smoothLaplacianSums = smoothLaplacianSumsCore;
 }
 
 void PelBufferOps::initPelBufOps( bool enableOpt )

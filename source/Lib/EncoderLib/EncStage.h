@@ -71,6 +71,19 @@ public:
   uint8_t          m_minNoiseLevels[QPA_MAX_NOISE_LEVELS];
   std::vector<int> m_ctuBimQpOffset;
   int              m_picAuxQpOffset; // auxiliary QP offset per frame, for combination of RC and BIM (and possibly other tools)
+  double           m_mctfNoiseVar;   // CuTreePicStrength: mean squared luma change by MCTF's filter (temporal layer 2), -1: none
+  int              m_noiseFloorQp;   // CuTreePicStrength: lowest slice QP of a picture MCTF does not filter, -1: none
+  bool             m_capIntraQp;      // CuTreePicStrength: an I picture at a change of content, see CuTree::xSetQpOffsets
+  int              m_noiseFloorRaise; // at most this many QP up: the decrease the dependency model gave the picture
+  int              m_picQpOffsetNoPicStrength; // CuTreePicStrength: m_picAuxQpOffset without it, for the chroma QP (EncSlice::xInitSliceLambdaQP)
+  // The tune's TPL (CuTree::xSetTplQps): the picture was analysed, and m_picAuxQpOffset is its QP
+  // against the QP of the pictures nothing depends on (EncSlice::xGetQPForPicture); the dependency of each 64x64 block
+  // against the picture's (beta), m_tplUnitsPerRow per row, empty in the temporal layers without block QPs
+  bool               m_tplAnalysed = false;
+  std::vector<float> m_tplBetas;
+  int                m_tplUnitsPerRow = 0;
+  // Film's noise gate (MCTF::filter): Essential's noisy-picture gate
+  bool               m_isNoisy = false;
 
 private:
   PelStorage       m_origBuf;
@@ -105,6 +118,11 @@ public:
   , m_picMemorySTA   ( 0 )
   , m_picMotEstError ( 0 )
   , m_picAuxQpOffset ( 0 )
+  , m_mctfNoiseVar   ( -1.0 )
+  , m_noiseFloorQp   ( -1 )
+  , m_capIntraQp     ( false )
+  , m_noiseFloorRaise( 0 )
+  , m_picQpOffsetNoPicStrength( 0 )
   , m_cts            ( 0 )
   , m_maxFrames      ( -1 )
   , m_poc            ( -1 )
@@ -203,6 +221,15 @@ public:
     m_ctuBimQpOffset.resize( 0 );
     m_picMotEstError = 0;
     m_picAuxQpOffset = 0;
+    m_mctfNoiseVar   = -1.0;
+    m_noiseFloorQp   = -1;
+    m_capIntraQp     = false;
+    m_noiseFloorRaise = 0;
+    m_picQpOffsetNoPicStrength = 0;
+    m_tplAnalysed = false;
+    m_tplBetas.clear();
+    m_tplUnitsPerRow = 0;
+    m_isNoisy = false;
     std::fill_n( m_prevShared, NUM_QPA_PREV_FRAMES, nullptr );
     std::fill_n( m_minNoiseLevels, QPA_MAX_NOISE_LEVELS, 255u );
     m_gopEntry.setDefaultGOPEntry();

@@ -76,7 +76,7 @@ private:
 
 static void changePreset( vvenc_config* c, vvencPresetMode preset )
 {
-  if( c ) vvenc_init_preset( c, (vvencPresetMode)preset );
+  if( c ) apputils::initPresetKeepingTune( c, (vvencPresetMode)preset );
 }
 
 private:
