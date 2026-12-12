@@ -475,6 +475,8 @@ void EncLib::encodePicture( bool flush, const vvencYUVBuffer* yuvInBuf, AccessUn
   const size_t cuTreeBuffer = m_encCfg.useCuTree() ? m_encCfg.m_GOPSize + 1 : 0;
   const size_t outputDelay  = m_encCfg.useCuTree() ? std::max<size_t>( cuTreeBuffer, 4 ) : ( m_encCfg.m_stageParallelProc ? 4 : 0 );
   const size_t auBuffer     = m_encCfg.m_stageParallelProc ? 0 : cuTreeBuffer;
+  // access units kept back for a film grain SEI fitted after they are written (EncGOP::filmGrainSeiHold)
+  const size_t fgcHold      = m_gopEncoder->filmGrainSeiHold();
 
   PicShared* picShared = nullptr;
   bool inputPending    = ( yuvInBuf != nullptr );
@@ -511,14 +513,15 @@ void EncLib::encodePicture( bool flush, const vvencYUVBuffer* yuvInBuf, AccessUn
 
       au.detachNalUnitList();
       au.clearAu();
-      // NOTE: delay AU output in stage parallel mode, and by the CU-tree buffer
+      m_gopEncoder->insertLateFilmGrainSeis( m_AuList );
+      // NOTE: delay AU output in stage parallel mode, by the CU-tree buffer and by the film grain SEI hold
       if( !m_accessUnitOutputStarted )
-        m_accessUnitOutputStarted = m_AuList.size() > outputDelay || flush;
+        m_accessUnitOutputStarted = m_AuList.size() > outputDelay + fgcHold || flush;
     }
 
     // wait if input picture hasn't been stored yet or if encoding is running and no new output access unit has been encoded
-    // (or, with the CU-tree buffer, until the buffer is full again)
-    bool waitAndStay = inputPending || ( m_rateCtrl->rcIsFinalPass && m_AuList.size() <= auBuffer && ! isQueueEmpty && ( m_accessUnitOutputStarted || flush ) );
+    // (or, with the CU-tree buffer or the film grain SEI hold, until the buffer is full again)
+    bool waitAndStay = inputPending || ( m_rateCtrl->rcIsFinalPass && m_AuList.size() <= auBuffer + fgcHold && ! isQueueEmpty && ( m_accessUnitOutputStarted || flush ) );
     if( ! waitAndStay )
     {
       break;
@@ -552,8 +555,8 @@ void EncLib::encodePicture( bool flush, const vvencYUVBuffer* yuvInBuf, AccessUn
     }
   }
 
-  // check if we have an AU to output
-  if( !m_AuList.empty() && m_accessUnitOutputStarted )
+  // check if we have an AU to output; the held ones leave once every picture is written (flushing, the stages done)
+  if( m_AuList.size() > ( flush && isQueueEmpty ? 0 : fgcHold ) && m_accessUnitOutputStarted )
   {
     au = m_AuList.front();
     m_AuList.front().detachNalUnitList();

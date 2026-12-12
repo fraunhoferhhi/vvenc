@@ -167,6 +167,12 @@ EncGOP::~EncGOP()
   m_freePicEncoderList.clear();
   m_threadPool = nullptr;
 
+  for( auto& lateSei : m_fgcLateSeis )   // written for an access unit that was not held any more
+  {
+    delete lateSei.second;
+  }
+  m_fgcLateSeis.clear();
+
   // cleanup parameter sets
   m_spsMap.clearMap();
   m_ppsMap.clearMap();
@@ -205,6 +211,8 @@ void EncGOP::init( const VVEncCfg& encCfg, const GOPCfg* gopCfg, RateCtrl& rateC
     // the analyses of a GOP: its key picture and the pictures FgaMaxTempDepth adds
     m_fgAnalyzer.setAnalysesPerGop( gopCfg->getNumFgaPicsPerGop() );
     m_fgcByStartPoc[ std::numeric_limits<int>::min() ] = FilmGrainParam( m_fgAnalyzer, m_pcEncCfg->m_fgaStrength );   // no grain, until the first analysis measures it
+    m_lostGrainLayerWeight = gopCfg->getNumPicsPerTLayer();
+    m_lostGrainLatest.resize( m_lostGrainLayerWeight.size() );
   }
 
   if( !m_pcEncCfg->m_poc0idr )
@@ -1727,6 +1735,7 @@ void EncGOP::xIssueFgaTask( Picture& pic, int codingNum )
   const int  cutPoc = pic.m_picShared->fgaSceneCut() ? pic.poc : pic.m_picShared->fgaLastSceneCutPoc();
   const bool newCut = cutPoc > m_fgaPrevAnalysedPoc;
   task->sceneCut    = !first && ( newCut || pic.m_picShared->fgaShotRestart() );
+  task->newShot     = first || newCut;
   task->startPoc    = first ? std::numeric_limits<int>::min() : newCut ? cutPoc : m_fgaPrevAnalysedPoc + 1;
   m_fgaPrevAnalysedPoc = pic.poc;
   const Barrier* previous = m_fgaLast ? &m_fgaLast->counter.done : nullptr;
@@ -2900,7 +2909,15 @@ void EncGOP::xAddFilmGrainParameters( const FgaTask& task )
   {
     startPoc = std::max( startPoc, m_fgcWritten.rbegin()->first + 1 );
   }
+#if _DEBUG
+  for( auto it = m_fgcByStartPoc.lower_bound( startPoc ); it != m_fgcByStartPoc.end(); ++it )
+  {
+    CHECKD( it->second.fitFrozen, "a parameter set whose lost-grain fit is in a written access unit was replaced" );
+  }
+#endif
   m_fgcByStartPoc.erase( m_fgcByStartPoc.lower_bound( startPoc ), m_fgcByStartPoc.end() );
+  // a set's shot starts at its own start, or at the start of the shot of the set before it
+  param.shotStartPoc = task.newShot || m_fgcByStartPoc.empty() ? startPoc : m_fgcByStartPoc.rbegin()->second.shotStartPoc;
   m_fgcByStartPoc[ startPoc ] = param;
   // A picture not written yet reads its own set and, for xFilmGrainSeiNeeded, the set of the POC before it. Every such
   // picture is at or above the lowest unwritten POC, so the oldest set is no longer needed once the next one starts
@@ -2917,6 +2934,11 @@ const FilmGrainParam& EncGOP::xFilmGrainParametersAt( int poc ) const
   const auto next = m_fgcByStartPoc.upper_bound( poc );
   CHECK( next == m_fgcByStartPoc.begin(), "the film grain parameter set of a picture not written yet was dropped" );
   return std::prev( next )->second;
+}
+
+FilmGrainParam& EncGOP::xFilmGrainParametersAt( int poc )
+{
+  return const_cast<FilmGrainParam&>( static_cast<const EncGOP*>( this )->xFilmGrainParametersAt( poc ) );
 }
 
 // The film grain SEI of a parameter set; the components the configuration marks absent stay absent.
@@ -2942,24 +2964,47 @@ SeiFgc EncGOP::xFilmGrainSei( const FilmGrainParam& param, ChromaFormat chromaFo
 // layer video sequence (the leading pictures of an IDR, of which the first in output order is not known in coding
 // order). Decoding from a CRA, vvdec skips its RASL pictures but applies their messages to the next decoded picture, so
 // the first picture after RASL pictures with a message gets one as well.
-// The parameters of the picture before are those of its parameter set, also when it isn't written yet. A message fitted
-// to the grain the coding lost (scaled, --fga 2 and 3) is known only when its picture is written: it is compared with
-// the message in effect for the picture before, and sent when that picture isn't written yet.
-bool EncGOP::xFilmGrainSeiNeeded( const Slice& slice, const SeiFgc& sei, ChromaFormat chromaFormat, bool scaled )
+// Some decoders (FFmpeg) instead apply a message to the pictures that follow it in decoding order, RASL pictures
+// included, so a picture also needs it when the access unit written before it has other parameters. A picture without
+// a message then has the parameters of the last message decoded as well as of the picture before it in output order,
+// which both kinds of decoder give it.
+// The parameters of the picture before are those of its parameter set, also when it isn't written yet. With the
+// lost-grain fit (scaled, --fga 2 and 3) a picture's message becomes the fitted one of its set (xLostGrainSei), or its
+// own fit where the message is required after a scene cut, before its shot's first fit; a picture written before its
+// set's first picture in output order, with no message required, has the set's characteristics, as the picture before.
+// Where such a deferred picture needs the message for a decoding-order decoder, it gets it late: once its set is fitted
+// (xFreezeLostGrainFit, insertLateFilmGrainSeis).
+bool EncGOP::xFilmGrainSeiNeeded( const Slice& slice, SeiFgc& sei, ChromaFormat chromaFormat, bool scaled )
 {
   if( slice.isIDRorBLA() )
   {
     m_fgcWritten.clear();   // a new coded layer video sequence, where no earlier message persists
+    m_fgcDeferred.clear();
+    m_fgcLate.clear();
   }
   const bool rasl         = slice.nalUnitType == VVENC_NAL_UNIT_CODED_SLICE_RASL;
   const bool randomAccess = slice.isIRAP() || slice.picHeader->gdrPic;
   const bool firstWritten = m_fgcWritten.lower_bound( slice.poc ) == m_fgcWritten.begin();
   const bool afterRasl    = !rasl && m_fgcRaslSeiPending;
+  const bool required     = !sei.fgcPersistenceFlag || randomAccess || firstWritten || afterRasl;
   const auto before       = m_fgcWritten.find( slice.poc - 1 );
-  bool changed;
+  bool changed  = false;
+  bool deferred = false;
   if( scaled )
   {
-    changed = before == m_fgcWritten.end() || !sameFilmGrainCharacteristics( before->second, sei );
+    // the picture before: its own message, or its set's fit (written before its set's first picture, or not written).
+    // Its set, when it is another one, is fitted before this picture's, so that the fits stay in output order (a scene
+    // cut's first picture coded before the picture before it would otherwise restart the limits for the old shot's set).
+    const bool own = before != m_fgcWritten.end() && !m_fgcDeferred.count( slice.poc - 1 );
+    if( !required && !own && &xFilmGrainParametersAt( slice.poc - 1 ) != &xFilmGrainParametersAt( slice.poc ) )
+    {
+      xFreezeLostGrainFit( slice.poc - 1, chromaFormat );
+    }
+    deferred = !xLostGrainSei( slice.poc, required, chromaFormat, sei );
+    if( !deferred && !required )
+    {
+      changed = !sameFilmGrainCharacteristics( own ? before->second : xFilmGrainParametersAt( slice.poc - 1 ).fit, sei );
+    }
   }
   else
   {
@@ -2971,12 +3016,42 @@ bool EncGOP::xFilmGrainSeiNeeded( const Slice& slice, const SeiFgc& sei, ChromaF
 #endif
     changed = !sameFilmGrainCharacteristics( beforeSei, sei );
   }
-  const bool needed       = !sei.fgcPersistenceFlag || randomAccess || firstWritten || afterRasl || changed;
+  // Decoding order: the access unit written before this one has other characteristics, or ones not known yet (a
+  // deferred one). A deferred access unit gets its message late, unless the one before it is a deferred one of its set.
+  // The first picture after RASL pictures with a late message gets one too, as after RASL pictures with a message
+  // (afterRasl), but without becoming a picture that requires one, which would change the fits.
+  const auto last          = m_fgcWritten.find( m_fgcLastWrittenPoc );
+  const bool lastDeferred  = last != m_fgcWritten.end() && m_fgcDeferred.count( m_fgcLastWrittenPoc );
+  const bool afterRaslLate = !rasl && m_fgcRaslLatePending;
+  bool       late          = false;
+  if( deferred )
+  {
+    late = !lastDeferred || afterRaslLate
+           || &xFilmGrainParametersAt( m_fgcLastWrittenPoc ) != &xFilmGrainParametersAt( slice.poc );
+  }
+  else if( !required && !changed )
+  {
+    changed = lastDeferred || afterRaslLate || last == m_fgcWritten.end() || !sameFilmGrainCharacteristics( last->second, sei );
+  }
+  const bool needed       = required || changed;
 
-  // in effect for this picture: its own message, or the same characteristics as the picture before
+  // in effect for this picture: its own message, or the same characteristics as the picture before (once its set is
+  // fitted, for a deferred one)
   m_fgcWritten[ slice.poc ] = sei;
+  if( deferred )
+  {
+    m_fgcDeferred.insert( slice.poc );
+    if( late )
+    {
+      m_fgcLate[ slice.poc ] = slice.TLayer;
+    }
+  }
+  m_fgcLastWrittenPoc  = slice.poc;
+  m_fgcRaslLatePending = rasl && ( m_fgcRaslLatePending || late );
   while( m_fgcWritten.size() > FGC_SEI_HISTORY )
   {
+    m_fgcDeferred.erase( m_fgcWritten.begin()->first );
+    m_fgcLate.erase( m_fgcWritten.begin()->first );
     m_fgcWritten.erase( m_fgcWritten.begin() );
   }
   m_fgcRaslSeiPending = rasl && ( m_fgcRaslSeiPending || needed );
@@ -3004,8 +3079,8 @@ void EncGOP::xMarkFilmGrainPocWritten( int poc )
 
 // The grain the coding of a picture lost, for its film grain SEI: per component, the summed 16x16 DCT spectra of the
 // original's smoothest blocks and of the reconstruction, per 8-bit block mean (the intensity intervals are known only when the
-// SEI is written). Runs when the picture is finished, before its reconstruction can be released; only where
-// xScaleToLostGrain uses them (xFitsLostGrain).
+// SEI is written). Runs when the picture is finished, before its reconstruction can be released; only where the
+// lost-grain fit uses them (xFitsLostGrain, xFitToLostGrain).
 void EncGOP::xStoreLostGrainSpectra( Picture& pic ) const
 {
   if( !xFitsLostGrain() )
@@ -3028,14 +3103,14 @@ bool EncGOP::xFitsLostGrain() const
          && m_pcRateCtrl->rcIsFinalPass && !m_isPreAnalysis;
 }
 
-// Drops the pooled sums or fitted values of this component and temporal layer whose intensity interval the picture's SEI
-// no longer has (a new analysis can change the intervals within a random access period), so the maps stay small.
+// Drops the fitted values of this component whose intensity interval the SEI no longer has (a new analysis can change
+// the intervals), so the map stays small.
 template<typename LostGrainMap>
-static void eraseOtherIntervals( LostGrainMap& map, int c, unsigned layer, const SeiFgc::CompModel& cm )
+static void eraseOtherIntervals( LostGrainMap& map, int c, const SeiFgc::CompModel& cm )
 {
   for( auto it = map.begin(); it != map.end(); )
   {
-    bool keep = std::get<0>( it->first ) != c || std::get<3>( it->first ) != layer;
+    bool keep = std::get<0>( it->first ) != c;
     for( int i = 0; !keep && i < cm.numIntensityIntervals; i++ )
     {
       keep = std::get<1>( it->first ) == cm.intensityValues[ i ].intensityIntervalLowerBound
@@ -3043,6 +3118,26 @@ static void eraseOtherIntervals( LostGrainMap& map, int c, unsigned layer, const
     }
     it = keep ? std::next( it ) : map.erase( it );
   }
+}
+
+// The fitted value of component c whose intensity interval overlaps [lower, upper] most (a new analysis can move the
+// intervals' bounds), or the map's end.
+template<typename LostGrainMap>
+static typename LostGrainMap::iterator mostOverlapping( LostGrainMap& map, int c, int lower, int upper )
+{
+  auto best        = map.end();
+  int  bestOverlap = 0;
+  for( auto it = map.lower_bound( std::make_tuple( c, std::numeric_limits<int>::min(), std::numeric_limits<int>::min() ) );
+       it != map.end() && std::get<0>( it->first ) == c; ++it )
+  {
+    const int overlap = std::min( upper, std::get<2>( it->first ) ) - std::max( lower, std::get<1>( it->first ) ) + 1;
+    if( overlap > bestOverlap )
+    {
+      best        = it;
+      bestOverlap = overlap;
+    }
+  }
+  return best;
 }
 
 // Both cut-offs are signalled (numModelValues 3), so that the fit can move them; missing values get their defaults
@@ -3069,25 +3164,176 @@ static void signalBothCutoffs( SeiFgc::CompModel& cm )
   cm.numModelValues = 3;
 }
 
-// Fits each intensity interval's grain to the grain the coding lost: the analyzer measures the source's grain, but the
-// coding keeps part of it (the full synthesis would add it twice) and loses the fine band first (the analyzer's cut-offs
-// are those of the source's grain). Per component: the summed spectra of each interval over this picture and the previous
-// LOST_GRAIN_POOL - 1 pictures of its temporal layer (only those at most LOST_GRAIN_POOL_SPAN pictures back), then
-// xFitLostGrain or xFitLostGrainAr. Random access points start over. Frees
-// the picture's spectra.
-void EncGOP::xScaleToLostGrain( Picture& pic, const Slice& slice, SeiFgc& sei )
+// Keeps the spectra of a written picture as the latest of its temporal layer, with the shot of its parameter set, for
+// the lost-grain fits (xFitToLostGrain); the picture's own are released.
+void EncGOP::xKeepLostGrainSpectra( Picture& pic, const Slice& slice )
+{
+  if( slice.TLayer >= m_lostGrainLatest.size() )
+  {
+    m_lostGrainLatest.resize( slice.TLayer + 1 );
+    m_lostGrainLayerWeight.resize( slice.TLayer + 1, 1 );
+  }
+  LostGrainPicture& latest = m_lostGrainLatest[ slice.TLayer ];
+  latest.shotStartPoc = xFilmGrainParametersAt( pic.poc ).shotStartPoc;
+  latest.intra        = slice.isIntra();
+  for( int c = 0; c < MAX_NUM_COMP; c++ )
+  {
+    latest.spectra[ c ] = std::move( pic.lostGrainSpectra[ c ] );
+    pic.lostGrainSpectra[ c ].clear();
+  }
+}
+
+// The film grain SEI of a picture with the lost-grain fit (--fga 2 and 3), replacing sei, its parameter set's message:
+// each parameter set gets one message fitted to the grain the coding lost (xFreezeLostGrainFit), when its first picture
+// in output order is written (written in coding order, the pictures of a random access GOP are pooled, one per temporal
+// layer, by then). A picture written before it whose message is required (a random access point, the first picture
+// after RASL pictures, ...) fits the set at once, from the pictures written so far, when the last fit that limits the
+// next is of the same shot, and always in the first shot (nothing before it to stay consistent with): a random access
+// point, usually the last picture of its set in output order, then has the same message as the rest of its set, at the
+// price of a fit pooled from the GOP before. After a scene cut, before such a fit of the new shot (a cut in the GOP of a
+// random access point coded before the cut's pictures), it gets its own fit instead, free of the limits, which limits
+// no later fit. One whose message is not required has the characteristics of the picture before it (of the same set):
+// returns false, the set is fitted later. One written after a picture of its set with its own fit has the set's fit at
+// once.
+bool EncGOP::xLostGrainSei( int poc, bool required, ChromaFormat chromaFormat, SeiFgc& sei )
+{
+  const auto       set      = std::prev( m_fgcByStartPoc.upper_bound( poc ) );
+  FilmGrainParam&  param    = set->second;
+  const int        firstPoc = std::max( set->first, 0 );   // POCs start at 0
+  if( !param.fitFrozen && !required && poc != firstPoc )
+  {
+    const auto before = m_fgcWritten.find( poc - 1 );   // of the same set
+    if( before == m_fgcWritten.end() || m_fgcDeferred.count( poc - 1 ) )
+    {
+      return false;
+    }
+  }
+  if( param.fitFrozen || !required || poc == firstPoc || m_lostGrainState.shotStartPoc == param.shotStartPoc )
+  {
+    xFreezeLostGrainFit( poc, chromaFormat );
+    sei = param.fit;
+    return true;
+  }
+  LostGrainState state;   // the picture's own fit, in a new shot: free of the limits, and limits nothing
+  state.shotStartPoc = param.shotStartPoc;
+  xFitToLostGrain( param.shotStartPoc, chromaFormat, 1, state, sei );
+  return true;
+}
+
+// Fits the message of the parameter set of poc once (FilmGrainParam::fit), and gives the access units written with the
+// set's characteristics before it was fitted their message. In a new shot the limits restart (from the first fit in the
+// shot that limits the next one: until then, a required message in the shot gets its own fit). A fit limits the next
+// one only when the set before it is fitted (a random access point can fit its set before the earlier sets of its GOP,
+// with FgaMaxTempDepth), and two kinds of fit not at all, as the next one would rise slowly from their low values: one
+// pooled from intra pictures alone (the first of a shot that starts at a random access point; intra pictures lose
+// little grain), and the fits of the sets of a shot's first two pictures (the analyses at a scene cut, the first
+// one-sided: in a GOP with a cut, the fit of the cut picture's set held the next set at about half its fit).
+void EncGOP::xFreezeLostGrainFit( int poc, ChromaFormat chromaFormat )
+{
+  const auto      set   = std::prev( m_fgcByStartPoc.upper_bound( poc ) );
+  FilmGrainParam& param = set->second;
+  if( param.fitFrozen )
+  {
+    return;
+  }
+  bool intraOnly = true;
+  for( const LostGrainPicture& latest : m_lostGrainLatest )
+  {
+    // layers with no picture written yet do not count
+    intraOnly = intraOnly
+                && ( latest.shotStartPoc != param.shotStartPoc || latest.intra || latest.spectra[ COMP_Y ].empty() );
+  }
+  const bool      shotStart  = set->first < param.shotStartPoc + 2;   // the first shot starts at INT_MIN
+  const bool      inOrder    = set == m_fgcByStartPoc.begin() || std::prev( set )->second.fitFrozen;
+  const bool      limitsNext = inOrder && !intraOnly && !shotStart;
+  LostGrainState  copy;
+  LostGrainState& state = limitsNext ? m_lostGrainState : copy;
+  if( !limitsNext )
+  {
+    copy = m_lostGrainState;
+  }
+  if( state.shotStartPoc != param.shotStartPoc )
+  {
+    state              = LostGrainState();
+    state.shotStartPoc = param.shotStartPoc;
+  }
+  // the pictures since the first of the set last fitted (sets can be fitted out of output order: at least 1)
+  const int firstPoc = std::max( set->first, 0 );
+  const int numPics  = state.setFirstPoc == std::numeric_limits<int>::min() ? 1 : std::max( 1, firstPoc - state.setFirstPoc );
+  param.fit = xFilmGrainSei( param, chromaFormat );
+  xFitToLostGrain( param.shotStartPoc, chromaFormat, numPics, state, param.fit );
+  state.setFirstPoc = firstPoc;
+  param.fitFrozen   = true;
+
+  const auto next = std::next( set );
+  for( auto it = m_fgcDeferred.lower_bound( set->first ); it != m_fgcDeferred.end() && ( next == m_fgcByStartPoc.end() || *it < next->first ); )
+  {
+    m_fgcWritten[ *it ] = param.fit;
+    const auto late = m_fgcLate.find( *it );
+    if( late != m_fgcLate.end() )
+    {
+      // its access unit is held in EncLib until insertLateFilmGrainSeis puts the message into it
+      SEIMessages messages;
+      messages.push_back( new SeiFgc( param.fit ) );
+      OutputNALUnit nalu( VVENC_NAL_UNIT_PREFIX_SEI, late->second );
+      m_seiWriter.writeSEImessages( nalu.m_Bitstream, messages, m_EncHRD, false, late->second );
+      m_fgcLateSeis.push_back( { *it, new NALUnitEBSP( nalu ) } );
+      deleteSEIs( messages );
+      m_fgcLate.erase( late );
+    }
+    it = m_fgcDeferred.erase( it );
+  }
+}
+
+// The access units EncLib holds back once a picture is written (the last ones written, in decoding order), so that a
+// late message (m_fgcLate) can still go into its access unit: a deferred picture's set is fitted when the set's first
+// picture in output order is written, at most GOPSize - 1 access units later (both are in the same GOP). Only with the
+// lost-grain fit in random access; the message is not counted in the picture's bits for rate control and HRD.
+size_t EncGOP::filmGrainSeiHold() const
+{
+  return xFitsLostGrain() && m_pcEncCfg->m_picReordering ? m_pcEncCfg->m_GOPSize - 1 : 0;
+}
+
+// Puts each late film grain SEI written since the last call into its held access unit, before its picture header or
+// first slice.
+void EncGOP::insertLateFilmGrainSeis( std::deque<AccessUnitList>& heldAccessUnits )
+{
+  for( auto& lateSei : m_fgcLateSeis )
+  {
+    const auto au = std::find_if( heldAccessUnits.rbegin(), heldAccessUnits.rend(),
+                                  [&]( const AccessUnitList& held ) { return (int) held.poc == lateSei.first; } );
+    CHECKD( au == heldAccessUnits.rend(), "film grain message for an access unit not held any more" );
+    if( au == heldAccessUnits.rend() )
+    {
+      delete lateSei.second;
+      continue;
+    }
+    // a prefix SEI goes before the picture header and the slices
+    const auto pos = std::find_if( au->begin(), au->end(), []( const NALUnitEBSP* nalu )
+                                   { return nalu->m_nalUnitType == VVENC_NAL_UNIT_PH || nalu->m_nalUnitType <= VVENC_NAL_UNIT_RESERVED_IRAP_VCL_11; } );
+    au->insert( pos, lateSei.second );
+  }
+  m_fgcLateSeis.clear();
+}
+
+// Fits a message to the grain the coding lost, in sei (the parameter set's): the analyzer measures the source's grain,
+// but the coding keeps part of it (the full synthesis would add it twice) and loses the fine band first (the analyzer's
+// cut-offs are those of the source's grain). Per component and intensity interval, the spectra of the latest written
+// picture of each temporal layer in the shot (the current one included), each per block and weighted by its layer's
+// pictures per GOP, so that the pool stands for a GOP's pictures; then xFitLostGrain or xFitLostGrainAr, limited by
+// state over numPics pictures.
+void EncGOP::xFitToLostGrain( int shotStartPoc, ChromaFormat chromaFormat, int numPics, LostGrainState& state, SeiFgc& sei ) const
 {
   constexpr int N = 16 * 16;
-  if( slice.isIRAP() || slice.picHeader->gdrPic )
+  struct Sums
   {
-    m_lostGrainHistory.clear();
-    m_lostGrainShift.clear();
-    m_lostGrainFitted.clear();
-  }
-  for( int c = 0; c < getNumberValidComponents( pic.chromaFormat ); c++ )
+    double orig[ N ] = {};
+    double reco[ N ] = {};
+    int    blocks    = 0;
+  };
+  for( int c = 0; c < getNumberValidComponents( chromaFormat ); c++ )
   {
     SeiFgc::CompModel& cm = sei.compModel[ c ];
-    const std::vector<LostGrainSpectrum>& spectra = pic.lostGrainSpectra[ c ];
     if( !cm.presentFlag || cm.numIntensityIntervals == 0 )
     {
       continue;
@@ -3098,76 +3344,84 @@ void EncGOP::xScaleToLostGrain( Picture& pic, const Slice& slice, SeiFgc& sei )
       signalBothCutoffs( cm );
     }
     const int n = cm.numIntensityIntervals;
-    // the picture's sums per interval: a block mean belongs to the first interval holding it
-    std::vector<LostGrainSums> sums( n );
-    for( const LostGrainSpectrum& s : spectra )
+    std::vector<Sums>   pooled( n );
+    std::vector<double> weight( n, 0.0 );
+    for( size_t layer = 0; layer < m_lostGrainLatest.size(); layer++ )
     {
+      const LostGrainPicture& latest = m_lostGrainLatest[ layer ];
+      if( latest.shotStartPoc != shotStartPoc || latest.spectra[ c ].empty() )
+      {
+        continue;
+      }
+      // the picture's sums per interval: a block mean belongs to the first interval holding it
+      std::vector<Sums> sums( n );
+      for( const LostGrainSpectrum& s : latest.spectra[ c ] )
+      {
+        for( int i = 0; i < n; i++ )
+        {
+          const SeiFgc::CompModelIntensityValues& iv = cm.intensityValues[ i ];
+          if( s.mean8 >= iv.intensityIntervalLowerBound && s.mean8 <= iv.intensityIntervalUpperBound )
+          {
+            for( int k = 0; k < N; k++ )
+            {
+              sums[ i ].orig[ k ] += s.orig[ k ];
+              sums[ i ].reco[ k ] += s.reco[ k ];
+            }
+            sums[ i ].blocks += s.blocks;
+            break;
+          }
+        }
+      }
+      const double w = m_lostGrainLayerWeight[ layer ];
       for( int i = 0; i < n; i++ )
       {
-        const SeiFgc::CompModelIntensityValues& iv = cm.intensityValues[ i ];
-        if( s.mean8 >= iv.intensityIntervalLowerBound && s.mean8 <= iv.intensityIntervalUpperBound )
+        if( sums[ i ].blocks > 0 )
         {
           for( int k = 0; k < N; k++ )
           {
-            sums[ i ].orig[ k ] += s.orig[ k ];
-            sums[ i ].reco[ k ] += s.reco[ k ];
+            pooled[ i ].orig[ k ] += w * sums[ i ].orig[ k ] / sums[ i ].blocks;
+            pooled[ i ].reco[ k ] += w * sums[ i ].reco[ k ] / sums[ i ].blocks;
           }
-          sums[ i ].blocks += s.blocks;
-          break;
+          pooled[ i ].blocks += sums[ i ].blocks;
+          weight[ i ]        += w;
         }
       }
     }
-    // pooled with the layer's previous pictures, then reduced to the fit's mean power per frequency group
+    // the weighted mean per block, scaled to all pooled blocks (FGAnalyzer::lostGrainPower divides by them), then reduced
+    // to the fit's mean power per frequency group
     std::vector<FGAnalyzer::LostGrainPower> power( n );
     for( int i = 0; i < n; i++ )
     {
-      const SeiFgc::CompModelIntensityValues& iv = cm.intensityValues[ i ];
-      const LostGrainKey key( c, iv.intensityIntervalLowerBound, iv.intensityIntervalUpperBound, slice.TLayer );
-      std::deque<LostGrainSums>& history = m_lostGrainHistory[ key ];
-      sums[ i ].poc = pic.poc;
-      history.push_back( sums[ i ] );
-      if( history.size() > LOST_GRAIN_POOL )
+      if( weight[ i ] > 0.0 )
       {
-        history.pop_front();
-      }
-      LostGrainSums pooled;
-      for( const LostGrainSums& h : history )
-      {
-        if( std::abs( pic.poc - h.poc ) > LOST_GRAIN_POOL_SPAN )
-        {
-          continue;
-        }
+        const double perWeight = pooled[ i ].blocks / weight[ i ];
         for( int k = 0; k < N; k++ )
         {
-          pooled.orig[ k ] += h.orig[ k ];
-          pooled.reco[ k ] += h.reco[ k ];
+          pooled[ i ].orig[ k ] *= perWeight;
+          pooled[ i ].reco[ k ] *= perWeight;
         }
-        pooled.blocks += h.blocks;
       }
-      power[ i ] = FGAnalyzer::lostGrainPower( pooled.orig, pooled.reco, pooled.blocks );
+      power[ i ] = FGAnalyzer::lostGrainPower( pooled[ i ].orig, pooled[ i ].reco, pooled[ i ].blocks );
     }
     const ComponentID compId   = ComponentID( c );
     const int         bitDepth = m_pcEncCfg->m_internalBitDepth[ toChannelType( compId ) ];
     if( arModel )
     {
-      xFitLostGrainAr( c, slice.TLayer, bitDepth, sei.log2ScaleFactor, power, cm );
+      xFitLostGrainAr( c, bitDepth, sei.log2ScaleFactor, numPics, power, state, cm );
     }
     else
     {
-      xFitLostGrain( c, slice.TLayer, bitDepth, c != COMP_Y && pic.chromaFormat == CHROMA_420, sei.log2ScaleFactor, power, cm );
+      xFitLostGrain( c, bitDepth, c != COMP_Y && chromaFormat == CHROMA_420, sei.log2ScaleFactor, numPics, power, state, cm );
     }
-    eraseOtherIntervals( m_lostGrainHistory, c, slice.TLayer, cm );
-    eraseOtherIntervals( m_lostGrainFitted, c, slice.TLayer, cm );
-  }
-  for( auto& spectra : pic.lostGrainSpectra )
-  {
-    spectra.clear();
-    spectra.shrink_to_fit();
+    eraseOtherIntervals( state.fitted, c, cm );
   }
 }
 
-// An interval needs this many pooled blocks to be fitted (xFitLostGrain).
-static constexpr int MIN_POOLED_BLOCKS = 32;
+// An interval needs this many pooled blocks to be fitted (xFitLostGrain), and this many for a fit with no value of
+// the interval to rise from to go above the analyzer's grain: from fewer, more grain lost than the source has is not
+// credible (a one-picture set after a scene cut fitted 125 from 32 blocks where the analyzer measured 86).
+static constexpr int MIN_POOLED_BLOCKS   = 32;
+static constexpr int MIN_FREE_FIT_BLOCKS = 256;
 
 // One shift (dh, dw) of every interval's cut-offs, the same for all intervals of the component (so the synthesis's limit on
 // different cut-off pairs still holds), chosen by the blocks-weighted sum of the intervals' FGAnalyzer::lostGrainFit costs.
@@ -3177,13 +3431,16 @@ static constexpr int MIN_POOLED_BLOCKS = 32;
 // 7 % of its U grain, and 10 % at 3-5, where it lost 44 %). Shifts are tried as 0, 1, -1, 2, -2, ... so that the smallest
 // wins a tie. Then per interval the scaling factor fitted at the shifted cut-offs, never more grain
 // power than FGAnalyzer::LOST_GRAIN_CAP_POWER times the analyzer's. An interval needs MIN_POOLED_BLOCKS pooled blocks
-// to be fitted. So that the synthesized grain does not pulse, per picture of a temporal layer the shift moves at most 1 and
-// the scaling factor rises at most max(1, s0 / 8) (s0 the analyzer's scaling factor) from its last value moved to the new
-// cut-offs at equal power; a lower fit is taken at once (a limit on the way down held the grain above the fit for many
-// pictures, see xFitLostGrainAr). A picture with nothing to fit keeps the shift, an interval without a fit keeps its last
-// grain power (at first the analyzer's).
-void EncGOP::xFitLostGrain( int c, unsigned layer, int bitDepth, bool chroma420, int log2ScaleFactor,
-                            const std::vector<FGAnalyzer::LostGrainPower>& power, SeiFgc::CompModel& cm )
+// to be fitted. So that the synthesized grain does not pulse, per fit (state: the last one) the shift moves at most 1 and
+// the scaling factor rises at most max(1, s0 / 8) per 8 of the numPics pictures the fit is for (s0 the analyzer's scaling
+// factor; the analyzer's level within 64 pictures from 0) from its last value (of the interval that overlaps it most)
+// moved to the new cut-offs at equal power; a lower fit is taken at once (a limit on the way down held the grain above
+// the fit for many pictures, see xFitLostGrainAr). With no last value the fit is free, but above the analyzer's grain
+// only from MIN_FREE_FIT_BLOCKS pooled blocks. A fit with nothing to fit keeps the shift, an interval without a fit keeps
+// its last grain power (at first the analyzer's).
+void EncGOP::xFitLostGrain( int c, int bitDepth, bool chroma420, int log2ScaleFactor, int numPics,
+                            const std::vector<FGAnalyzer::LostGrainPower>& power, LostGrainState& state,
+                            SeiFgc::CompModel& cm )
 {
   constexpr int MAX_SHIFT         = 12;
   // static: the lambdas below read them without a capture (MSVC C3493). The cut-offs' range, which
@@ -3270,39 +3527,42 @@ void EncGOP::xFitLostGrain( int c, unsigned layer, int bitDepth, bool chroma420,
       }
     }
   }
-  const auto layerKey  = std::make_pair( c, layer );
-  const auto lastShift = m_lostGrainShift.find( layerKey );
+  const auto lastShift = state.shift.find( c );
   int dh = bestH, dw = bestW;
-  if( lastShift != m_lostGrainShift.end() )
+  if( lastShift != state.shift.end() )
   {
     const int lastH = lastShift->second.first, lastW = lastShift->second.second;
     dh = bestCost < 0 ? lastH : Clip3( lastH - 1, lastH + 1, bestH );
     dw = bestCost < 0 ? lastW : Clip3( lastW - 1, lastW + 1, bestW );
   }
-  if( bestCost >= 0 )   // a picture with nothing to fit records no shift: the layer's first fit is then free, not 1 per picture from 0
+  if( bestCost >= 0 )   // a fit with nothing to fit records no shift: the first real fit is then free, not 1 per fit from 0
   {
-    m_lostGrainShift[ layerKey ] = std::make_pair( dh, dw );
+    state.shift[ c ] = std::make_pair( dh, dw );
   }
+  // the most the scaling factor may rise over the numPics pictures of the fit, per s0 / 8 (rounded up, at least 1)
+  auto riseLimit = [numPics]( int s ) { return std::max( 1, ( s * numPics + 63 ) / 64 ); };
   for( int i = 0; i < n; i++ )
   {
     SeiFgc::CompModelIntensityValues& iv = cm.intensityValues[ i ];
     const int h = cutoff( h0[ i ] + dh ), w = cutoff( w0[ i ] + dw );
     const int analyzerScale = FGAnalyzer::equalPowerScale( s0[ i ], chroma420, h0[ i ], w0[ i ], h, w );   // the analyzer's power
     const int cap           = FGAnalyzer::lostGrainCapScale( s0[ i ], chroma420, h0[ i ], w0[ i ], h, w );
-    const LostGrainKey key( c, iv.intensityIntervalLowerBound, iv.intensityIntervalUpperBound, layer );
+    const LostGrainKey key( c, iv.intensityIntervalLowerBound, iv.intensityIntervalUpperBound );
     // the interval's last value moved to the new cut-offs at equal power; before its first fit, the analyzer's grain, which
-    // is not recorded: the first fit is then free instead of starting max(1, s0 / 8) per picture down from the analyzer's
-    const auto last   = m_lostGrainFitted.find( key );
-    const bool fitted = last != m_lostGrainFitted.end();
+    // is not recorded: the first fit is then free (above the analyzer's only from MIN_FREE_FIT_BLOCKS blocks) instead of
+    // rising from the analyzer's by the limit per fit
+    const auto last   = mostOverlapping( state.fitted, c, iv.intensityIntervalLowerBound, iv.intensityIntervalUpperBound );
+    const bool fitted = last != state.fitted.end();
     const int  held   = fitted ? FGAnalyzer::equalPowerScale( last->second.scale, chroma420, last->second.h, last->second.w, h, w ) : analyzerScale;
     int  scale = held;
     const Fit* lostFit = power[ i ].blocks >= MIN_POOLED_BLOCKS ? &fitAt( i, h, w ) : nullptr;
     const bool fits    = lostFit && lostFit->cost >= 0;
     if( fits )
     {
-      const int fit  = lostFit->scale;
-      const int step = std::max( 1, s0[ i ] / 8 );
-      scale = fitted ? std::min( fit, held + step ) : fit;
+      const int fit = lostFit->scale;
+      scale = fitted                                       ? std::min( fit, held + riseLimit( s0[ i ] ) )
+              : power[ i ].blocks >= MIN_FREE_FIT_BLOCKS ? fit
+                                                           : std::min( fit, analyzerScale );
     }
     scale = std::min( scale, cap );
     iv.compModelValue[ 0 ] = scale;
@@ -3310,7 +3570,7 @@ void EncGOP::xFitLostGrain( int c, unsigned layer, int bitDepth, bool chroma420,
     iv.compModelValue[ 2 ] = w;
     if( fits || fitted )
     {
-      m_lostGrainFitted[ key ] = { h, w, scale };
+      state.fitted[ key ] = { h, w, scale };
     }
   }
 }
@@ -3321,14 +3581,16 @@ void EncGOP::xFitLostGrain( int c, unsigned layer, int bitDepth, bool chroma420,
 // 1.33), and every interval's scaling factor is fitted to the grain the coding lost (FGAnalyzer::lostGrainFitAr), at most
 // FGAnalyzer::LOST_GRAIN_CAP_POWER times the analyzer's grain power. Without it the whole analysed grain was synthesized
 // on top of the grain the coding kept. As in xFitLostGrain, an interval needs MIN_POOLED_BLOCKS pooled blocks to be
-// fitted and an interval without a fit keeps its last value (at first the analyzer's). A fit below the last value of the
-// interval and temporal layer is taken at once: a limit on the way down held the grain far above what the fit asked
-// for, and it did so for many pictures (gangster_chase: after one fit of 112 the fits fell to 84 and 48, the value only
-// to 105 and 97, and that picture had 1.96 times the source's finest band between neighbours at 1.0). On the way up the
-// scaling factor rises at most an eighth of its last value per picture of the layer (at least 1, at most s0 / 8), so
-// that the grain does not pulse; the price is that a value near 0 rises slowly.
-void EncGOP::xFitLostGrainAr( int c, unsigned layer, int bitDepth, int log2ScaleFactor,
-                              const std::vector<FGAnalyzer::LostGrainPower>& power, SeiFgc::CompModel& cm )
+// fitted, an interval without a fit keeps its last value (at first the analyzer's; the value of the interval that
+// overlaps it most), and a first fit goes above the analyzer's only from MIN_FREE_FIT_BLOCKS pooled blocks. A fit below
+// the interval's last value (state) is taken at once: a limit on the way down held the grain far above what the fit
+// asked for, and it did so for many pictures (gangster_chase: after one fit of 112 the fits fell to 84 and 48, the value
+// only to 105 and 97, and that picture had 1.96 times the source's finest band between neighbours at 1.0). On the way up the scaling factor
+// rises at most an eighth of its last value per 8 of the numPics pictures of the fit (at least 1, at most s0 / 8 per 8
+// pictures), so that the grain does not pulse; the price is that a value near 0 rises slowly.
+void EncGOP::xFitLostGrainAr( int c, int bitDepth, int log2ScaleFactor, int numPics,
+                              const std::vector<FGAnalyzer::LostGrainPower>& power, LostGrainState& state,
+                              SeiFgc::CompModel& cm )
 {
   if( cm.numIntensityIntervals == 0 )
   {
@@ -3338,43 +3600,46 @@ void EncGOP::xFitLostGrainAr( int c, unsigned layer, int bitDepth, int log2Scale
   const std::vector<int>& first = cm.intensityValues[ 0 ].compModelValue;
   std::vector<int> filter( first.begin() + 1, first.end() );
   filter.insert( filter.begin(), log2ScaleFactor );
-  if( m_arGrain[ c ].filter != filter )
+  ArGrainOfFilter& arGrain = state.arGrain[ c ];
+  if( arGrain.filter != filter )
   {
     const FGAnalyzer::ArGrain newGrain = FGAnalyzer::arGrain( first, log2ScaleFactor, bitDepth, c == COMP_Y );
-    // the scaling factors last written are in units of the old filter's grain: keep their grain level, so that a new
+    // the scaling factors last fitted are in units of the old filter's grain: keep their grain level, so that a new
     // analysis does not make the grain jump
-    for( auto& fitted : m_lostGrainFitted )
+    for( auto& fitted : state.fitted )
     {
-      if( std::get<0>( fitted.first ) == c && !m_arGrain[ c ].filter.empty() && newGrain.stddevPerScale > 0.0 )
+      if( std::get<0>( fitted.first ) == c && !arGrain.filter.empty() && newGrain.stddevPerScale > 0.0 )
       {
-        fitted.second.scale = (int) std::lround( fitted.second.scale * m_arGrain[ c ].grain.stddevPerScale / newGrain.stddevPerScale );
+        fitted.second.scale = (int) std::lround( fitted.second.scale * arGrain.grain.stddevPerScale / newGrain.stddevPerScale );
       }
     }
-    m_arGrain[ c ].grain  = newGrain;
-    m_arGrain[ c ].filter = filter;
+    arGrain.grain  = newGrain;
+    arGrain.filter = filter;
   }
-  const FGAnalyzer::ArGrain& grain = m_arGrain[ c ].grain;
+  const FGAnalyzer::ArGrain& grain = arGrain.grain;
 
   for( int i = 0; i < cm.numIntensityIntervals; i++ )
   {
     SeiFgc::CompModelIntensityValues& iv = cm.intensityValues[ i ];
     const int s0 = iv.compModelValue[ 0 ];   // the analyzer's
-    const LostGrainKey key( c, iv.intensityIntervalLowerBound, iv.intensityIntervalUpperBound, layer );
-    const auto last   = m_lostGrainFitted.find( key );
-    const bool fitted = last != m_lostGrainFitted.end();
+    const LostGrainKey key( c, iv.intensityIntervalLowerBound, iv.intensityIntervalUpperBound );
+    const auto last   = mostOverlapping( state.fitted, c, iv.intensityIntervalLowerBound, iv.intensityIntervalUpperBound );
+    const bool fitted = last != state.fitted.end();
     int  scale = fitted ? last->second.scale : s0;
     int  fit;
     const bool fits = power[ i ].blocks >= MIN_POOLED_BLOCKS && FGAnalyzer::lostGrainFitAr( power[ i ], grain, s0, fit ) >= 0;
     if( fits )
     {
-      const int step = std::max( 1, std::min( s0, scale ) / 8 );
-      scale = fitted ? std::min( fit, scale + step ) : fit;   // the first fit is free
+      const int step = std::max( 1, ( std::min( s0, scale ) * numPics + 63 ) / 64 );
+      scale = fitted                                       ? std::min( fit, scale + step )
+              : power[ i ].blocks >= MIN_FREE_FIT_BLOCKS ? fit   // the first fit is free
+                                                           : std::min( fit, s0 );
     }
     scale = std::min( scale, FGAnalyzer::lostGrainCapScaleAr( s0 ) );
     iv.compModelValue[ 0 ] = scale;
     if( fits || fitted )
     {
-      m_lostGrainFitted[ key ] = { 0, 0, scale };
+      state.fitted[ key ] = { 0, 0, scale };
     }
   }
 }
@@ -3437,11 +3702,12 @@ void EncGOP::xWriteLeadingSEIs( Picture& pic, AccessUnitList& accessUnit )
     }
 
     SeiFgc sei = xFilmGrainSei( xFilmGrainParametersAt( slice->poc ), pic.chromaFormat );
-    // With the improved analysis (--fga 2 and 3), every picture's message is scaled to the grain its coding lost.
+    // With the improved analysis (--fga 2 and 3), the messages are fitted to the grain the coding lost, one per
+    // parameter set (xLostGrainSei).
     const bool scaled = xFitsLostGrain();
     if( scaled )
     {
-      xScaleToLostGrain( pic, *slice, sei );
+      xKeepLostGrainSpectra( pic, *slice );
     }
     if( xFilmGrainSeiNeeded( *slice, sei, pic.chromaFormat, scaled ) )
     {
