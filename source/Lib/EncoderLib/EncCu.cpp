@@ -2774,7 +2774,7 @@ void EncCu::xCheckRDCostUnifiedMerge( CodingStructure *&tempCS, CodingStructure 
     const bool     isBIM       = m_pcEncCfg->m_RCNumPasses != 2 && m_pcEncCfg->hasBlockQpOffsets() && !pic->m_picShared->m_ctuBimQpOffset.empty();
     const uint32_t rsAddr      = getCtuAddr( partitioner.currQgPos, *pic->cs->pcv );
     const int      pumpReducQP = BitAllocation::getCtuPumpingReducingQP( &slice, tempCS->getOrgBuf( COMP_Y ), m_uiSadBestForQPA, *m_globalCtuQpVector, rsAddr,
-                                                                         m_pcEncCfg->m_QP, isBIM );
+                                                                         m_pcEncCfg->m_configuredQP, isBIM );
 
     if( pumpReducQP != 0 ) // subtract QP offset, reduces Intra-period pumping or overcoding
     {
