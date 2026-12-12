@@ -131,10 +131,15 @@ int main() { return 0; }")
   endif()
 endfunction()
 
-# Check if the compiler supports the AArch64 SVE and SVE2 extensions, and set
+# Check if the compiler supports the AArch64 I8MM, SVE, and SVE2 extensions, and set
 # variables for flags used to enable them to avoid duplication.
-function( set_if_compiler_supports_arm_extensions output_flag_sve output_flag_sve2 )
+function( set_if_compiler_supports_arm_extensions output_flag_i8mm output_flag_sve output_flag_sve2 )
   if( NOT MSVC )
+    # I8MM is an optional feature from Armv8.2-A, mandatory from Armv8.6-A.
+    set( _flag_i8mm "-march=armv8.2-a+i8mm" )
+    set_if_compiler_supports_flag( _i8mm_supported "${_flag_i8mm}" )
+    set( ${output_flag_i8mm} "${_i8mm_supported}" PARENT_SCOPE )
+
     # SVE is an optional feature from Armv8.2-A.
     set( _flag_sve "-march=armv8.2-a+sve" )
     _set_if_compiler_supports_sve_flag( _sve_supported "${_flag_sve}" )

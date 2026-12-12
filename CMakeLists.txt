@@ -33,8 +33,8 @@ if( VVENC_TARGET_ARCH MATCHES "ARM\|AARCH64" )
     set( CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-lax-vector-conversions" )
   endif()
 
-  # Check if SVE/SVE2 flags are supported by the compiler.
-  set_if_compiler_supports_arm_extensions( FLAG_sve FLAG_sve2 )
+  # Check if I8MM/SVE/SVE2 flags are supported by the compiler.
+  set_if_compiler_supports_arm_extensions( FLAG_i8mm FLAG_sve FLAG_sve2 )
 endif()
 
 if( VVENC_TARGET_ARCH MATCHES "LOONGARCH64" )
@@ -48,6 +48,7 @@ endif()
 # We enable x86 intrinsics for all target architectures, because they are implemented through SIMD-everywhere on non-x86.
 set( VVENC_ENABLE_X86_SIMD TRUE                      CACHE BOOL "Enable x86 intrinsics" )
 set( VVENC_ENABLE_ARM_SIMD ${VVENC_ARM_SIMD_DEFAULT} CACHE BOOL "Enable Arm Neon intrinsics" )
+set( VVENC_ENABLE_ARM_SIMD_I8MM ${FLAG_i8mm}         CACHE BOOL "Enable Arm I8MM intrinsics" )
 set( VVENC_ENABLE_ARM_SIMD_SVE ${FLAG_sve}           CACHE BOOL "Enable Arm SVE intrinsics" )
 set( VVENC_ENABLE_ARM_SIMD_SVE2 ${FLAG_sve2}         CACHE BOOL "Enable Arm SVE2 intrinsics" )
 set( VVENC_ENABLE_LOONGARCH64_SIMD_LSX ${VVENC_LOONGARCH64_SIMD_DEFAULT} CACHE BOOL "Enable LoongArch64 LSX intrinsics" )
@@ -108,9 +109,22 @@ if( VVENC_TARGET_ARCH STREQUAL "AARCH64" )
     message( STATUS "AArch64 Neon intrinsics disabled" )
   endif()
 
+  if( VVENC_ENABLE_ARM_SIMD_I8MM )
+    # If Neon is disabled or I8MM is not supported, make sure that I8MM is disabled.
+    if ( NOT VVENC_ENABLE_ARM_SIMD OR NOT FLAG_i8mm )
+      message( STATUS "Disabling AArch64 I8MM/SVE/SVE2 intrinsics" )
+      set( VVENC_ENABLE_ARM_SIMD_I8MM FALSE )
+    else()
+      message( STATUS "AArch64 I8MM intrinsics enabled" )
+      add_compile_definitions( TARGET_SIMD_ARM_I8MM=1 )
+    endif()
+  else()
+    message( STATUS "AArch64 I8MM intrinsics disabled" )
+  endif()
+
   if( VVENC_ENABLE_ARM_SIMD_SVE )
-    # If Neon is disabled or SVE is not supported, make sure that SVE is disabled.
-    if ( NOT VVENC_ENABLE_ARM_SIMD OR NOT FLAG_sve )
+    # If I8MM is disabled or SVE is not supported, make sure that SVE is disabled.
+    if ( NOT VVENC_ENABLE_ARM_SIMD_I8MM OR NOT FLAG_sve )
       message( STATUS "Disabling AArch64 SVE/SVE2 intrinsics" )
       set( VVENC_ENABLE_ARM_SIMD_SVE FALSE )
     else()
@@ -167,7 +181,7 @@ if( VVENC_TARGET_ARCH STREQUAL "LOONGARCH64" )
   endif()
 endif()
 
-if( VVENC_ENABLE_ARM_SIMD_SVE )
+if( VVENC_ENABLE_ARM_SIMD_I8MM )
   include (CheckSymbolExists)
 
   check_symbol_exists(elf_aux_info "sys/auxv.h" HAVE_AUXV_ELF_AUX_INFO)

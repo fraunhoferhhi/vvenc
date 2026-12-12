@@ -56,7 +56,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <windows.h>
 #endif
 
-#if TARGET_SIMD_ARM_SVE
+#if TARGET_SIMD_ARM_I8MM
 #if defined( __linux__ ) || HAVE_ELF_AUX_INFO
 #include <sys/auxv.h>  // getauxval / elf_aux_info
 #endif
@@ -71,6 +71,9 @@ const static std::vector<std::pair<ARM_VEXT, std::string>> vext_names{
   { UNDEFINED, ""       },
   { SCALAR,    "SCALAR" },
   { NEON,      "NEON"   },
+#if TARGET_SIMD_ARM_I8MM
+  { I8MM,      "I8MM"   },
+#endif
 #if TARGET_SIMD_ARM_SVE
   { SVE,       "SVE"    },
 #endif
@@ -115,6 +118,7 @@ ARM_VEXT string_to_arm_vext( const std::string& ext_name )
 // hwcap values are not defined should not prevent features from being enabled.
 #define AARCH64_HWCAP_SVE ( 1 << 22 )
 #define AARCH64_HWCAP2_SVE2 ( 1 << 1 )
+#define AARCH64_HWCAP2_I8MM ( 1 << 13 )
 
 static ARM_VEXT _get_arm_extensions()
 {
@@ -130,7 +134,7 @@ static ARM_VEXT _get_arm_extensions()
   unsigned long hwcap = getauxval( AT_HWCAP );
 #endif
 #endif
-#if TARGET_SIMD_ARM_SVE2
+#if TARGET_SIMD_ARM_I8MM
 #if HAVE_ELF_AUX_INFO
   unsigned long hwcap2;
   if ( elf_aux_info( AT_HWCAP2, &hwcap2, sizeof(hwcap2) ) != 0 )
@@ -140,14 +144,20 @@ static ARM_VEXT _get_arm_extensions()
 #endif
 #endif
 
-#if TARGET_SIMD_ARM_SVE
-  if( hwcap & AARCH64_HWCAP_SVE )
+#if TARGET_SIMD_ARM_I8MM
+  if( hwcap2 & AARCH64_HWCAP2_I8MM )
   {
-    ext = SVE;
-#if TARGET_SIMD_ARM_SVE2
-    if( hwcap2 & AARCH64_HWCAP2_SVE2 )
+    ext = I8MM;
+#if TARGET_SIMD_ARM_SVE
+    if( hwcap & AARCH64_HWCAP_SVE )
     {
-      ext = SVE2;
+      ext = SVE;
+#if TARGET_SIMD_ARM_SVE2
+      if( hwcap2 & AARCH64_HWCAP2_SVE2 )
+      {
+        ext = SVE2;
+      }
+#endif
     }
 #endif
   }
@@ -162,6 +172,14 @@ static ARM_VEXT _get_arm_extensions()
 {
   // We assume Neon is always supported for relevant Apple Silicon processors.
   // The SVE and SVE2 features are not available at time of writing.
+#if TARGET_SIMD_ARM_I8MM
+  int i8mm = 0;
+  size_t len = sizeof( i8mm );
+  if( sysctlbyname( "hw.optional.arm.FEAT_I8MM", &i8mm, &len, nullptr, 0 ) == 0 && i8mm != 0 )
+  {
+    return I8MM;
+  }
+#endif
   return NEON;
 }
 
@@ -172,8 +190,15 @@ static ARM_VEXT _get_arm_extensions()
   // We assume Neon is always supported for relevant Arm processors.
   ARM_VEXT ext = NEON;
 
+#if TARGET_SIMD_ARM_I8MM && defined( PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE )
+  if( IsProcessorFeaturePresent( PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE ) )
+  {
+    ext = I8MM;
+  }
+#endif
+
 #if TARGET_SIMD_ARM_SVE && defined( PF_ARM_SVE_INSTRUCTIONS_AVAILABLE )
-  if( IsProcessorFeaturePresent( PF_ARM_SVE_INSTRUCTIONS_AVAILABLE ) )
+  if( ext >= I8MM && IsProcessorFeaturePresent( PF_ARM_SVE_INSTRUCTIONS_AVAILABLE ) )
   {
     ext = SVE;
   }

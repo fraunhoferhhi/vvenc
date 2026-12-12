@@ -756,6 +756,7 @@ typedef enum
   UNDEFINED = -1,
   SCALAR    = 0,
   NEON,
+  I8MM,
   SVE,
   SVE2,
 } ARM_VEXT;
