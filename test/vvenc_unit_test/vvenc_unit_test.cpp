@@ -4558,6 +4558,76 @@ static bool check_RasterFourSads( RdCost& reference, RdCost& optimized )
   return true;
 }
 
+static bool check_HAD2SAD( RdCost& ref, RdCost& opt )
+{
+  constexpr int sizes[] = { 4, 8, 16, 32, 64, 128 };
+  const auto reference = ref.m_afpDistortFunc[0][DF_HAD_2SAD];
+  const auto combined  = opt.m_afpDistortFunc[0][DF_HAD_2SAD];
+  alignas( 32 ) std::array<Pel, MAX_CU_SIZE * MAX_CU_SIZE> org{};
+  alignas( 32 ) std::array<Pel, MAX_CU_SIZE * MAX_CU_SIZE> cur{};
+  for( const int width : sizes )
+  {
+    for( const int height : sizes )
+    {
+      for( const int bitDepth : { 8, 10 } )
+      {
+        const int maxSample = ( 1 << bitDepth ) - 1;
+        InputGenerator<Pel> samples{ static_cast<unsigned>( bitDepth ), false };
+        for( int pattern = 0; pattern < 5; ++pattern )
+        {
+          for( int y = 0; y < height; ++y )
+          {
+            for( int x = 0; x < width; ++x )
+            {
+              Pel orgSample = samples();
+              Pel curSample = samples();
+              if( pattern == 0 )
+              {
+                curSample = orgSample;
+              }
+              else if( pattern == 1 )
+              {
+                orgSample = static_cast<Pel>( maxSample );
+                curSample = 0;
+              }
+              else if( pattern == 2 )
+              {
+                orgSample = 0;
+                curSample = static_cast<Pel>( maxSample );
+              }
+              else if( pattern == 3 )
+              {
+                curSample = orgSample;
+                if( x == width / 2 && y == height / 2 )
+                {
+                  orgSample = static_cast<Pel>( maxSample );
+                  curSample = 0;
+                }
+              }
+              org[y * width + x] = orgSample;
+              cur[y * width + x] = curSample;
+            }
+          }
+          DistParam params;
+          params.org      = CPelBuf( org.data(), width, width, height );
+          params.cur      = CPelBuf( cur.data(), width, width, height );
+          params.bitDepth = bitDepth;
+          params.subShift = 0;
+          const Distortion expected = reference( params );
+          const Distortion actual   = combined( params );
+          if( actual != expected )
+          {
+            std::fprintf( stderr, "HAD_2SAD %dx%d bd=%d pattern=%d: %llu vs %llu\n", width, height, bitDepth, pattern,
+                          static_cast<unsigned long long>( actual ), static_cast<unsigned long long>( expected ) );
+            return false;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
 static bool test_RdCost()
 {
   RdCost ref;
@@ -4569,6 +4639,7 @@ static bool test_RdCost()
   bool passed = true;
   passed = check_bvBitsLineIBC( &ref, &opt, 10 * num_cases ) && passed;
   passed = check_RasterFourSads( ref, opt ) && passed;
+  passed = check_HAD2SAD( ref, opt ) && passed;
   std::array<int, 8> widths = { 1, 2, 4, 8, 16, 32, 64, 128 };
   std::array<int, 7> heights = { 2, 4, 8, 16, 32, 64, 128 };
 
