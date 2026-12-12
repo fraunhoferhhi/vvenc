@@ -56,6 +56,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <vector>
 #include <algorithm>
 #include <list>
+#include <map>
 #include <fstream>
 
 namespace vvenc {
@@ -66,11 +67,11 @@ namespace vvenc {
     TRCPassStats( const int _poc, const int _qp, const double _lambda, const uint16_t _visActY,
                   const uint32_t _numBits, const double _psnrY, const bool _isIntra, const int _tempLayer,
                   const bool _isStartOfIntra, const bool _isStartOfGop, const int _gopNum, const SceneType _scType,
-                  int _spVisAct, const uint16_t _motionEstError, const uint8_t _minNoiseLevels[ QPA_MAX_NOISE_LEVELS ] ) :
+                  int _spVisAct, const uint16_t _motionEstError, const uint8_t _minNoiseLevels[ QPA_MAX_NOISE_LEVELS ], const int _sceneCut ) :
                   poc( _poc ), qp( _qp ), lambda( _lambda ), visActY( _visActY ),
                   numBits( _numBits ), psnrY( _psnrY ), isIntra( _isIntra ), tempLayer( _tempLayer ),
                   isStartOfIntra( _isStartOfIntra ), isStartOfGop( _isStartOfGop ), gopNum( _gopNum ), scType( _scType ),
-                  spVisAct(_spVisAct), motionEstError( _motionEstError ),
+                  spVisAct(_spVisAct), motionEstError( _motionEstError ), sceneCut( _sceneCut ),
                   isNewScene( false ), refreshParameters( false ), frameInGopRatio( -1.0 ), targetBits( 0 ), addedToList( false )
                   {
                     std::memcpy( minNoiseLevels, _minNoiseLevels, sizeof( minNoiseLevels ) );
@@ -91,6 +92,7 @@ namespace vvenc {
     int       spVisAct                                { 0 };
     uint16_t  motionEstError                          { 0 };
     uint8_t   minNoiseLevels[ QPA_MAX_NOISE_LEVELS ]  {};
+    int       sceneCut                                { 0 };   // adaptive intra refresh: 0 none, 1 a scene starts, 2 and a GOP, 3 and an intra period
     bool      isNewScene                              { false };
     bool      refreshParameters                       { false };
     double    frameInGopRatio                         { 0.0 };
@@ -171,7 +173,7 @@ namespace vvenc {
     void addRCPassStats( const int poc, const int qp, const double lambda, const uint16_t visActY,
                          const uint32_t numBits, const double psnrY, const bool isIntra, const uint32_t tempLayer,
                          const bool isStartOfIntra, const bool isStartOfGop, const int gopNum, const SceneType scType,
-                         int spVisAct, const uint16_t motEstError, const uint8_t minNoiseLevels[QPA_MAX_NOISE_LEVELS] );
+                         int spVisAct, const uint16_t motEstError, const uint8_t minNoiseLevels[QPA_MAX_NOISE_LEVELS], const int sceneCut );
     void setRCRateSavingState( const int maxRate );
     void processFirstPassData( const bool flush, const int poc = -1 );
     void updateAfterPicEncRC( const Picture* pic );
@@ -179,6 +181,7 @@ namespace vvenc {
 
     std::list<std::shared_ptr<EncRCPic>>& getPicList() { return m_listRCPictures; }
     std::list<TRCPassStats>& getFirstPassStats() { return m_listRCFirstPassStats; }
+    std::map<int, int>       getFirstPassSceneCuts() const;
     std::vector<uint8_t>*    getIntraPQPAStats() { return &m_listRCIntraPQPAStats; }
     int                      getIntraPQPAIndex( const int poc ) const;
     const uint8_t*           getMinNoiseLevels() { return m_minNoiseLevels; }

@@ -243,9 +243,12 @@ void EncLib::initPass( int pass, const char* statsFName )
   // pre processing
   m_preProcess = new PreProcess( msg );
   m_preProcess->initStage( m_encCfg, 1, -m_encCfg.m_leadFrames, true, true, false );
-  m_preProcess->init( m_encCfg, m_rateCtrl->rcIsFinalPass );
+  // the final pass of a two-pass encode codes the GOP structure of the first pass's scene cuts (adaptive intra refresh)
+  const bool               replayCuts = m_rateCtrl->rcIsFinalPass && m_encCfg.m_RCNumPasses > 1;
+  const std::map<int, int> cuts       = replayCuts ? m_rateCtrl->getFirstPassSceneCuts() : std::map<int, int>();
+  m_preProcess->init( m_encCfg, m_rateCtrl->rcIsFinalPass, m_threadPool, replayCuts ? &cuts : nullptr );
   m_encStages.push_back( m_preProcess );
-  m_maxNumPicShared += 1;
+  m_maxNumPicShared += 1 + m_preProcess->lookahead();   // the pictures held ahead of the GOP structure
 
   // MCTF
   if( m_encCfg.m_vvencMCTF.MCTF || m_encCfg.m_usePerceptQPA )
