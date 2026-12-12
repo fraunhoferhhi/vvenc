@@ -232,10 +232,11 @@ private:
   bool                      m_fgcCompSignalled[ MAX_NUM_COMP ] = { false, false, false };   ///< components present in a parameter set so far
   // The latest access units written in the current coded layer video sequence (more than two GOPs), with the film
   // grain characteristics in effect for each, and whether a RASL picture carried a film grain SEI since the last other
-  // picture; to decide where the SEI is needed.
+  // picture, and the last film grain SEI written (in coding order); to decide where the SEI is needed.
   static constexpr size_t   FGC_SEI_HISTORY = 160;
   std::map<int, SeiFgc>     m_fgcWritten;
   bool                      m_fgcRaslSeiPending = false;
+  SeiFgc                    m_fgcLastSei;
   // The film grain SEI fitted to the grain the coding lost (xScaleToLostGrain): per component, intensity interval and
   // temporal layer, the interval's summed spectra of the latest LOST_GRAIN_POOL pictures of that layer and the last
   // cut-offs and scaling factor written; per component and temporal layer, the last cut-off shift. Cleared at every

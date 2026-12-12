@@ -2942,6 +2942,10 @@ SeiFgc EncGOP::xFilmGrainSei( const FilmGrainParam& param, ChromaFormat chromaFo
 // layer video sequence (the leading pictures of an IDR, of which the first in output order is not known in coding
 // order). Decoding from a CRA, vvdec skips its RASL pictures but applies their messages to the next decoded picture, so
 // the first picture after RASL pictures with a message gets one as well.
+// Some decoders (FFmpeg) instead apply a message to the pictures that follow it in decoding order, RASL pictures
+// included, so a picture also needs it when the last message written signals other parameters. A picture without a
+// message then has the parameters of that last message as well as of the picture before it in output order, which both
+// kinds of decoder give it.
 // The parameters of the picture before are those of its parameter set, also when it isn't written yet. A message fitted
 // to the grain the coding lost (scaled, --fga 2 and 3) is known only when its picture is written: it is compared with
 // the message in effect for the picture before, and sent when that picture isn't written yet.
@@ -2971,7 +2975,13 @@ bool EncGOP::xFilmGrainSeiNeeded( const Slice& slice, const SeiFgc& sei, ChromaF
 #endif
     changed = !sameFilmGrainCharacteristics( beforeSei, sei );
   }
-  const bool needed       = !sei.fgcPersistenceFlag || randomAccess || firstWritten || afterRasl || changed;
+  // the first picture written always gets a message (firstWritten), which sets m_fgcLastSei before it is read
+  const bool needed       = !sei.fgcPersistenceFlag || randomAccess || firstWritten || afterRasl || changed
+                            || !sameFilmGrainCharacteristics( m_fgcLastSei, sei );
+  if( needed )
+  {
+    m_fgcLastSei = sei;
+  }
 
   // in effect for this picture: its own message, or the same characteristics as the picture before
   m_fgcWritten[ slice.poc ] = sei;
