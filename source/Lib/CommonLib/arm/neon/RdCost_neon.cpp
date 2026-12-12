@@ -2266,6 +2266,54 @@ Distortion xGetSSE_NxN_neon( const DistParam& rcDtParam )
   return Distortion( horizontal_add_long_u32x4( vreinterpretq_u32_s32( lanes ) ) ) >> shift;
 }
 
+static inline int16x8_t halfPelRow_neon( int16x8_t a, int16x8_t b, int16x8_t c, int16x8_t d, int16x8_t maxValue )
+{
+  // The four taps are -4, 36, 36, -4. Divide the numerator and rounding by four.
+  // On clipped input of up to 10 bits the new numerator is in [-2046, 18414].
+  const int16x8_t outer = vaddq_s16( a, d );
+  const int16x8_t inner = vaddq_s16( b, c );
+  const int16x8_t scaled = vmlaq_n_s16( inner, inner, 8 );
+  const int16x8_t rounded = vrshrq_n_s16( vsubq_s16( scaled, outer ), 4 );
+  return vminq_s16( vmaxq_s16( rounded, vdupq_n_s16( 0 ) ), maxValue );
+}
+
+static void verticalHalfPelHad8x8_neon( const DistParam& params, const Pel* ref, int refStride, Pel* dst, int dstStride,
+                                        Distortion* costs )
+{
+  CHECKD( params.applyWeight, "Weighted prediction is not supported!" );
+  CHECKD( params.subShift != 0, "Subsampling is not supported!" );
+  CHECKD( params.compID != COMP_Y, "Only luma is supported!" );
+  CHECKD( params.org.width != 8 || params.org.height != 8, "Only 8x8 blocks are supported!" );
+  CHECKD( params.bitDepth != 8 && params.bitDepth != 10, "Only 8-bit and 10-bit are supported!" );
+
+  // The negative half-pel position starts one row before ref and the first tap starts one row earlier.
+  const Pel* src = ref - 2 * refStride;
+  const int16x8_t maxValue = vdupq_n_s16( static_cast<int16_t>( ( 1 << params.bitDepth ) - 1 ) );
+  int16x8_t a = vld1q_s16( src + 0 * refStride );
+  int16x8_t b = vld1q_s16( src + 1 * refStride );
+  int16x8_t c = vld1q_s16( src + 2 * refStride );
+  int16x8_t d = vld1q_s16( src + 3 * refStride );
+  int16x8_t previous = halfPelRow_neon( a, b, c, d, maxValue );
+  vst1q_s16( dst, previous );
+  int16x8_t upper[8];
+  int16x8_t lower[8];
+  for( int y = 0; y < 8; ++y )
+  {
+    a = b;
+    b = c;
+    c = d;
+    d = vld1q_s16( src + ( y + 4 ) * refStride );
+    const int16x8_t current = halfPelRow_neon( a, b, c, d, maxValue );
+    vst1q_s16( dst + ( y + 1 ) * dstStride, current );
+    const int16x8_t org = vld1q_s16( params.org.buf + y * params.org.stride );
+    upper[y] = vsubq_s16( org, previous );
+    lower[y] = vsubq_s16( org, current );
+    previous = current;
+  }
+  costs[0] = calcHAD8x8FromDiff_neon( upper );
+  costs[1] = calcHAD8x8FromDiff_neon( lower );
+}
+
 template<>
 void RdCost::_initRdCostARM<NEON>()
 {
@@ -2274,6 +2322,7 @@ void RdCost::_initRdCostARM<NEON>()
 
   m_afpDistortFunc[0][DF_HAD_2SAD ] = xGetHAD2SADs_neon;
   m_bvBitsLineIBC = bvBitsLine_neon;
+  m_verticalHalfPelHad8x8 = verticalHalfPelHad8x8_neon;
 
   m_afpDistortFunc[0][DF_HAD] = xGetHADs_generic_neon<false>;
   m_afpDistortFunc[0][DF_HAD2] = xGetHADs_neon<2>;

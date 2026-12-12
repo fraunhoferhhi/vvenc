@@ -75,6 +75,8 @@ typedef Distortion( *FpDistFunc   )( const DistParam& );
 typedef void      ( *FpDistFuncX5 )( const DistParam&, Distortion*, bool );
 // The SADs of four reference positions. A result above maximumDistortionForEarlyExit may be a partial sum.
 typedef void      ( *FpSadFourPositions )( const DistParam&, const Pel* const*, Distortion* );
+// Vertical 4-tap half-pel filtering and paired 8x8 Hadamard costs for the two vertical half-pel positions.
+typedef void      ( *FpVerticalHalfPelHad8x8 )( const DistParam&, const Pel*, int, Pel*, int, Distortion* );
 
 // ====================================================================================================================
 // Class definition
@@ -127,6 +129,7 @@ public:
   FpDistFunc              m_afpDistortFunc[2][DF_TOTAL_FUNCTIONS]; // [eDFunc]
   FpDistFuncX5            m_afpDistortFuncX5[2]; // [eDFunc]
   FpSadFourPositions      m_afpSadFourPositions[8] = {}; // [log2 of the width], SAD at bit depths up to 10 without weights
+  FpVerticalHalfPelHad8x8 m_verticalHalfPelHad8x8  = nullptr;
 
 private:
   vvencCostMode           m_costMode;
