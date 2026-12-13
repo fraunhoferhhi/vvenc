@@ -151,14 +151,6 @@ private:
 
   NoMallocThreadPool*       m_threadPool;
   std::mutex                m_gopEncMutex;
-#if IFP_AUDIT_TRAIL
-  struct FrameParallelEvent { bool start; int poc; size_t active; };
-  std::vector<FrameParallelEvent> m_frameParallelEvents;
-  int                       m_frameParallelPass = 0;
-  bool                      m_frameParallelSummaryPrinted = false;
-  bool                      m_passGeometryPrinted = false;
-  int                       m_gopReadAheadPeak = 0;
-#endif
   std::condition_variable   m_gopEncCond;
   // pictures finished so far and the count waitForFreeEncoders last returned on (both guarded by m_gopEncMutex)
   uint64_t                  m_numPicsFinished       = 0;
@@ -286,7 +278,6 @@ public:
 
   void init               ( const VVEncCfg& encCfg, const GOPCfg* gopCfg, RateCtrl& rateCtrl, NoMallocThreadPool* threadPool, bool isPreAnalysis );
   void printOutSummary    ( const bool printMSEBasedSNR, const bool printSequenceMSE, const bool printHexPsnr );
-  void printFrameParallelism();
   void getParameterSets   ( AccessUnitList& accessUnit );
 
 protected:
@@ -308,10 +299,6 @@ private:
   bool xFetchOnEveryPass              ( bool lockStepMode ) const;
   void xStartPictures                 ( bool lockStepMode, bool fetchOnEveryPass, int maxStarts );   // maxStarts 0: no limit
   void xEncodePicture                 ( Picture* pic, EncPicture* picEncoder );
-#if IFP_AUDIT_TRAIL
-  void xPrintFrameParallelEvents      ();
-  bool xPrintPassGeometry             ( const char* stage );
-#endif
   void xOutputRecYuv                  ( const PicList& picList );
   void xReleasePictures               ( const PicList& picList, PicList& freeList );
   bool xFgaReadsSource                ( const Picture& pic ) const;

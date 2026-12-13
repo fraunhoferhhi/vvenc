@@ -2271,8 +2271,8 @@ static bool checkCfgParameter( vvenc_config *c )
     vvenc_confirmParameter(c, c->m_traceFile[0] != '\0' && c->m_maxParallelFrames > 1 && c->m_numThreads > 1, "Tracing and frame parallel encoding not supported" );
 #endif
     vvenc_confirmParameter(c, c->m_maxParallelFrames > c->m_GOPSize && c->m_GOPSize != 1, "Max parallel frames should be less then GOP size" );
-    // IFP with several tile rows (and ALF temporal prediction) is supported; the restrictions that remain are checked
-    // after the partition is normalized, see the m_ifp && ( numSlicesInPic > 1 || numTileRows > 1 ) block below.
+    // Restrictions that depend on the normalized partition are checked in the
+    // m_ifp && ( numSlicesInPic > 1 || numTileRows > 1 ) block below.
     vvenc_confirmParameter(c, c->m_ifpLines < 0, "IFPLines must be >= 0" );
     vvenc_confirmParameter(c, c->m_ifp && c->m_ifpLines == 0, "IFP requires IFPLines=[-1 or >0]" );
   }
@@ -2381,11 +2381,9 @@ static bool checkCfgParameter( vvenc_config *c )
   {
     vvenc_confirmParameter(c, c->m_maxParallelFrames <= 1, "Multi-slice IFP requires MaxParallelFrames > 1" );
     vvenc_confirmParameter(c, c->m_numParallelGOPs != 0, "Multi-slice IFP does not support GOP read-ahead" );
-    // ALF temporal prediction is allowed with IFP now (it was auto-disabled before), also with several slices: the
-    // reference APS is global, and EncPicture::finalizeReference aligns the per-slice ALF parameters before the
-    // picture is published as a reference.
-    // Rate control and look-ahead are allowed here; keeping the result reproducible across worker counts is the
-    // IFP_RC_DETERMINISTIC build option's job, and an off build says so in its config echo.
+    // ALF temporal prediction works with IFP: the reference APS is global, and EncPicture::finalizeReference
+    // aligns the per-slice ALF parameters before the picture is published as a reference. Rate control and
+    // look-ahead are allowed as well; IFP_RC_DETERMINISTIC keeps their result reproducible across worker counts.
     if( c->m_numTileRows > 1 && ( c->m_alf || c->m_ccalf ) )
     {
       // ALF statistics and reconstruction are synchronized per CTU row, so an ALF unit must not span tile rows

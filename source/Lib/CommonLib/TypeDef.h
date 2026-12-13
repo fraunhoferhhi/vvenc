@@ -75,10 +75,6 @@ namespace vvenc {
 
 #define TILES_IFP_2PRC_HOTFIX                             1 // Fix tiles and IFP with 2pRC operation, TODO: add proper fix, this is more of a dirty hotfix
 
-#ifndef IFP_AUDIT_TRAIL
-#define IFP_AUDIT_TRAIL                                   0 // Enables the read-only IFP row/ALF audit and the per pass geometry witness; build with -DIFP_AUDIT_TRAIL=1 to turn it on. Off in production builds, it only adds per CTU bookkeeping and log lines.
-#endif
-
 // ====================================================================================================================
 // General settings
 // ====================================================================================================================

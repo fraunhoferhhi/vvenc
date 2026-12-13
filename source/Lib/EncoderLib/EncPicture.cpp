@@ -191,7 +191,7 @@ void EncPicture::finalizeReference( Picture& pic )
     for( size_t i = 1; i < pic.slices.size(); i++ )
     {
       Slice* const slice = pic.slices[i];
-      // Ready reference rows already expose slice motion metadata to other pictures.
+      // Reference rows may already be visible to other pictures, so mirror the base slice's derived parameters.
       std::copy_n( base->alfAps, ALF_CTB_MAX_NUM_APS, slice->alfAps );
       std::copy_n( base->alfEnabled, MAX_NUM_COMP, slice->alfEnabled );
       slice->numAps               = base->numAps;

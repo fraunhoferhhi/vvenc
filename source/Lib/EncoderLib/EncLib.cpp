@@ -205,9 +205,6 @@ void EncLib::initPass( int pass, const char* statsFName )
     return;
   }
 
-  if( m_preEncoder ) m_preEncoder->printFrameParallelism();
-  if( m_gopEncoder ) m_gopEncoder->printFrameParallelism();
-
   // reset
   xUninitLib();
 
@@ -429,15 +426,15 @@ void EncLib::xInitRCCfg()
     m_firstPassCfg.m_CTUSize       = m_encCfg.m_CTUSize;
   }
 #if TILES_IFP_2PRC_HOTFIX
-  // the explicit first pass tile is sized in CTUs, so it has to follow the CTU size the branch above may have
-  // restored from the final pass configuration
+  // The explicit first pass tile is sized in CTUs, so it has to follow the CTU size the branch above may have
+  // restored from the final pass configuration.
   if( firstPassSingleTile )
   {
     m_firstPassCfg.m_tileColumnWidth[0] = ( m_firstPassCfg.m_SourceWidth  + m_firstPassCfg.m_CTUSize - 1 )
                                           / m_firstPassCfg.m_CTUSize;
     m_firstPassCfg.m_tileRowHeight[0]  = ( m_firstPassCfg.m_SourceHeight + m_firstPassCfg.m_CTUSize - 1 )
                                           / m_firstPassCfg.m_CTUSize;
-    // the single tile hosts its slices as CTU row bands, so the sub-sampled grid cannot keep more slices than rows
+    // The single tile hosts its slices as CTU row bands, so the sub-sampled grid cannot keep more slices than rows.
     const uint32_t firstPassCtuRows = ( m_firstPassCfg.m_SourceHeight + m_firstPassCfg.m_CTUSize - 1 )
                                       / m_firstPassCfg.m_CTUSize;
     if( m_firstPassCfg.m_numSlicesInPic > firstPassCtuRows )
@@ -604,7 +601,6 @@ void EncLib::encodePicture( bool flush, const vvencYUVBuffer* yuvInBuf, AccessUn
 
 void EncLib::printSummary()
 {
-  if( m_preEncoder ) m_preEncoder->printFrameParallelism();
   if( m_gopEncoder )
   {
     m_gopEncoder->printOutSummary( m_encCfg.m_printMSEBasedSequencePSNR, m_encCfg.m_printSequenceMSE, m_encCfg.m_printHexPsnr );

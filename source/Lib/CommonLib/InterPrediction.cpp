@@ -927,31 +927,6 @@ void InterPredInterpolation::xPredInterBlk( const ComponentID compID, const Codi
     dstBuf.stride = backupDstBufStride;
   }
 
-#if IFP_AUDIT_TRAIL
-  // The witness looks at the reference's per-row completion, not at isReconstructed: since the two-phase picture
-  // finalization that flag turns true as soon as the picture is usable as a reference, i.e. once its CTU tasks are
-  // done, which is later than the row this read touches. The rows themselves are the ground truth, and when the
-  // reference is fully done the pending-row loop below finds nothing to record.
-  if( m_recordIfpReference && !m_ifpReferenceUse.consumed && !srcPadBuf && !isIBC
-      && cu.cs->picture != refPic )
-  {
-    const PreCalcValues& pcv = *cu.cs->pcv;
-    const int row = std::min( (cu.ly() >> pcv.maxCUSizeLog2) + m_ifpLines, (int)pcv.heightInCtus - 1 );
-    int ready = refPic->m_tileColsDone->at( row );
-    for( int earlier = 0; earlier < row; ++earlier )
-      ready = std::min( ready, (int)refPic->m_tileColsDone->at( earlier ) );
-    const int required = cu.cs->slice->pps->numTileCols + 1;
-    for( int pending = row + 1; pending < (int)pcv.heightInCtus; ++pending )
-    {
-      const int pendingReady = refPic->m_tileColsDone->at( pending );
-      if( pendingReady < required )
-      {
-        m_ifpReferenceUse = { true, refPic->poc, row, ready, required, pending, pendingReady };
-        break;
-      }
-    }
-  }
-#endif
 }
 
 void InterPredInterpolation::xApplyBDOF( PelBuf& yuvDst, const ClpRng& clpRng )
