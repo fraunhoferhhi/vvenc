@@ -2383,7 +2383,8 @@ static bool checkCfgParameter( vvenc_config *c )
     vvenc_confirmParameter(c, c->m_numParallelGOPs != 0, "Multi-slice IFP does not support GOP read-ahead" );
     // ALF temporal prediction works with IFP: the reference APS is global, and EncPicture::finalizeReference
     // aligns the per-slice ALF parameters before the picture is published as a reference. Rate control and
-    // look-ahead are allowed as well; IFP_RC_DETERMINISTIC keeps their result reproducible across worker counts.
+    // look-ahead are allowed as well; multi-slice updates the rate control in coding order, which keeps the
+    // result reproducible across worker counts.
     if( c->m_numTileRows > 1 && ( c->m_alf || c->m_ccalf ) )
     {
       // ALF statistics and reconstruction are synchronized per CTU row, so an ALF unit must not span tile rows
@@ -3354,7 +3355,8 @@ VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLeve
       else
         css << "single-pass";
 #if !IFP_RC_DETERMINISTIC
-      if( c->m_ifpLines && c->m_numThreads > 1 )
+      // Multi-slice encoding updates the rate control in coding order, so only single-slice IFP is schedule dependent.
+      if( c->m_ifpLines && c->m_numThreads > 1 && c->m_numSlicesInPic == 1 )
       {
         css << " (non-deterministic due to IFP)";
       }

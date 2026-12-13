@@ -151,7 +151,7 @@ int VVEncImpl::init( vvenc_config* config )
   }
 
   #if !IFP_RC_DETERMINISTIC
-  if( m_cVVEncCfg.m_RCTargetBitrate != 0 && m_cVVEncCfg.m_ifp )
+  if( m_cVVEncCfg.m_RCTargetBitrate != 0 && m_cVVEncCfg.m_ifp && m_cVVEncCfg.m_numSlicesInPic == 1 )
   {
     msg.log( VVENC_WARNING, "Using RC with IFP. Results are non-deterministic!\n" );
   }

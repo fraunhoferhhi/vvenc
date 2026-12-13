@@ -1972,10 +1972,12 @@ void EncGOP::xUpdateRcIfp()
   //
   // non-deterministic behavior: RC update on any finished frame
 
-#if IFP_RC_DETERMINISTIC
-  if( m_rcUpdateList.front()->isEncoded && m_rcUpdateList.back()->encRCPic && ( m_rcUpdateList.front()->isFlush || m_rcUpdateList.size() == m_pcEncCfg->m_maxParallelFrames ) )
-  {   
-#endif
+  // Multi-slice encoding spreads the slices of one picture over several workers, so it always updates in coding
+  // order to keep the bitstream reproducible for any worker count. Single-slice IFP follows the build option.
+  const bool deterministic = IFP_RC_DETERMINISTIC || m_pcEncCfg->m_numSlicesInPic > 1;
+
+  if( !deterministic || ( m_rcUpdateList.front()->isEncoded && m_rcUpdateList.back()->encRCPic && ( m_rcUpdateList.front()->isFlush || m_rcUpdateList.size() == m_pcEncCfg->m_maxParallelFrames ) ) )
+  {
     for( auto it = m_rcUpdateList.begin(); it != m_rcUpdateList.end(); )
     {
       auto pic = *it;
@@ -1991,14 +1993,13 @@ void EncGOP::xUpdateRcIfp()
       {
         ++it;
       }
-#if IFP_RC_DETERMINISTIC
-      // in deterministic case, only one frame is allowed to update the RC
-      break;
-#endif
+      if( deterministic )
+      {
+        // in deterministic case, only one frame is allowed to update the RC
+        break;
+      }
     }
-#if IFP_RC_DETERMINISTIC
   }
-#endif
 }
 
 inline bool getReorderedProcList( std::list<Picture*>& inputList, std::list<Picture*>& procList, const int maxSize, bool isIFP, bool restrictToGOP )
