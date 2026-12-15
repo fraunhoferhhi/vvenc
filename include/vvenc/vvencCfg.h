@@ -808,7 +808,8 @@ typedef struct vvenc_config
   int8_t              m_reservedInt8_1;
   int8_t              m_reservedInt8_3[1];
   int8_t              m_fgaMaxTempDepth;                                                 // Film grain analysis: the pictures up to this temporal layer are analysed (default 0: key pictures only, the first coded picture of every GOP; a depth above the GOP's highest layer means all pictures)
-  int8_t              m_reservedInt8_4[2];
+  int8_t              m_reservedInt8_4[1];
+  int8_t              m_adaptiveIntra;                                                   // adaptive intra refresh (0: off, 1: I pictures where they pay at scene cuts and in the slice type adaptation, I pictures up to IntraPeriod + GOPSize - 1 apart and GOPSize + 1 pictures more delay, 2: the cost test for the slice type adaptation only)
   int8_t              m_fastAMVR;                                                        // 1: no AMVR search where the best mode is skip, where the motion search with quarter-sample MVDs costs more than
                                                                                          // 1.1 times the best mode or its largest MVD is below half a sample, and no 4-sample MVDs where that MVD
                                                                                          // is below 4 samples (default 0: off)

@@ -80,6 +80,7 @@ private:
   PelStorage       m_fgaResidualBuf;   // temporal residual for the improved film grain analysis, until analysed
   int              m_fgaResidualWeight = 0;        // its variance relative to the grain variance, 0 without residual
   bool             m_fgaSceneCut = false;          // the picture starts a new scene (film grain analysis)
+  bool             m_sceneCutStart = false;        // the picture starts a new scene (adaptive intra refresh mode 1)
   int              m_fgaLastSceneCutPoc = std::numeric_limits<int>::min();   // the latest scene cut before it
   bool             m_fgaShotRestart = false;       // the picture after a shot start: its analysis restarts the shot's statistics
   uint64_t         m_cts;
@@ -132,6 +133,7 @@ public:
   PelStorage&  getFgaResidualBuf()     { return m_fgaResidualBuf; }
   int&         fgaResidualWeight()     { return m_fgaResidualWeight; }
   bool&        fgaSceneCut()           { return m_fgaSceneCut; }
+  bool&        sceneCutStart()         { return m_sceneCutStart; }
   int&         fgaLastSceneCutPoc()    { return m_fgaLastSceneCutPoc; }
   bool&        fgaShotRestart()        { return m_fgaShotRestart; }
   Size         getLumaSize()     const { return m_lumaSize; }
@@ -186,6 +188,7 @@ public:
     m_fgaResidualBuf.destroy();
     m_fgaResidualWeight = 0;
     m_fgaSceneCut        = false;
+    m_sceneCutStart      = false;
     m_fgaLastSceneCutPoc = std::numeric_limits<int>::min();
     m_fgaShotRestart     = false;
 

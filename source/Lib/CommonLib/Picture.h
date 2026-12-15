@@ -170,7 +170,7 @@ struct Picture : public UnitArea
 
   int  getPOC()                                                     const { return poc; }
 
-  const PelStorage& getOrigBuffer()                                       { return *m_sharedBufs[       PIC_ORIGINAL]; }
+  const PelStorage& getOrigBuffer()                                 const { return *m_sharedBufs[       PIC_ORIGINAL]; }
          PelUnitBuf getOrigBuf()                                          { return getSharedBuf(        PIC_ORIGINAL); }
   const CPelUnitBuf getOrigBuf()                                    const { return getSharedBuf(        PIC_ORIGINAL); }
   const CPelBuf     getOrigBuf(const ComponentID compID)            const { return getSharedBuf(compID, PIC_ORIGINAL); }

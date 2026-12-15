@@ -451,6 +451,10 @@ void RateCtrl::writeStatsHeader()
     { "QP",           m_pcEncCfg->m_QP },
     { "RCInitialQP",  m_pcEncCfg->m_RCInitialQP }
   };
+  if( m_pcEncCfg->m_adaptiveIntra )
+  {
+    header[ "AdaptiveIntra" ] = (int)m_pcEncCfg->m_adaptiveIntra;   // it changes the GOP structure; absent means off
+  }
   m_rcStatsFHandle << header << std::endl;
 }
 
@@ -481,6 +485,12 @@ void RateCtrl::readStatsHeader()
   if( header[ "CTUSize" ]      != m_pcEncCfg->m_CTUSize )      msg.log( VVENC_WARNING, "WARNING: wrong CTU size in rate control statistics file\n" );
   if( header[ "GOPSize" ]      != m_pcEncCfg->m_GOPSize )      msg.log( VVENC_WARNING, "WARNING: wrong GOP size in rate control statistics file\n" );
   if( header[ "IntraPeriod" ]  != m_pcEncCfg->m_IntraPeriod )  msg.log( VVENC_WARNING, "WARNING: wrong intra period in rate control statistics file\n" );
+  const int adaptiveIntra = header.find( "AdaptiveIntra" ) != header.end() && header[ "AdaptiveIntra" ].is_number() ? header[ "AdaptiveIntra" ].get<int>() : 0;
+  if( adaptiveIntra            != m_pcEncCfg->m_adaptiveIntra )
+  {
+    // the final pass takes its GOP structure from the first pass's scene cuts (mode 1), or has none of them to take
+    THROW( "adaptive intra refresh mode in rate control statistics file differs from the encoder's" );
+  }
 }
 #endif // VVENC_ENABLE_THIRDPARTY_JSON
 
@@ -529,6 +539,10 @@ void RateCtrl::storeStatsData( TRCPassStats statsData )
     data[ "spVisAct" ] = statsData.spVisAct;
     statsData.spVisAct = data[ "spVisAct" ];
   }
+  if( statsData.sceneCut )
+  {
+    data[ "cut" ] = statsData.sceneCut;   // only with adaptive intra refresh mode 1, on its cut pictures
+  }
 
   if( m_rcStatsFHandle.is_open() )
   {
@@ -566,7 +580,8 @@ void RateCtrl::storeStatsData( TRCPassStats statsData )
                                                     data[ "scType" ],
                                                     statsData.spVisAct,
                                                     statsData.motionEstError,
-                                                    statsData.minNoiseLevels
+                                                    statsData.minNoiseLevels,
+                                                    statsData.sceneCut
                                                     ) );
   }
   m_numPicStatsTotal++;
@@ -614,6 +629,12 @@ void RateCtrl::readStatsFile()
       CHECK( ! data[ "spVisAct" ].is_number(), "spatial visual activity in rate control statistics file must be a number" );
       spVisAct = data[ "spVisAct" ];
     }
+    int sceneCut = 0;
+    if( data.find( "cut" ) != data.end() )
+    {
+      CHECK( ! data[ "cut" ].is_number() || data[ "cut" ] < 0 || data[ "cut" ] > 3, "scene cut state in rate control statistics file must be a number from 0 to 3" );
+      sceneCut = data[ "cut" ];
+    }
     m_listRCFirstPassStats.push_back( TRCPassStats( data[ "poc" ],
                                                     data[ "qp" ],
                                                     data[ "lambda" ],
@@ -628,7 +649,8 @@ void RateCtrl::readStatsFile()
                                                     data[ "scType" ],
                                                     spVisAct,
                                                     0, // motionEstError
-                                                    minNoiseLevels
+                                                    minNoiseLevels,
+                                                    sceneCut
                                                     ) );
     if( data.find( "pqpaStats" ) != data.end() )
     {
@@ -1162,9 +1184,25 @@ void RateCtrl::addRCPassStats( const int poc,
                                const SceneType scType,
                                int spVisAct,
                                const uint16_t motEstError,
-                               const uint8_t minNoiseLevels[ QPA_MAX_NOISE_LEVELS ] )
+                               const uint8_t minNoiseLevels[ QPA_MAX_NOISE_LEVELS ],
+                               const int sceneCut )
 {
-  storeStatsData (TRCPassStats (poc, qp, lambda, visActY, numBits, psnrY, isIntra, tempLayer + int (!isIntra), isStartOfIntra, isStartOfGop, gopNum, scType, spVisAct, motEstError, minNoiseLevels));
+  storeStatsData (TRCPassStats (poc, qp, lambda, visActY, numBits, psnrY, isIntra, tempLayer + int (!isIntra), isStartOfIntra, isStartOfGop, gopNum, scType, spVisAct, motEstError, minNoiseLevels, sceneCut));
+}
+
+// Adaptive intra refresh mode 1: the scene cuts the first pass found, by picture, with their outcome (1 a scene starts,
+// 2 and a GOP, 3 and an intra period), so that the final pass codes the same GOP structure.
+std::map<int, int> RateCtrl::getFirstPassSceneCuts() const
+{
+  std::map<int, int> cuts;
+  for( const TRCPassStats& stats : m_listRCFirstPassStats )
+  {
+    if( stats.sceneCut )
+    {
+      cuts[ stats.poc ] = stats.sceneCut;
+    }
+  }
+  return cuts;
 }
 
 void RateCtrl::updateAfterPicEncRC( const Picture* pic )
