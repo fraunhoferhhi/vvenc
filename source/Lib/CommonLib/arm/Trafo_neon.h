@@ -173,6 +173,12 @@ static inline void fwdLfnstNxN_common( int* src, int* dst, const uint32_t mode, 
   memset( dst + zeroOutSize, 0, ( trSize - zeroOutSize ) * sizeof( int ) );
 }
 
+template<int N>
+void fastFwdPelDCT2_neon( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line, int iSkipLine2 );
+
+template<int trType, int N>
+void fastFwdPelMatMul_neon( const Pel* src, ptrdiff_t stride, TCoeff* dst, int shift, int line, int iSkipLine2 );
+
 #endif // defined( TARGET_SIMD_ARM ) && ENABLE_SIMD_TRAFO
 
 } // namespace vvenc
