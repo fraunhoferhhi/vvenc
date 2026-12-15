@@ -769,7 +769,7 @@ typedef struct vvenc_config
   int8_t              m_poc0idr;                                                         // encoding with first IRAP at POC 0 (0: off, 1: on, -1: default automatic setting (on for idr_no_radl, disabled picture reorderding and non-first segments; off otherwise))
   int8_t              m_ifpLines;
   int8_t              m_blockImportanceMapping;                                          // block importance mapping, the QP of blocks that later pictures predict from (0: off,
-                                                                                         // 1: CU-tree with the TPL model and one GOP of look-ahead, 2: from MCTF's motion error)
+                                                                                         // 1: CU-tree with the TPL model and m_cuTreeLookAheadGOPs of look-ahead, 2: from MCTF's motion error)
   bool                m_saoScc;
   bool                m_addGOP32refPics;
   bool                m_fastHad;
@@ -805,14 +805,21 @@ typedef struct vvenc_config
   uint8_t             m_sbbSkipThrVal;                                                   // RDOQ2 and dependent quantization: a sub-block (below the first coded one, not DC) whose |coeff| * qScale all lie below this
                                                                                          // many half quantization steps is decided all zero without its per-coefficient search, as a fixed point value with 6
                                                                                          // fractional bits [0...4.0) (default 1.0: in RDOQ2 the levels that round to 0; 0: off)
-  int8_t              m_reservedInt8_1;
+#define VVENC_SET_CUTREE_PIC_STRENGTH(s) ((uint8_t)((s)*32+0.5))
+  uint8_t             m_cuTreePicStrength;                                               // CU-tree (BIM 1), random access: picture QPs from the CU tree's dependency estimate
+                                                                                         // in place of the temporal layers' QP offsets, scaled by this 5-bit fixed point value (default 0: off),
+                                                                                         // e.g. VVENC_SET_CUTREE_PIC_STRENGTH(2.0); at constant QP the encoder codes at QP + round( 3 + 2 * strength ),
+                                                                                         // to offset the lower QPs of the referenced pictures (calibrated at strength 2, GOP 32)
   int8_t              m_reservedInt8_3[1];
   int8_t              m_fgaMaxTempDepth;                                                 // Film grain analysis: the pictures up to this temporal layer are analysed (default 0: key pictures only, the first coded picture of every GOP; a depth above the GOP's highest layer means all pictures)
   int8_t              m_reservedInt8_4[2];
   int8_t              m_fastAMVR;                                                        // 1: no AMVR search where the best mode is skip, where the motion search with quarter-sample MVDs costs more than
                                                                                          // 1.1 times the best mode or its largest MVD is below half a sample, and no 4-sample MVDs where that MVD
                                                                                          // is below 4 samples (default 0: off)
-  int8_t              m_reservedInt8_7[7];                                               // with the field above in place of the first of seven reserved doubles: the same layout on every ABI
+  int8_t              m_cuTreeLookAheadGOPs;                                             // GOPs the CU tree looks ahead (BIM 1), never more than the intra period (at least 1 GOP): 1 to 4
+                                                                                         // (default -1: automatic, 1); each extra GOP costs one GOP of pictures in memory and of delay,
+                                                                                         // none once the window reaches the intra period
+  int8_t              m_reservedInt8_6[6];                                               // with the two fields above in place of the first of seven reserved doubles: the same layout on every ABI
   double              m_reservedDouble[6];
 
   // internal state variables
