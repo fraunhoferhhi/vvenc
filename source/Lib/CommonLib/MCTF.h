@@ -119,10 +119,11 @@ public:
 
 struct TemporalFilterSourcePicInfo
 {
-  TemporalFilterSourcePicInfo() : picBuffer(), mvs(), index(0) { }
+  TemporalFilterSourcePicInfo() : picBuffer(), mvs(), index(0), poc(0) { }
   PelStorage            picBuffer;
   Array2D<MotionVector> mvs;
   int                   index;
+  int                   poc;   // of the reference picture
 };
 // ====================================================================================================================
 // Class definition
@@ -339,12 +340,13 @@ private:
   FgaRowKernels         m_fgaKernels;       // the temporal residual of the improved film grain analysis (--fga 2)
 
   // The temporal residual of the film grain for the improved analysis (--fga 2) of the picture orig with POC poc, from
-  // its neighbours POC - 1 and POC + 1 in picFifo, motion compensated with the vectors estimated for the filter (their
-  // entries in srcFrameInfo).
+  // its neighbours in refs, motion compensated with the vectors estimated for the filter: POC - 1 and POC + 1, or, with
+  // the references that repeat the picture left out of refs (repeatsLeftOut), the nearest picture on each side inside
+  // the shot (picFifo gives the scene cuts).
   // Returns the variance of the residual relative to the grain variance: 6 with both neighbours, 2 with one, and 0,
   // with no residual made, with none.
   int  fgaTemporalResidual( const PelStorage& orig, int poc, const std::deque<Picture*>& picFifo,
-                            const std::deque<TemporalFilterSourcePicInfo>& srcFrameInfo,
+                            const std::deque<TemporalFilterSourcePicInfo>& refs, bool repeatsLeftOut,
                             PelStorage& residual ) const;
 
   void bilateralFilter  (const PelStorage &orgPic, std::deque<TemporalFilterSourcePicInfo> &srcFrameInfo, PelStorage &newOrgPic, double overallStrength) const;
