@@ -1042,6 +1042,24 @@ void MCTF::filter( const std::deque<Picture*>& picFifo, int filterIdx )
     {
       fltrBuf.create( m_encCfg->m_internChromaFormat, m_area, 0, MCTF_FRAME_MARGIN );
       bilateralFilter( origBuf, srcFrameInfo, fltrBuf, filterStrength );
+
+      // CuTreePicStrength's noise floor (CuTree::xSetQpOffsets): the luma energy the filter removes, measured on the
+      // pictures of temporal layer 2, whose strength-table entry does not change with the QP (the filter's sigma does)
+      if( m_encCfg->m_cuTreePicScale > 0.0 && pic->gopEntry->m_temporalId == 2 )
+      {
+        const CPelBuf orig = origBuf.get( COMP_Y );
+        const CPelBuf filt = fltrBuf.get( COMP_Y );
+        int64_t sse = 0;
+        for( int y = 0; y < (int)orig.height; y++ )
+        {
+          for( int x = 0; x < (int)orig.width; x++ )
+          {
+            const int64_t d = orig.at( x, y ) - filt.at( x, y );
+            sse += d * d;
+          }
+        }
+        pic->m_picShared->m_mctfNoiseVar = double( sse ) / ( double( orig.width ) * orig.height );
+      }
     }
 
     // The film grain analysis compares the original with a filtered copy of fixed strength, independent of the
@@ -1199,8 +1217,8 @@ void MCTF::filter( const std::deque<Picture*>& picFifo, int filterIdx )
         pic->m_picShared->m_forceSCC = forceSCC;
       }
 
-      // BIM 2 uses these offsets as they are. CU-tree (BIM 1) keeps their picture offset, m_picAuxQpOffset, and
-      // replaces the CTU offsets with its own.
+      // BIM 2 uses these offsets as they are. CU-tree (BIM 1) keeps their picture offset, m_picAuxQpOffset (unless
+      // CuTreePicStrength replaces it as well), and replaces the CTU offsets with its own.
       if( !m_encCfg->hasBlockQpOffsets() || !pic->useMCTF )
       {
         CHECKD( !pic->m_picShared->m_ctuBimQpOffset.empty(), "BIM disabled, but offset vector not empty!" );
@@ -1212,7 +1230,7 @@ void MCTF::filter( const std::deque<Picture*>& picFifo, int filterIdx )
       if( distFactor[0] < 3 && distFactor[1] < 3 )
       {
         const double weight = std::min( 1.0, overallStrength );
-        const double factor = std::min( 1.0, sqrt((1920.0 * 1080.0) / double (m_encCfg->m_SourceWidth * m_encCfg->m_SourceHeight)) ) * ( ( m_encCfg->m_QP + m_encCfg->m_QPFraction ) / (MAX_QP + 1.0) );
+        const double factor = std::min( 1.0, sqrt((1920.0 * 1080.0) / double (m_encCfg->m_SourceWidth * m_encCfg->m_SourceHeight)) ) * ( ( m_encCfg->m_configuredQP + m_encCfg->m_QPFraction ) / (MAX_QP + 1.0) );
         int sumCtuQpOffsets = 0;
 
         meanRmsAcrossPic = (!m_encCfg->m_usePerceptQPA || !m_encCfg->m_salienceBasedOpt || maxRmsCTU == 0 || nMax < 2 ? 65535.0 : sqrt (double (sumSRmsAcrossPic - (uint64_t) maxRmsCTU * maxRmsCTU) / (nMax - 1.0)));
@@ -2141,7 +2159,7 @@ void MCTF::xFinalizeBlkLine( const PelStorage &orgPic, std::deque<TemporalFilter
             m_applyFrac[toChannelType( compID )][0]( src, srcStride, dst, dstStride, w, h, xFilter, yFilter, m_encCfg->m_internalBitDepth[toChannelType( compID )] );
           }
 
-          if( mv.rmsme > 0 && m_encCfg->m_QP <= 32 && w == h && w <= 32 ) // "deblocking"
+          if( mv.rmsme > 0 && m_encCfg->m_configuredQP <= 32 && w == h && w <= 32 ) // "deblocking"
           {
             m_applyPlanarCorrection( orgPic.bufs[c].bufAt( bx, by ), orgPic.bufs[c].stride, dst, dstStride, w, h, clpRng, mv.rmsme );
           }
@@ -2158,7 +2176,7 @@ void MCTF::xFinalizeBlkLine( const PelStorage &orgPic, std::deque<TemporalFilter
 
 void MCTF::bilateralFilter(const PelStorage& orgPic, std::deque<TemporalFilterSourcePicInfo>& srcFrameInfo, PelStorage& newOrgPic, double overallStrength) const
 {
-  const double qp          = m_encCfg->m_QP + m_encCfg->m_QPFraction;
+  const double qp          = m_encCfg->m_configuredQP + m_encCfg->m_QPFraction;
   const double lumaSigmaSq = m_sigmaMultiplier * ( 128.0 + 3.0 / 256.0 * qp * qp * qp );
   const double chromaSigmaSq = 30 * 30;
 
