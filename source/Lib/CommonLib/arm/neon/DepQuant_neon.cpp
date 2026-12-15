@@ -192,22 +192,24 @@ void updateStates_neon( const ScanInfo& scanInfo, const Decisions& decisions, St
   static_assert( sizeof( curr.rdCost ) == sizeof( decisions.rdCost ), "Non-matching array size" );
   ::memcpy( curr.rdCost, decisions.rdCost, sizeof( decisions.rdCost ) );
 
-  static constexpr int regSize = 4;
-  static constexpr int ctxSize = 16 * regSize;
-
   uint8x8_t hasPrevMask;
   uint8x16_t stateShuffle16;
   const int8x8_t prevState = load_s8x4( decisions.prevId );
   buildStateShuffle_neon( prevState, hasPrevMask, stateShuffle16 );
-  uint8_t* tplAccBuf = &curr.tplAcc[0][0];
-  uint8_t* absValBuf = &curr.absVal[0][0];
-  uint8_t* sum1stBuf = &curr.sum1st[0][0];
 
-  for( int i = 0; i < ctxSize; i += 32 )
+  uint8_t* tplAccBuf = &curr.tplAcc[0][0];
+  uint8_t* sum1stBuf = &curr.sum1st[0][0];
+  uint8_t* absValBuf = &curr.absVal[0][0];
+  shuffleStateBuf_neon( tplAccBuf, stateShuffle16 );
+  shuffleStateBuf_neon( sum1stBuf, stateShuffle16 );
+  shuffleStateBuf_neon( absValBuf, stateShuffle16 );
+  shuffleStateBuf_neon( absValBuf + 32, stateShuffle16 );
+
+  // Only positions below insidePos still need template and Rice sums; EOS rebuilds both arrays.
+  if( scanInfo.insidePos > 8 )
   {
-    shuffleStateBuf_neon( tplAccBuf + i, stateShuffle16 );
-    shuffleStateBuf_neon( absValBuf + i, stateShuffle16 );
-    shuffleStateBuf_neon( sum1stBuf + i, stateShuffle16 );
+    shuffleStateBuf_neon( tplAccBuf + 32, stateShuffle16 );
+    shuffleStateBuf_neon( sum1stBuf + 32, stateShuffle16 );
   }
 
   const uint8x8_t stateShuffle4 = vget_low_u8( stateShuffle16 );
