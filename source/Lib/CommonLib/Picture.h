@@ -137,7 +137,7 @@ struct PicApsGlobal{
 
 // Film grain analysis: the 16x16 DCT power of a picture component's flat original blocks with one 8-bit block mean, and of
 // the same blocks of the reconstruction, summed over the picture (FGAnalyzer::lostGrainSpectra). The film grain SEI is
-// scaled down to the grain power the coding lost (EncGOP::xScaleToLostGrain).
+// scaled down to the grain power the coding lost (EncGOP::xFitToLostGrain).
 struct LostGrainSpectrum
 {
   int    mean8  = 0;
