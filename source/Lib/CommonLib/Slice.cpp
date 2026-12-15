@@ -639,11 +639,27 @@ void Slice::copySliceInfo( const Slice* slice, bool cpyAlmostAll)
 
   int i, j;
 
+  ppsId                           = slice->ppsId;
   poc                             = slice->poc;
+  lastIDR                         = slice->lastIDR;
+  prevGDRInSameLayerPOC           = slice->prevGDRInSameLayerPOC;
+  associatedIRAP                  = slice->associatedIRAP;
+  associatedIRAPType              = slice->associatedIRAPType;
+  enableDRAPSEI                   = slice->enableDRAPSEI;
+  useLTforDRAP                    = slice->useLTforDRAP;
+  isDRAP                          = slice->isDRAP;
+  latestDRAPPOC                   = slice->latestDRAPPOC;
+  colourPlaneId                   = slice->colourPlaneId;
+  nuhLayerId                      = slice->nuhLayerId;
+  pictureHeaderInSliceHeader      = slice->pictureHeaderInSliceHeader;
   nalUnitType                     = slice->nalUnitType;
   sliceType                       = slice->sliceType;
   sliceQp                         = slice->sliceQp;
   chromaQpAdjEnabled              = slice->chromaQpAdjEnabled;
+  depQuantEnabled                 = slice->depQuantEnabled;
+  signDataHidingEnabled           = slice->signDataHidingEnabled;
+  tsResidualCodingDisabled        = slice->tsResidualCodingDisabled;
+  lmChromaCheckDisable            = slice->lmChromaCheckDisable;
   deblockingFilterDisable         = slice->deblockingFilterDisable;
   deblockingFilterOverride        = slice->deblockingFilterOverride;
   for( int comp = 0; comp < MAX_NUM_COMP; comp++ )
@@ -673,6 +689,16 @@ void Slice::copySliceInfo( const Slice* slice, bool cpyAlmostAll)
     sliceChromaQpDelta[component] = slice->sliceChromaQpDelta[component];
   }
   sliceChromaQpDelta[COMP_JOINT_CbCr] = slice->sliceChromaQpDelta[COMP_JOINT_CbCr];
+
+  memcpy( weightPredTable, slice->weightPredTable, sizeof(weightPredTable) );
+  memcpy( weightACDCParam, slice->weightACDCParam, sizeof(weightACDCParam) );
+
+  for (i = 0; i < NUM_REF_PIC_LIST_01; i++)
+  {
+    rplIdx[i]   = slice->rplIdx[i];
+    rplLocal[i] = slice->rplLocal[i];
+  }
+
   if( cpyAlmostAll )
   {
     for( i = 0; i < NUM_REF_PIC_LIST_01; i++ )
@@ -688,11 +714,19 @@ void Slice::copySliceInfo( const Slice* slice, bool cpyAlmostAll)
   }
 
   // access channel
-  if (cpyAlmostAll) rpl[0] = slice->rpl[0];
-  if (cpyAlmostAll) rpl[1] = slice->rpl[1];
-  lastIDR             = slice->lastIDR;
-
-  if( cpyAlmostAll ) pic  = slice->pic;
+  if( cpyAlmostAll )
+  {
+    for( i = 0; i < NUM_REF_PIC_LIST_01; i++ )
+    {
+      rpl[i] = ( slice->rpl[i] == &slice->rplLocal[i] ) ? &rplLocal[i] : slice->rpl[i];
+    }
+    pic = slice->pic;
+  }
+  dci       = slice->dci;
+  sps       = slice->sps;
+  pps       = slice->pps;
+  vps       = slice->vps;
+  picHeader = slice->picHeader;
 
   colFromL0Flag        = slice->colFromL0Flag;
   colRefIdx            = slice->colRefIdx;
@@ -1816,25 +1850,34 @@ void PPS::initRectSliceMap( const SPS* sps, const char* tileBounds, const char* 
   rectSlices.resize( numSlicesInPic );
   ctuToSliceIdx.assign( picWidthInCtu * picHeightInCtu, 0 );
 
-  if( ctuHeights && ctuHeights[0] )
+  const bool hasTileBounds = tileBounds && tileBounds[0];
+  const bool hasCtuHeights = ctuHeights && ctuHeights[0];
+  if( hasCtuHeights )
   {
-    CHECK( !tileBounds || !tileBounds[0], "RectSliceCtuHeights requires RectSliceTileBounds" );
+    CHECK( !hasTileBounds, "RectSliceCtuHeights requires RectSliceTileBounds" );
+  }
+
+  if( hasTileBounds )
+  {
     std::istringstream bounds( tileBounds );
-    std::istringstream heights( ctuHeights );
-    std::vector<int64_t> firstTiles( numSlicesInPic ), lastTiles( numSlicesInPic ), sliceHeights( numSlicesInPic );
+    std::vector<int64_t> firstTiles( numSlicesInPic ), lastTiles( numSlicesInPic ), sliceHeights( numSlicesInPic, 0 );
     for( uint32_t i = 0; i < numSlicesInPic; i++ )
     {
       CHECK( !( bounds >> firstTiles[i] >> lastTiles[i] ), "RectSliceTileBounds requires one top-left/bottom-right tile pair per slice" );
     }
     bounds >> std::ws;
     CHECK( !bounds.eof(), "RectSliceTileBounds has extra values or invalid characters" );
-    for( uint32_t i = 0; i < numSlicesInPic; i++ )
+    if( hasCtuHeights )
     {
-      CHECK( !( heights >> sliceHeights[i] ), "RectSliceCtuHeights requires one nonnegative int64 height per slice" );
-      CHECK( sliceHeights[i] < 0, "RectSliceCtuHeights must be nonnegative" );
+      std::istringstream heights( ctuHeights );
+      for( uint32_t i = 0; i < numSlicesInPic; i++ )
+      {
+        CHECK( !( heights >> sliceHeights[i] ), "RectSliceCtuHeights requires one nonnegative int64 height per slice" );
+        CHECK( sliceHeights[i] < 0, "RectSliceCtuHeights must be nonnegative" );
+      }
+      heights >> std::ws;
+      CHECK( !heights.eof(), "RectSliceCtuHeights has extra values or invalid characters" );
     }
-    heights >> std::ws;
-    CHECK( !heights.eof(), "RectSliceCtuHeights has extra values or invalid characters" );
 
     // Validate every entry before treating consecutive bands as one tile group.
     for( uint32_t i = 0; i < numSlicesInPic; i++ )
@@ -1851,7 +1894,8 @@ void PPS::initRectSliceMap( const SPS* sps, const char* tileBounds, const char* 
       CHECK( sliceHeights[i] > 0 && first != last, "Positive RectSliceCtuHeights requires a single tile" );
     }
 
-    std::vector<bool> covered( getNumTiles(), false );
+    std::vector<uint8_t> covered( getNumTiles(), 0 );
+    uint32_t numCoveredTiles = 0;
     tileIdxDeltaPresent = numSlicesInPic > 2;
     for( uint32_t i = 0; i < numSlicesInPic; )
     {
@@ -1893,7 +1937,8 @@ void PPS::initRectSliceMap( const SPS* sps, const char* tileBounds, const char* 
         {
           const uint32_t tile = row * numTileCols + col;
           CHECK( covered[tile], "RectSliceTileBounds rectangles overlap" );
-          covered[tile] = true;
+          covered[tile] = 1;
+          numCoveredTiles++;
         }
       }
 
@@ -1932,65 +1977,7 @@ void PPS::initRectSliceMap( const SPS* sps, const char* tileBounds, const char* 
       }
       i = groupEnd;
     }
-    CHECK( std::find( covered.begin(), covered.end(), false ) != covered.end(), "RectSliceTileBounds does not cover every tile" );
-    checkSliceMap();
-    return;
-  }
-
-  if( tileBounds && tileBounds[0] )
-  {
-    std::istringstream bounds( tileBounds );
-    std::vector<bool> covered( getNumTiles(), false );
-    tileIdxDeltaPresent = numSlicesInPic > 2;
-    for( uint32_t i = 0; i < numSlicesInPic; i++ )
-    {
-      int64_t first, last;
-      CHECK( !( bounds >> first >> last ), "RectSliceTileBounds requires one top-left/bottom-right tile pair per slice" );
-      CHECK( first < 0 || last < 0 || first >= getNumTiles() || last >= getNumTiles(), "RectSliceTileBounds tile index out of range" );
-      const uint32_t x = first % numTileCols;
-      const uint32_t y = first / numTileCols;
-      const uint32_t right = last % numTileCols;
-      const uint32_t bottom = last / numTileCols;
-      CHECK( right < x || bottom < y, "RectSliceTileBounds has reversed rectangle corners" );
-      CHECK( i == 0 && first != 0, "First rectangular slice must start at tile 0" );
-      CHECK( i + 1 == numSlicesInPic && last != getNumTiles() - 1, "Last rectangular slice must end at the bottom-right tile" );
-      RectSlice& rs = rectSlices[i];
-      rs.tileIdx = uint32_t( first );
-      rs.sliceWidthInTiles = right - x + 1;
-      rs.sliceHeightInTiles = bottom - y + 1;
-      rs.numSlicesInTile = 1;
-      rs.sliceHeightInCtu = tileRowBd[bottom + 1] - tileRowBd[y];
-      if( i > 0 && !tileIdxDeltaPresent )
-      {
-        const RectSlice& previous = rectSlices[i - 1];
-        uint32_t inferred = previous.tileIdx + previous.sliceWidthInTiles;
-        if( inferred % numTileCols == 0 )
-        {
-          inferred += ( previous.sliceHeightInTiles - 1 ) * numTileCols;
-        }
-        CHECK( rs.tileIdx != inferred, "RectSliceTileBounds order cannot be inferred for two slices" );
-      }
-      sliceMap[i].initSliceMap();
-      sliceMap[i].sliceID = i;
-      for( uint32_t row = y; row <= bottom; row++ )
-      {
-        for( uint32_t col = x; col <= right; col++ )
-        {
-          const uint32_t tile = row * numTileCols + col;
-          CHECK( covered[tile], "RectSliceTileBounds rectangles overlap" );
-          covered[tile] = true;
-          sliceMap[i].addCtusToSlice( tileColBd[col], tileColBd[col + 1],
-                                      tileRowBd[row], tileRowBd[row + 1], picWidthInCtu );
-        }
-      }
-      for( const int ctu : sliceMap[i].ctuAddrInSlice )
-      {
-        ctuToSliceIdx[ctu] = i;
-      }
-    }
-    bounds >> std::ws;
-    CHECK( !bounds.eof(), "RectSliceTileBounds has extra values or invalid characters" );
-    CHECK( std::find( covered.begin(), covered.end(), false ) != covered.end(), "RectSliceTileBounds does not cover every tile" );
+    CHECK( numCoveredTiles != getNumTiles(), "RectSliceTileBounds does not cover every tile" );
     checkSliceMap();
     return;
   }

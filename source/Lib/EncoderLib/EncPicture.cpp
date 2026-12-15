@@ -137,8 +137,6 @@ void EncPicture::compressPicture( Picture& pic, EncGOP& gopEncoder )
       slice->sliceSubPicId              = 0;
       slice->pictureHeaderInSliceHeader = false;
       slice->alfEnabled[COMP_Y]         = false;
-      slice->depQuantEnabled            = base->depQuantEnabled;
-      slice->signDataHidingEnabled      = base->signDataHidingEnabled;
     }
   }
 
