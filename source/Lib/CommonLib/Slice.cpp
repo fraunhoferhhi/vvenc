@@ -1884,10 +1884,12 @@ void PPS::initRectSliceMap( const SPS* sps, const char* tileBounds, const char* 
     {
       const int64_t first = firstTiles[i], last = lastTiles[i];
       CHECK( first < 0 || last < 0 || first >= getNumTiles() || last >= getNumTiles(), "RectSliceTileBounds tile index out of range" );
-      const uint32_t x = first % numTileCols;
-      const uint32_t y = first / numTileCols;
-      const uint32_t right = last % numTileCols;
-      const uint32_t bottom = last / numTileCols;
+      const uint32_t firstIdx = uint32_t( first );
+      const uint32_t lastIdx  = uint32_t( last );
+      const uint32_t x = firstIdx % numTileCols;
+      const uint32_t y = firstIdx / numTileCols;
+      const uint32_t right = lastIdx % numTileCols;
+      const uint32_t bottom = lastIdx / numTileCols;
       CHECK( right < x || bottom < y, "RectSliceTileBounds has reversed rectangle corners" );
       CHECK( i == 0 && first != 0, "First rectangular slice must start at tile 0" );
       CHECK( i + 1 == numSlicesInPic && last != getNumTiles() - 1, "Last rectangular slice must end at the bottom-right tile" );
