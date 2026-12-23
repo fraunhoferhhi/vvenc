@@ -47,9 +47,16 @@ POSSIBILITY OF SUCH DAMAGE.
 */
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <condition_variable>
 #include <iostream>
 #include <limits.h>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <set>
@@ -58,7 +65,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <stdio.h>
 #include <string.h>
 #include <string>
+#include <thread>
 #include <time.h>
+#include <vector>
 
 #include "CommonLib/AdaptiveLoopFilter.h"
 #include "CommonLib/LoopFilter.h"
@@ -70,18 +79,23 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/MCTF.h"
 #include "CommonLib/RdCost.h"
 #include "CommonLib/SampleAdaptiveOffset.h"
+#include "CommonLib/Slice.h"
 #include "CommonLib/TrQuant.h"
 #include "CommonLib/TrQuant_EMT.h"
 #include "CommonLib/TypeDef.h"
 #include "CommonLib/Unit.h"
+#include "CommonLib/UnitTools.h"
 
 #include "EncoderLib/EncAdaptiveLoopFilter.h"
+#include "EncoderLib/EncGOP.h"
+#include "EncoderLib/EncSlice.h"
 #include "EncoderLib/CuTree.h"
 #include "EncoderLib/GOPCfg.h"
 #include "EncoderLib/BvSearchOps.h"
 #include "EncoderLib/SEIFilmGrainAnalyzer.h"
 
 #include "apputils/ParseArg.h"
+#include "Utilities/MsgLog.h"
 #include "vvenc/vvenc.h"
 
 using namespace vvenc;
@@ -9537,6 +9551,1729 @@ static bool test_RefreshMarking()
   return passed;
 }
 
+static bool test_CompleteTileRectSliceMap()
+{
+  struct RectCase
+  {
+    const char* name;
+    std::vector<unsigned> widths, heights;
+    const char* bounds;
+    std::vector<unsigned> corners;
+  };
+  const RectCase cases[] = {
+    { "vertical unions", { 2, 1, 3 }, { 1, 3 }, "0 3 1 4 2 5", { 0, 3, 1, 4, 2, 5 } },
+    { "horizontal unions", { 1, 3, 2 }, { 2, 1, 3 }, "0 2 3 5 6 8", { 0, 2, 3, 5, 6, 8 } },
+    { "two inferred vertical unions", { 2, 1, 3 }, { 1, 3 }, "0 3 1 5", { 0, 3, 1, 5 } },
+    { "two inferred horizontal unions", { 1, 3, 2 }, { 2, 1, 3 }, "0 5 6 8", { 0, 5, 6, 8 } },
+    { "multi-width multi-height unions", { 1, 2, 3, 1 }, { 2, 1, 3 }, "0 5 2 7 8 11", { 0, 5, 2, 7, 8, 11 } },
+    { "irregular negative delta", { 1, 3, 2 }, { 2, 1, 3 }, "0 0 3 6 1 2 4 8", { 0, 0, 3, 6, 1, 2, 4, 8 } },
+    { "whitespace-separated unions", { 2, 1, 3 }, { 1, 3 }, " \t0\t3\n1 4\r\n2 5 \t", { 0, 3, 1, 4, 2, 5 } },
+    { "one full rectangle", { 2, 1, 3 }, { 1, 3 }, "0 5", { 0, 5 } },
+    { "one tile rectangle", { 3 }, { 4 }, "0 0", { 0, 0 } },
+  };
+  bool passed = true;
+  for( const RectCase& c : cases )
+  {
+    const unsigned cols = static_cast<unsigned>( c.widths.size() );
+    const unsigned rows = static_cast<unsigned>( c.heights.size() );
+    const unsigned numTiles = cols * rows;
+    const unsigned width = std::accumulate( c.widths.begin(), c.widths.end(), 0u );
+    const unsigned height = std::accumulate( c.heights.begin(), c.heights.end(), 0u );
+    PPS pps;
+    pps.log2CtuSize = 6;
+    pps.picWidthInCtu = width;
+    pps.picHeightInCtu = height;
+    pps.picWidthInLumaSamples = width * 64 - 16;
+    pps.picHeightInLumaSamples = height * 64 - 16;
+    pps.numExpTileCols = cols;
+    pps.numExpTileRows = rows;
+    pps.tileColWidth.assign( c.widths.begin(), c.widths.end() );
+    pps.tileRowHeight.assign( c.heights.begin(), c.heights.end() );
+    pps.initTiles();
+
+    // Build the oracle from the input geometry, not the PPS boundaries or ownership maps.
+    std::vector<unsigned> xBd( cols + 1, 0 ), yBd( rows + 1, 0 );
+    std::partial_sum( c.widths.begin(), c.widths.end(), xBd.begin() + 1 );
+    std::partial_sum( c.heights.begin(), c.heights.end(), yBd.begin() + 1 );
+    std::vector<unsigned> tileOwners( width * height );
+    std::vector<std::vector<int>> tileAddresses( numTiles );
+    for( unsigned ty = 0; ty < rows; ++ty )
+    {
+      for( unsigned tx = 0; tx < cols; ++tx )
+      {
+        const unsigned tile = ty * cols + tx;
+        for( unsigned y = yBd[ty]; y < yBd[ty + 1]; ++y )
+        {
+          for( unsigned x = xBd[tx]; x < xBd[tx + 1]; ++x )
+          {
+            const unsigned addr = y * width + x;
+            tileOwners[addr] = tile;
+            tileAddresses[tile].push_back( static_cast<int>( addr ) );
+            passed = compare_value( std::string( c.name ) + " tile ownership", tile, pps.getTileIdx( addr ) ) && passed;
+          }
+        }
+      }
+    }
+
+    const std::string fullBounds = "0 " + std::to_string( numTiles - 1 );
+    // Reuse one PPS through explicit/default/N=1 layouts to expose stale maps and delta flags.
+    for( unsigned phase = 0; phase < 8; ++phase )
+    {
+      const bool original = phase == 0 || phase == 1 || phase == 5 || phase == 7;
+      const bool full = phase == 3 || phase == 4;
+      const char* bounds = original ? c.bounds : phase == 3 ? fullBounds.c_str() : phase == 6 ? "" : nullptr;
+      std::vector<unsigned> corners;
+      if( original )
+      {
+        corners = c.corners;
+      }
+      else if( full )
+      {
+        corners = { 0, numTiles - 1 };
+      }
+      else
+      {
+        for( unsigned tile = 0; tile < numTiles; ++tile )
+        {
+          corners.push_back( tile );
+          corners.push_back( tile );
+        }
+      }
+      const unsigned count = static_cast<unsigned>( corners.size() / 2 );
+      pps.numSlicesInPic = count;
+      std::ostringstream context;
+      context << "MultiSliceMap rectangles " << c.name << " phase=" << phase;
+      try
+      {
+        std::string zeroHeights;
+        for( unsigned idx = 0; idx < count; ++idx ) zeroHeights += "0 ";
+        // Explicit zero heights must retain the old whole-tile rectangle maps; empty text is the default.
+        const char* heights = original && ( phase == 1 || phase == 7 ) ? zeroHeights.c_str() : phase == 5 ? "" : nullptr;
+        pps.initRectSliceMap( nullptr, bounds, heights );
+      }
+      catch( const Exception& e )
+      {
+        std::cerr << "failed: " << context.str() << ": " << e.what() << "\n";
+        passed = false;
+        continue;
+      }
+      passed = compare_value( context.str() + " explicit slice count", count, pps.numSlicesInPic ) && passed;
+      passed = compare_value( context.str() + " tile delta signalling", bounds && bounds[0] && count > 2,
+                              pps.tileIdxDeltaPresent ) && passed;
+      passed = compare_value( context.str() + " map count", count, static_cast<unsigned>( pps.sliceMap.size() ) ) && passed;
+      passed = compare_value( context.str() + " rectangle count", count, static_cast<unsigned>( pps.rectSlices.size() ) ) && passed;
+      passed = compare_value( context.str() + " ownership size", width * height,
+                              static_cast<unsigned>( pps.ctuToSliceIdx.size() ) ) && passed;
+      if( pps.sliceMap.size() != count || pps.rectSlices.size() != count || pps.ctuToSliceIdx.size() != width * height )
+      {
+        return false;
+      }
+      std::vector<unsigned> owners( width * height, count ), visits( width * height, 0 );
+      for( unsigned idx = 0; idx < count; ++idx )
+      {
+        const unsigned first = corners[2 * idx], last = corners[2 * idx + 1];
+        const unsigned left = first % cols, top = first / cols, right = last % cols, bottom = last / cols;
+        const std::string sliceContext = context.str() + " slice=" + std::to_string( idx );
+        const RectSlice& rect = pps.rectSlices[idx];
+        const SliceMap& map = pps.sliceMap[idx];
+        passed = compare_value( sliceContext + " first tile", first, rect.tileIdx ) && passed;
+        passed = compare_value( sliceContext + " width in tiles", right - left + 1, rect.sliceWidthInTiles ) && passed;
+        passed = compare_value( sliceContext + " height in tiles", bottom - top + 1, rect.sliceHeightInTiles ) && passed;
+        passed = compare_value( sliceContext + " slices in tile", 1u, rect.numSlicesInTile ) && passed;
+        passed = compare_value( sliceContext + " height in CTUs", yBd[bottom + 1] - yBd[top], rect.sliceHeightInCtu ) && passed;
+        passed = compare_value( sliceContext + " slice ID", idx, map.sliceID ) && passed;
+        if( idx > 0 )
+        {
+          const int expectedDelta = static_cast<int>( first ) - static_cast<int>( corners[2 * ( idx - 1 )] );
+          const int actualDelta = static_cast<int>( rect.tileIdx ) - static_cast<int>( pps.rectSlices[idx - 1].tileIdx );
+          passed = compare_value( sliceContext + " signed tile delta", expectedDelta, actualDelta ) && passed;
+        }
+        std::vector<int> expected;
+        for( unsigned ty = top; ty <= bottom; ++ty )
+        {
+          for( unsigned tx = left; tx <= right; ++tx )
+          {
+            const std::vector<int>& addresses = tileAddresses[ty * cols + tx];
+            expected.insert( expected.end(), addresses.begin(), addresses.end() );
+            for( const int addr : addresses )
+            {
+              owners[addr] = idx;
+            }
+          }
+        }
+        const unsigned size = static_cast<unsigned>( expected.size() );
+        passed = compare_value( sliceContext + " CTU count", size, map.numCtuInSlice ) && passed;
+        passed = compare_value( sliceContext + " address count", size, static_cast<unsigned>( map.ctuAddrInSlice.size() ) ) && passed;
+        if( map.ctuAddrInSlice.size() == size )
+        {
+          passed = compare_values_1d( sliceContext + " tile row/column then tile-local raster traversal",
+                                      expected.data(), map.ctuAddrInSlice.data(), size ) && passed;
+        }
+        for( const int addr : map.ctuAddrInSlice )
+        {
+          const bool inside = addr >= 0 && static_cast<unsigned>( addr ) < width * height;
+          passed = compare_value( sliceContext + " CTU in picture", true, inside ) && passed;
+          if( inside )
+          {
+            ++visits[addr];
+            passed = compare_value( sliceContext + " mapped owner", idx, pps.ctuToSliceIdx[addr] ) && passed;
+          }
+        }
+      }
+      for( unsigned addr = 0; addr < width * height; ++addr )
+      {
+        passed = compare_value( context.str() + " full coverage exactly once", 1u, visits[addr] ) && passed;
+        passed = compare_value( context.str() + " independent raster ownership", owners[addr], pps.ctuToSliceIdx[addr] ) && passed;
+      }
+      for( const bool acrossSlices : { false, true } )
+      {
+        pps.loopFilterAcrossSlicesEnabled = acrossSlices;
+        for( const bool acrossTiles : { false, true } )
+        {
+          pps.loopFilterAcrossTilesEnabled = acrossTiles;
+          for( int y = 0; y < static_cast<int>( height ); ++y )
+          {
+            for( int x = 0; x < static_cast<int>( width ); ++x )
+            {
+              for( int dy = -1; dy <= 1; ++dy )
+              {
+                for( int dx = -1; dx <= 1; ++dx )
+                {
+                  const int nx = x + dx, ny = y + dy;
+                  const bool inside = nx >= 0 && ny >= 0 && nx < static_cast<int>( width ) && ny < static_cast<int>( height );
+                  const bool sameTile = inside && tileOwners[y * width + x] == tileOwners[ny * width + nx];
+                  const bool sameSlice = inside && owners[y * width + x] == owners[ny * width + nx];
+                  const bool expected = inside && ( acrossTiles || sameTile ) && ( acrossSlices || sameSlice );
+                  std::ostringstream filterContext;
+                  filterContext << context.str() << " filter (" << x << "," << y << ") offset=(" << dx << "," << dy
+                                << ") acrossTiles=" << acrossTiles << " acrossSlices=" << acrossSlices;
+                  passed = compare_value( filterContext.str(), expected, pps.canFilterCtuBdry( x, y, dx, dy ) ) && passed;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  struct InvalidCase
+  {
+    const char* name;
+    unsigned count;
+    const char* bounds;
+    const char* diagnostic;
+  };
+  const InvalidCase invalidCases[] = {
+    { "zero count", 0, "0 5", "at least one" },
+    { "excess count", MAX_SLICES + 1u, "0 5", "exceeds valid range" },
+    { "count smaller than pairs", 2, "0 3 1 5 2 5", "extra values" },
+    { "count larger than pairs", 4, "0 3 1 4 2 5", "one top-left/bottom-right" },
+    { "default tile count mismatch", 3, nullptr, "one slice per tile" },
+    { "empty default tile count mismatch", 3, "", "one slice per tile" },
+    { "whitespace only", 3, " \t\r\n", "one top-left/bottom-right" },
+    { "missing pair", 3, "0 3 1 4", "one top-left/bottom-right" },
+    { "odd token count", 3, "0 3 1 4 2", "one top-left/bottom-right" },
+    { "malformed token", 3, "0 3 1 x 2 5", "one top-left/bottom-right" },
+    { "decimal token", 3, "0 3 1.0 4 2 5", "one top-left/bottom-right" },
+    { "comma separators", 3, "0,3 1,4 2,5", "one top-left/bottom-right" },
+    { "extra pair", 3, "0 3 1 4 2 5 0 0", "extra values" },
+    { "trailing junk", 3, "0 3 1 4 2 5x", "extra values" },
+    { "integer parse overflow", 3, "0 3 1 4 2 9223372036854775808", "one top-left/bottom-right" },
+    { "negative tile", 3, "0 3 -1 4 2 5", "out of range" },
+    { "first tile out of range", 3, "0 3 6 4 2 5", "out of range" },
+    { "last tile out of range", 3, "0 3 1 6 2 5", "out of range" },
+    { "reversed columns", 3, "0 0 2 3 1 5", "reversed rectangle corners" },
+    { "reversed rows", 3, "0 0 3 1 2 5", "reversed rectangle corners" },
+    { "overlap", 3, "0 3 1 4 1 5", "overlap" },
+    { "gap", 3, "0 0 1 4 2 5", "does not cover every tile" },
+    { "first restriction with full coverage", 3, "1 4 0 3 2 5", "must start at tile 0" },
+    { "final restriction with full coverage", 4, "0 0 1 1 3 5 2 2", "must end at the bottom-right tile" },
+    { "two-slice inference", 2, "0 0 2 5", "cannot be inferred for two slices" },
+    { "one partial rectangle", 1, "0 3", "must end at the bottom-right tile" },
+  };
+  for( const InvalidCase& c : invalidCases )
+  {
+    PPS pps;
+    pps.log2CtuSize = 6;
+    pps.picWidthInCtu = pps.picHeightInCtu = 5;
+    pps.picWidthInLumaSamples = pps.picHeightInLumaSamples = 320;
+    pps.numExpTileCols = 3;
+    pps.numExpTileRows = 2;
+    pps.tileColWidth = { 1, 3, 1 };
+    pps.tileRowHeight = { 2, 3 };
+    pps.numSlicesInPic = c.count;
+    pps.initTiles();
+    const std::string context = std::string( "MultiSliceMap invalid rectangle " ) + c.name;
+    bool rejected = false;
+    try
+    {
+      pps.initRectSliceMap( nullptr, c.bounds );
+    }
+    catch( const Exception& e )
+    {
+      rejected = true;
+      passed = compare_value( context + " diagnostic", true,
+                              std::string( e.what() ).find( c.diagnostic ) != std::string::npos ) && passed;
+    }
+    passed = compare_value( context + " rejected", true, rejected ) && passed;
+  }
+  return passed;
+}
+
+static bool test_RectSliceCtuHeightMap()
+{
+  struct HeightCase
+  {
+    const char* name;
+    std::vector<unsigned> widths, tileHeights, corners, heights;
+  };
+  const HeightCase cases[] = {
+    { "first tile unequal bands", { 1, 3, 2 }, { 4, 5 }, { 0, 0, 0, 0, 1, 2, 3, 5 }, { 1, 3, 0, 0 } },
+    { "nonfirst tile repeated bands", { 1, 3, 2 }, { 4, 5 }, { 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 3, 5 }, { 0, 1, 2, 1, 0, 0 } },
+    { "bottom-right unequal repeated bands", { 1, 3, 2 }, { 4, 5 }, { 0, 2, 3, 4, 5, 5, 5, 5, 5, 5 }, { 0, 0, 2, 1, 2 } },
+    { "mixed groups and whole rectangles", { 1, 3, 2 }, { 4, 5 },
+      { 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 3, 4, 5, 5, 5, 5, 5, 5 }, { 1, 3, 1, 2, 1, 0, 0, 2, 1, 2 } },
+    { "two slices split entire tile", { 3 }, { 5 }, { 0, 0, 0, 0 }, { 2, 3 } },
+    { "single positive full-height band", { 3 }, { 5 }, { 0, 0 }, { 5 } },
+    { "nonfirst single positive full-height band", { 1, 3, 2 }, { 4, 5 }, { 0, 0, 1, 1, 2, 2, 3, 5 }, { 0, 4, 0, 0 } },
+    { "all whole-tile zeros", { 1, 3, 2 }, { 4, 5 }, { 0, 3, 1, 4, 2, 5 }, { 0, 0, 0 } },
+  };
+  bool passed = true;
+  const auto sps = std::make_unique<SPS>();
+  const auto slice = std::make_unique<Slice>();
+  for( const HeightCase& c : cases )
+  {
+    const unsigned cols = static_cast<unsigned>( c.widths.size() );
+    const unsigned rows = static_cast<unsigned>( c.tileHeights.size() );
+    const unsigned width = std::accumulate( c.widths.begin(), c.widths.end(), 0u );
+    const unsigned height = std::accumulate( c.tileHeights.begin(), c.tileHeights.end(), 0u );
+    const unsigned count = static_cast<unsigned>( c.heights.size() );
+    std::vector<unsigned> xBd( cols + 1, 0 ), yBd( rows + 1, 0 );
+    std::partial_sum( c.widths.begin(), c.widths.end(), xBd.begin() + 1 );
+    std::partial_sum( c.tileHeights.begin(), c.tileHeights.end(), yBd.begin() + 1 );
+    std::string bounds, heights;
+    for( unsigned corner : c.corners ) bounds += std::to_string( corner ) + " ";
+    for( unsigned band : c.heights ) heights += std::to_string( band ) + " ";
+    PPS pps;
+    pps.log2CtuSize = 6;
+    pps.picWidthInCtu = width;
+    pps.picHeightInCtu = height;
+    pps.picWidthInLumaSamples = width * 64 - 8;
+    pps.picHeightInLumaSamples = height * 64 - 16;
+    pps.numExpTileCols = cols;
+    pps.numExpTileRows = rows;
+    pps.tileColWidth = c.widths;
+    pps.tileRowHeight = c.tileHeights;
+    pps.initTiles();
+    // Reuse the same PPS across explicit bands, default tiles, then bands again.
+    for( unsigned phase = 0; phase < 4; ++phase )
+    {
+      if( phase == 2 )
+      {
+        pps.numSlicesInPic = cols * rows;
+        pps.initRectSliceMap( nullptr );
+        continue;
+      }
+      const std::string context = std::string( "MultiSliceMap CTU heights " ) + c.name + " phase=" + std::to_string( phase );
+      pps.numSlicesInPic = count;
+      try
+      {
+        pps.initRectSliceMap( nullptr, bounds.c_str(), heights.c_str() );
+      }
+      catch( const Exception& e )
+      {
+        std::cerr << "failed: " << context << ": " << e.what() << "\n";
+        passed = false;
+        continue;
+      }
+      passed = compare_value( context + " explicit count", count, pps.numSlicesInPic ) && passed;
+      passed = compare_value( context + " tile delta signalling", count > 2, pps.tileIdxDeltaPresent ) && passed;
+      if( pps.sliceMap.size() != count || pps.rectSlices.size() != count || pps.ctuToSliceIdx.size() != width * height )
+      {
+        std::cerr << "failed: " << context << " map dimensions\n";
+        return false;
+      }
+      std::vector<unsigned> usedRows( cols * rows, 0 ), owners( width * height, count ), visits( width * height, 0 );
+      std::vector<unsigned> tileOwners( width * height, cols * rows );
+      for( unsigned idx = 0; idx < count; ++idx )
+      {
+        const unsigned first = c.corners[2 * idx], last = c.corners[2 * idx + 1];
+        const unsigned left = first % cols, top = first / cols, right = last % cols, bottom = last / cols;
+        const bool band = c.heights[idx] > 0;
+        const unsigned bandStart = usedRows[first];
+        unsigned groupSize = 1;
+        if( band )
+        {
+          if( idx > 0 && c.heights[idx - 1] > 0 && c.corners[2 * ( idx - 1 )] == first ) groupSize = 0;
+          else
+            while( idx + groupSize < count && c.heights[idx + groupSize] > 0
+                   && c.corners[2 * ( idx + groupSize )] == first ) ++groupSize;
+        }
+        const std::string sliceContext = context + " slice=" + std::to_string( idx );
+        const RectSlice& rect = pps.rectSlices[idx];
+        const SliceMap& map = pps.sliceMap[idx];
+        passed = compare_value( sliceContext + " first tile", first, rect.tileIdx ) && passed;
+        passed = compare_value( sliceContext + " tile width", right - left + 1, rect.sliceWidthInTiles ) && passed;
+        passed = compare_value( sliceContext + " tile height", bottom - top + 1, rect.sliceHeightInTiles ) && passed;
+        passed = compare_value( sliceContext + " first group count / following zero", groupSize, rect.numSlicesInTile ) && passed;
+        passed = compare_value( sliceContext + " CTU height", band ? c.heights[idx] : yBd[bottom + 1] - yBd[top], rect.sliceHeightInCtu ) && passed;
+        passed = compare_value( sliceContext + " slice ID", idx, map.sliceID ) && passed;
+        std::vector<int> expected;
+        unsigned expectedTiles = 0, expectedTileRows = 0;
+        for( unsigned ty = top; ty <= bottom; ++ty )
+        for( unsigned tx = left; tx <= right; ++tx )
+        {
+          const unsigned tile = ty * cols + tx;
+          const unsigned start = yBd[ty] + ( band ? bandStart : 0 );
+          const unsigned end = band ? start + c.heights[idx] : yBd[ty + 1];
+          ++expectedTiles;
+          expectedTileRows += end - start;
+          for( unsigned y = start; y < end; ++y )
+          for( unsigned x = xBd[tx]; x < xBd[tx + 1]; ++x )
+          {
+            const unsigned addr = y * width + x;
+            expected.push_back( static_cast<int>( addr ) );
+            owners[addr] = idx;
+            tileOwners[addr] = tile;
+          }
+        }
+        if( band ) usedRows[first] += c.heights[idx];
+        const unsigned size = static_cast<unsigned>( expected.size() );
+        passed = compare_value( sliceContext + " CTU count", size, map.numCtuInSlice ) && passed;
+        passed = compare_value( sliceContext + " address count", size, static_cast<unsigned>( map.ctuAddrInSlice.size() ) ) && passed;
+        if( map.ctuAddrInSlice.size() == size )
+          passed = compare_values_1d( sliceContext + " independent tile/band raster oracle", expected.data(), map.ctuAddrInSlice.data(), size ) && passed;
+        for( int addr : map.ctuAddrInSlice )
+        {
+          if( addr < 0 || static_cast<unsigned>( addr ) >= width * height ) return false;
+          ++visits[addr];
+        }
+        slice->sliceMap = map;
+        for( bool entryPoints : { false, true } )
+        for( bool wpp : { false, true } )
+        {
+          sps->entryPointsPresent = entryPoints;
+          sps->entropyCodingSyncEnabled = wpp;
+          const int entries = entryPoints ? static_cast<int>( wpp ? expectedTileRows : expectedTiles ) - 1 : 0;
+          passed = compare_value( sliceContext + " entry points present=" + std::to_string( entryPoints ) + " WPP=" + std::to_string( wpp ),
+                                  entries, slice->getNumEntryPoints( *sps, pps ) ) && passed;
+        }
+      }
+      for( unsigned addr = 0; addr < width * height; ++addr )
+      {
+        passed = compare_value( context + " no holes/overlaps", 1u, visits[addr] ) && passed;
+        passed = compare_value( context + " independent CTU owner", owners[addr], pps.ctuToSliceIdx[addr] ) && passed;
+        passed = compare_value( context + " independent tile owner", tileOwners[addr], pps.getTileIdx( addr ) ) && passed;
+      }
+      for( bool acrossSlices : { false, true } )
+      for( bool acrossTiles : { false, true } )
+      {
+        pps.loopFilterAcrossSlicesEnabled = acrossSlices;
+        pps.loopFilterAcrossTilesEnabled = acrossTiles;
+        for( int y = 0; y < static_cast<int>( height ); ++y )
+        for( int x = 0; x < static_cast<int>( width ); ++x )
+        for( int dy = -1; dy <= 1; ++dy )
+        for( int dx = -1; dx <= 1; ++dx )
+        {
+          const int nx = x + dx, ny = y + dy;
+          const bool inside = nx >= 0 && ny >= 0 && nx < static_cast<int>( width ) && ny < static_cast<int>( height );
+          const bool allowed = inside && ( acrossSlices || owners[y * width + x] == owners[ny * width + nx] )
+                                      && ( acrossTiles || tileOwners[y * width + x] == tileOwners[ny * width + nx] );
+          passed = compare_value( context + " band/tile filter boundary", allowed, pps.canFilterCtuBdry( x, y, dx, dy ) ) && passed;
+        }
+      }
+    }
+  }
+  struct InvalidCase { const char* name; unsigned count; const char* bounds; const char* heights; };
+  const InvalidCase invalidCases[] = {
+    { "zero count with heights", 0, "0 5", "0" },
+    { "excess count with heights", MAX_SLICES + 1u, "0 5", "0" },
+    { "missing bounds", 4, nullptr, "1 3 0 0" },
+    { "empty bounds with zeros", 6, "", "0 0 0 0 0 0" },
+    { "whitespace heights", 4, "0 0 0 0 1 2 3 5", " \t\n" },
+    { "too few heights", 4, "0 0 0 0 1 2 3 5", "1 3 0" },
+    { "too many heights", 4, "0 0 0 0 1 2 3 5", "1 3 0 0 0" },
+    { "negative height", 4, "0 0 0 0 1 2 3 5", "-1 5 0 0" },
+    { "garbage height", 4, "0 0 0 0 1 2 3 5", "1 garbage 0 0" },
+    { "decimal height", 4, "0 0 0 0 1 2 3 5", "1 3.0 0 0" },
+    { "comma heights", 4, "0 0 0 0 1 2 3 5", "1,3,0,0" },
+    { "trailing garbage", 4, "0 0 0 0 1 2 3 5", "1 3 0 0x" },
+    { "integer overflow", 4, "0 0 0 0 1 2 3 5", "1 9223372036854775808 0 0" },
+    { "unsigned height overflow", 4, "0 0 0 0 1 2 3 5", "1 4294967296 0 0" },
+    { "underfilled group", 4, "0 0 0 0 1 2 3 5", "1 2 0 0" },
+    { "overfilled group", 4, "0 0 0 0 1 2 3 5", "2 3 0 0" },
+    { "nonconsecutive group", 4, "0 0 1 2 0 0 3 5", "1 0 3 0" },
+    { "positive multi-tile rectangle", 2, "0 2 3 5", "4 0" },
+    { "old duplicate zero bounds", 4, "0 0 0 0 1 2 3 5", "0 0 0 0" },
+    { "duplicate bounds with empty heights", 4, "0 0 0 0 1 2 3 5", "" },
+    { "duplicate bounds with null heights", 4, "0 0 0 0 1 2 3 5", nullptr },
+    { "whole tile then band overlap", 4, "0 0 0 0 1 2 3 5", "0 4 0 0" },
+    { "band then whole tile overlap", 4, "0 0 0 0 1 2 3 5", "4 0 0 0" },
+    { "bottom-right underfilled", 4, "0 2 3 4 5 5 5 5", "0 0 1 3" },
+  };
+  for( const InvalidCase& c : invalidCases )
+  {
+    PPS pps;
+    pps.log2CtuSize = 6;
+    pps.picWidthInCtu = 6;
+    pps.picHeightInCtu = 9;
+    pps.picWidthInLumaSamples = 384;
+    pps.picHeightInLumaSamples = 560;
+    pps.numExpTileCols = 3;
+    pps.numExpTileRows = 2;
+    pps.tileColWidth = { 1, 3, 2 };
+    pps.tileRowHeight = { 4, 5 };
+    pps.numSlicesInPic = c.count;
+    pps.initTiles();
+    bool rejected = false;
+    try { pps.initRectSliceMap( nullptr, c.bounds, c.heights ); }
+    catch( const Exception& ) { rejected = true; }
+    passed = compare_value( std::string( "MultiSliceMap invalid CTU heights " ) + c.name, true, rejected ) && passed;
+  }
+  return passed;
+}
+
+static bool test_MultiSliceRefCtuLineReady()
+{
+  bool passed = true;
+  const unsigned height = 6;
+  const int checkRow = 3;
+  const int activeRefs = 2;
+  struct Geometry { unsigned cols, rows; };
+  for( const Geometry geometry : { Geometry{ 1, 1 }, Geometry{ 3, 1 }, Geometry{ 1, 3 }, Geometry{ 3, 3 } } )
+  {
+    const unsigned cols = geometry.cols, rows = geometry.rows;
+    for( const unsigned count : { 1u, rows == 1 ? 3u : cols * rows } )
+    {
+      const auto spsStorage = std::make_unique<SPS>();
+      SPS& sps = *spsStorage;
+      sps.CTUSize = 64;
+      sps.log2MinCodingBlockSize = MIN_CU_LOG2;
+      const auto ppsStorage = std::make_unique<PPS>();
+      PPS& pps = *ppsStorage;
+      pps.log2CtuSize = 6;
+      pps.picWidthInCtu = 2 * cols;
+      pps.picHeightInCtu = height;
+      pps.picWidthInLumaSamples = pps.picWidthInCtu * 64;
+      pps.picHeightInLumaSamples = height * 64;
+      pps.numExpTileCols = cols;
+      pps.numExpTileRows = rows;
+      pps.tileColWidth.assign( cols, 2 );
+      pps.tileRowHeight.assign( rows, height / rows );
+      pps.numSlicesInPic = count;
+      pps.loopFilterAcrossSlicesEnabled = false;
+      pps.loopFilterAcrossTilesEnabled = false;
+      pps.initTiles();
+      pps.initRectSliceMap( nullptr );
+      const unsigned maxQtSize[3] = { 64, 64, 64 };
+      const PreCalcValues pcv( sps, pps, maxQtSize );
+      const int ready = static_cast<int>( cols ) + 1;
+      const bool prefixRequired = count > 1 || rows > 1;
+      const std::string context = "MultiSliceMap refPicCtuLineReady cols=" + std::to_string( cols )
+                                + " tileRows=" + std::to_string( rows ) + " slices=" + std::to_string( count );
+
+      Picture refs[NUM_REF_PIC_LIST_01][activeRefs];
+      const auto sliceStorage = std::make_unique<Slice>();
+      Slice& slice = *sliceStorage;
+      slice.sps = &sps;
+      slice.pps = &pps;
+      slice.sliceType = VVENC_B_SLICE;
+      for( int list = 0; list < NUM_REF_PIC_LIST_01; ++list )
+      {
+        slice.numRefIdx[list] = activeRefs;
+        for( int index = 0; index < activeRefs; ++index )
+        {
+          // Match finalInit's heap-owned row counters without allocating unused picture buffers or a CS.
+          refs[list][index].m_tileColsDone = new std::vector<std::atomic<int>>( pcv.heightInCtus );
+          slice.refPicList[list][index] = &refs[list][index];
+        }
+      }
+      auto setReadyRows = [&]( int lastRow )
+      {
+        for( auto& list : refs )
+        {
+          for( Picture& ref : list )
+          {
+            for( unsigned row = 0; row < height; ++row )
+            {
+              ref.m_tileColsDone->at( row ) = static_cast<int>( row ) <= lastRow ? ready : 0;
+            }
+          }
+        }
+      };
+      auto expectReady = [&]( const std::string& name, int row, bool expected )
+      {
+        passed = compare_value( context + " " + name, expected, refPicCtuLineReady( slice, row, pcv ) ) && passed;
+      };
+
+      setReadyRows( checkRow );
+      expectReady( "all prefix published, later rows incomplete", checkRow, true );
+      expectReady( "first row only", 0, true );
+      for( int list = 0; list < NUM_REF_PIC_LIST_01; ++list )
+      {
+        for( int index = 0; index < activeRefs; ++index )
+        {
+          auto& done = *refs[list][index].m_tileColsDone;
+          const std::string refContext = "L" + std::to_string( list ) + " ref=" + std::to_string( index );
+          for( int row = 0; row <= checkRow; ++row )
+          {
+            // numTileCols is fully reconstructed but lacks the additional border-publication increment.
+            for( const int incomplete : { 0, static_cast<int>( cols ) } )
+            {
+              done.at( row ) = incomplete;
+              const bool expected = !prefixRequired && row != checkRow;
+              expectReady( refContext + " incomplete row=" + std::to_string( row )
+                           + " tileColsDone=" + std::to_string( incomplete ), checkRow, expected );
+              done.at( row ) = ready;
+            }
+          }
+          expectReady( refContext + " prefix publication restored", checkRow, true );
+
+          // Populated but inactive references must not block readiness in either list.
+          done.at( checkRow ) = 0;
+          slice.numRefIdx[list] = index;
+          expectReady( refContext + " inactive", checkRow, true );
+          slice.numRefIdx[list] = activeRefs;
+          expectReady( refContext + " active again", checkRow, false );
+          done.at( checkRow ) = ready;
+        }
+      }
+
+      setReadyRows( height - 1 );
+      expectReady( "bottom row", height - 1, true );
+      expectReady( "one row beyond bottom clamps", height, true );
+      expectReady( "well beyond bottom clamps", height + 5, true );
+      for( int list = 0; list < NUM_REF_PIC_LIST_01; ++list )
+      {
+        for( int index = 0; index < activeRefs; ++index )
+        {
+          auto& done = *refs[list][index].m_tileColsDone;
+          for( unsigned row = 0; row < height; ++row )
+          {
+            done.at( row ) = cols;
+            const std::string name = "clamped L" + std::to_string( list ) + " ref=" + std::to_string( index )
+                                   + " unpublished row=" + std::to_string( row );
+            expectReady( name, height + 5, !prefixRequired && row != height - 1 );
+            done.at( row ) = ready;
+          }
+        }
+      }
+      expectReady( "clamped full prefix restored", height + 5, true );
+
+      // Picture has no counter-owning destructor; destroy() releases the vector just as in native picture teardown.
+      for( auto& list : refs )
+      {
+        for( Picture& ref : list )
+        {
+          ref.destroy( false );
+        }
+      }
+    }
+  }
+  return passed;
+}
+
+static bool test_MultiSliceDeblockingEdges()
+{
+  bool passed = true;
+  for( const unsigned cols : { 1u, 3u } )
+  {
+    for( const unsigned count : { 1u, 3u } )
+    {
+      const auto sps = std::make_unique<SPS>();
+      sps->CTUSize = 64;
+      sps->log2MinCodingBlockSize = MIN_CU_LOG2;
+      const auto pps = std::make_unique<PPS>();
+      pps->log2CtuSize = 6;
+      pps->picWidthInCtu = pps->picHeightInCtu = 6;
+      pps->picWidthInLumaSamples = pps->picHeightInLumaSamples = 384;
+      pps->numExpTileCols = cols;
+      pps->numExpTileRows = 1;
+      pps->tileColWidth.assign( cols, 6 / cols );
+      pps->tileRowHeight = { 6 };
+      pps->numSlicesInPic = count;
+      pps->initTiles();
+      pps->initRectSliceMap( nullptr );
+      const unsigned maxQtSize[3] = { 64, 64, 64 };
+      pps->pcv = new PreCalcValues( *sps, *pps, maxQtSize );
+      const auto slice = std::make_unique<Slice>();
+      slice->sps = sps.get();
+      slice->pps = pps.get();
+      for( const bool acrossSlices : { false, true } )
+      {
+        pps->loopFilterAcrossSlicesEnabled = acrossSlices;
+        for( const bool acrossTiles : { false, true } )
+        {
+          pps->loopFilterAcrossTilesEnabled = acrossTiles;
+          for( int y = 0; y < 384; y += 8 )
+          {
+            for( int x = 0; x < 384; x += 8 )
+            {
+              for( const ChannelType channel : { CH_L, CH_C } )
+              {
+                CodingUnit cu( VVENC_CHROMA_420, Area( x, y, 8, 8 ) );
+                cu.slice = slice.get();
+                cu.chType = channel;
+                auto available = [&]( int nx, int ny )
+                {
+                  if( nx < 0 || ny < 0 ) return false;
+                  const int addr = ( y / 64 ) * 6 + x / 64;
+                  const int neighbor = ( ny / 64 ) * 6 + nx / 64;
+                  return ( acrossSlices || pps->ctuToSliceIdx[addr] == pps->ctuToSliceIdx[neighbor] )
+                      && ( acrossTiles || pps->getTileIdx( x / 64, y / 64 ) == pps->getTileIdx( nx / 64, ny / 64 ) );
+                };
+                slice->deblockingFilterDisable = false;
+                const LFCUParam edges = xGetLoopfilterParam( cu );
+                const std::string context = "MultiSliceMap deblocking edges cols=" + std::to_string( cols )
+                  + " slices=" + std::to_string( count ) + " x=" + std::to_string( x ) + " y=" + std::to_string( y );
+                passed = compare_value( context + " top", available( x, y - 1 ), edges.topEdge ) && passed;
+                passed = compare_value( context + " left", available( x - 1, y ), edges.leftEdge ) && passed;
+                slice->deblockingFilterDisable = true;
+                const LFCUParam disabled = xGetLoopfilterParam( cu );
+                passed = compare_value( context + " disabled top", false, disabled.topEdge ) && passed;
+                passed = compare_value( context + " disabled left", false, disabled.leftEdge ) && passed;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return passed;
+}
+
+static bool test_MultiSliceMap()
+{
+  bool passed = true;
+  for( const unsigned width : { 1u, 3u, 7u } )
+  {
+    for( const unsigned height : { 1u, 2u, 3u, 4u, 5u, 9u, 17u } )
+    {
+      for( unsigned count = 1; count <= height; ++count )
+      {
+        PPS pps;
+        pps.log2CtuSize = 6;
+        pps.picWidthInCtu = width;
+        pps.picHeightInCtu = height;
+        pps.picWidthInLumaSamples = width * 64;
+        pps.picHeightInLumaSamples = height * 64;
+        pps.numExpTileCols = pps.numExpTileRows = 1;
+        pps.tileColWidth = { width };
+        pps.tileRowHeight = { height };
+        pps.numSlicesInPic = count;
+        pps.initTiles();
+        pps.initRectSliceMap( nullptr );
+        pps.initRectSliceMap( nullptr );
+
+        std::ostringstream context;
+        context << "MultiSliceMap " << width << "x" << height << " slices=" << count;
+        std::vector<unsigned> owners( width * height );
+        unsigned startRow = 0;
+        for( unsigned idx = 0; idx < count; ++idx )
+        {
+          const unsigned rows = height / count + ( idx < height % count ? 1 : 0 );
+          const SliceMap& map = pps.sliceMap[idx];
+          passed = compare_value( context.str() + " height", rows, pps.rectSlices[idx].sliceHeightInCtu ) && passed;
+          passed = compare_value( context.str() + " CTU count", rows * width,
+                                  static_cast<unsigned>( map.ctuAddrInSlice.size() ) ) && passed;
+          for( unsigned local = 0; local < rows * width; ++local )
+          {
+            const unsigned addr = startRow * width + local;
+            owners[addr] = idx;
+            passed = compare_value<unsigned>( context.str() + " address", addr, map.ctuAddrInSlice[local] ) && passed;
+            passed = compare_value( context.str() + " owner", idx, pps.ctuToSliceIdx[addr] ) && passed;
+          }
+          startRow += rows;
+        }
+        for( const bool acrossSlices : { false, true } )
+        {
+          pps.loopFilterAcrossSlicesEnabled = acrossSlices;
+          for( const bool acrossTiles : { false, true } )
+          {
+            pps.loopFilterAcrossTilesEnabled = acrossTiles;
+            for( int y = 0; y < height; ++y )
+            {
+              for( int x = 0; x < width; ++x )
+              {
+                for( int offY = -1; offY <= 1; ++offY )
+                {
+                  for( int offX = -1; offX <= 1; ++offX )
+                  {
+                    const int nx = x + offX;
+                    const int ny = y + offY;
+                    const bool inside = nx >= 0 && ny >= 0 && nx < width && ny < height;
+                    const bool expected = inside && ( acrossSlices || owners[y * width + x] == owners[ny * width + nx] );
+                    passed = compare_value( context.str() + " filter boundary", expected,
+                                            pps.canFilterCtuBdry( x, y, offX, offY ) ) && passed;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  PPS pps;
+  pps.log2CtuSize = 6;
+  pps.picWidthInCtu = 4;
+  pps.picHeightInCtu = 2;
+  pps.picWidthInLumaSamples = 256;
+  pps.picHeightInLumaSamples = 128;
+  pps.numExpTileCols = 2;
+  pps.numExpTileRows = 1;
+  pps.tileColWidth = { 2, 2 };
+  pps.tileRowHeight = { 2 };
+  pps.numSlicesInPic = 1;
+  pps.initTiles();
+  pps.initRectSliceMap( nullptr );
+  for( const bool acrossSlices : { false, true } )
+  {
+    pps.loopFilterAcrossSlicesEnabled = acrossSlices;
+    for( const bool acrossTiles : { false, true } )
+    {
+      pps.loopFilterAcrossTilesEnabled = acrossTiles;
+      passed = compare_value( "MultiSliceMap single-slice tile boundary", acrossTiles,
+                              pps.canFilterCtuBdry( 1, 0, 1, 0 ) ) && passed;
+      passed = compare_value( "MultiSliceMap single-slice inside tile", true,
+                              pps.canFilterCtuBdry( 0, 0, 1, 0 ) ) && passed;
+    }
+  }
+  struct TileCase
+  {
+    const char* name;
+    std::vector<unsigned> widths, heights;
+  };
+  const TileCase tileCases[] = {
+    { "vertical", { 2, 3 }, { 5 } },
+    { "horizontal tiles", { 5 }, { 2, 3 } },
+    { "grid", { 2, 3 }, { 2, 3 } },
+    { "unequal grid", { 1, 3, 1 }, { 1, 4 } },
+    { "more columns than CTU rows", { 1, 1, 1, 2 }, { 2 } },
+    { "eight tiles in two CTU rows", { 1, 1, 1, 2 }, { 1, 1 } },
+  };
+  for( const TileCase& c : tileCases )
+  {
+    const unsigned width = std::accumulate( c.widths.begin(), c.widths.end(), 0u );
+    const unsigned height = std::accumulate( c.heights.begin(), c.heights.end(), 0u );
+    const unsigned cols = static_cast<unsigned>( c.widths.size() );
+    const unsigned rows = static_cast<unsigned>( c.heights.size() );
+    const unsigned numTiles = cols * rows;
+    PPS tiledPps;
+    tiledPps.log2CtuSize = 6;
+    tiledPps.picWidthInCtu = width;
+    tiledPps.picHeightInCtu = height;
+    tiledPps.picWidthInLumaSamples = width * 64;
+    tiledPps.picHeightInLumaSamples = height == 5 ? 272 : height * 64;
+    tiledPps.numExpTileCols = cols;
+    tiledPps.numExpTileRows = rows;
+    tiledPps.tileColWidth.assign( c.widths.begin(), c.widths.end() );
+    tiledPps.tileRowHeight.assign( c.heights.begin(), c.heights.end() );
+    tiledPps.initTiles();
+    passed = compare_value( std::string( c.name ) + " tile count", numTiles, tiledPps.getNumTiles() ) && passed;
+
+    std::vector<unsigned> tileOwners( width * height );
+    std::vector<std::vector<int>> tileAddresses( numTiles );
+    unsigned startY = 0;
+    for( unsigned tileY = 0; tileY < rows; ++tileY )
+    {
+      unsigned startX = 0;
+      for( unsigned tileX = 0; tileX < cols; ++tileX )
+      {
+        const unsigned tileIdx = tileY * cols + tileX;
+        for( unsigned y = startY; y < startY + c.heights[tileY]; ++y )
+        {
+          for( unsigned x = startX; x < startX + c.widths[tileX]; ++x )
+          {
+            const unsigned addr = y * width + x;
+            tileOwners[addr] = tileIdx;
+            tileAddresses[tileIdx].push_back( static_cast<int>( addr ) );
+            passed = compare_value( std::string( c.name ) + " coordinate tile index", tileIdx,
+                                    tiledPps.getTileIdx( x, y ) ) && passed;
+            passed = compare_value( std::string( c.name ) + " raster tile index", tileIdx,
+                                    tiledPps.getTileIdx( addr ) ) && passed;
+          }
+        }
+        startX += c.widths[tileX];
+      }
+      startY += c.heights[tileY];
+    }
+
+    for( const unsigned count : { 1u, numTiles, 1u, numTiles } )
+    {
+      tiledPps.numSlicesInPic = count;
+      std::vector<std::vector<int>> expectedMaps( count );
+      for( unsigned tileIdx = 0; tileIdx < numTiles; ++tileIdx )
+      {
+        std::vector<int>& addresses = expectedMaps[count == 1 ? 0 : tileIdx];
+        addresses.insert( addresses.end(), tileAddresses[tileIdx].begin(), tileAddresses[tileIdx].end() );
+      }
+      for( unsigned init = 0; init < 2; ++init )
+      {
+        tiledPps.initRectSliceMap( nullptr );
+        std::ostringstream context;
+        context << "MultiSliceMap " << c.name << " slices=" << count << " init=" << init;
+        passed = compare_value( context.str() + " map count", count,
+                                static_cast<unsigned>( tiledPps.sliceMap.size() ) ) && passed;
+        passed = compare_value( context.str() + " rectangle count", count,
+                                static_cast<unsigned>( tiledPps.rectSlices.size() ) ) && passed;
+        passed = compare_value( context.str() + " ownership size", width * height,
+                                static_cast<unsigned>( tiledPps.ctuToSliceIdx.size() ) ) && passed;
+        if( tiledPps.sliceMap.size() != count || tiledPps.rectSlices.size() != count
+            || tiledPps.ctuToSliceIdx.size() != width * height )
+        {
+          return false;
+        }
+        std::vector<unsigned> visits( width * height, 0 );
+        for( unsigned idx = 0; idx < count; ++idx )
+        {
+          const std::string sliceContext = context.str() + " slice=" + std::to_string( idx );
+          const SliceMap& map = tiledPps.sliceMap[idx];
+          const RectSlice& rect = tiledPps.rectSlices[idx];
+          passed = compare_value( sliceContext + " slice ID", idx, map.sliceID ) && passed;
+          passed = compare_value( sliceContext + " first tile", idx, rect.tileIdx ) && passed;
+          passed = compare_value( sliceContext + " width in tiles", count == 1 ? cols : 1u,
+                                  rect.sliceWidthInTiles ) && passed;
+          passed = compare_value( sliceContext + " height in tiles", count == 1 ? rows : 1u,
+                                  rect.sliceHeightInTiles ) && passed;
+          passed = compare_value( sliceContext + " slices in tile", 1u, rect.numSlicesInTile ) && passed;
+          passed = compare_value( sliceContext + " height in CTUs", count == 1 ? height : c.heights[idx / cols],
+                                  rect.sliceHeightInCtu ) && passed;
+          const unsigned expectedSize = static_cast<unsigned>( expectedMaps[idx].size() );
+          passed = compare_value( sliceContext + " CTU count", expectedSize, map.numCtuInSlice ) && passed;
+          passed = compare_value( sliceContext + " address count", expectedSize,
+                                  static_cast<unsigned>( map.ctuAddrInSlice.size() ) ) && passed;
+          if( map.ctuAddrInSlice.size() == expectedSize )
+          {
+            passed = compare_values_1d( sliceContext + " tile-local raster traversal", expectedMaps[idx].data(),
+                                        map.ctuAddrInSlice.data(), expectedSize ) && passed;
+          }
+          for( const int addr : map.ctuAddrInSlice )
+          {
+            const bool inside = addr >= 0 && static_cast<unsigned>( addr ) < width * height;
+            passed = compare_value( sliceContext + " address in picture", true, inside ) && passed;
+            if( inside )
+            {
+              ++visits[addr];
+              passed = compare_value( sliceContext + " CTU owner", idx, tiledPps.ctuToSliceIdx[addr] ) && passed;
+            }
+          }
+        }
+        for( unsigned addr = 0; addr < width * height; ++addr )
+        {
+          passed = compare_value( context.str() + " full coverage exactly once", 1u, visits[addr] ) && passed;
+          passed = compare_value( context.str() + " raster ownership", count == 1 ? 0u : tileOwners[addr],
+                                  tiledPps.ctuToSliceIdx[addr] ) && passed;
+        }
+        for( const bool acrossSlices : { false, true } )
+        {
+          tiledPps.loopFilterAcrossSlicesEnabled = acrossSlices;
+          for( const bool acrossTiles : { false, true } )
+          {
+            tiledPps.loopFilterAcrossTilesEnabled = acrossTiles;
+            for( int y = 0; y < static_cast<int>( height ); ++y )
+            {
+              for( int x = 0; x < static_cast<int>( width ); ++x )
+              {
+                for( int offY = -1; offY <= 1; ++offY )
+                {
+                  for( int offX = -1; offX <= 1; ++offX )
+                  {
+                    if( offX == 0 && offY == 0 )
+                    {
+                      continue;
+                    }
+                    const int nx = x + offX;
+                    const int ny = y + offY;
+                    const bool inside = nx >= 0 && ny >= 0 && nx < static_cast<int>( width )
+                                        && ny < static_cast<int>( height );
+                    const bool sameTile = inside && tileOwners[y * width + x] == tileOwners[ny * width + nx];
+                    const bool expected = inside && ( sameTile || ( acrossTiles && ( count == 1 || acrossSlices ) ) );
+                    std::ostringstream filterContext;
+                    filterContext << context.str() << " filter (" << x << "," << y << ") offset=(" << offX << ","
+                                  << offY << ") acrossTiles=" << acrossTiles << " acrossSlices=" << acrossSlices;
+                    passed = compare_value( filterContext.str(), expected,
+                                            tiledPps.canFilterCtuBdry( x, y, offX, offY ) ) && passed;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  passed = test_MultiSliceRefCtuLineReady() && passed;
+  passed = test_MultiSliceDeblockingEdges() && passed;
+  passed = test_RectSliceCtuHeightMap() && passed;
+  return test_CompleteTileRectSliceMap() && passed;
+}
+
+static bool test_CtuEncodeCompletionOrder()
+{
+  CtuEncodeCompletion completion;
+  bool passed = true;
+  // Independent tiles may finish the last raster CTU before any other CTU.
+  const unsigned order[] = { 7, 3, 6, 1, 4, 2, 5, 0 };
+  for( unsigned count : { 8u, 1u, 8u } )
+  {
+    completion.reset( count );
+    passed = compare_value( "QpaHistoryPublication reset blocks", true, completion.done.isBlocked() ) && passed;
+    std::array<unsigned, 8> visits{};
+    for( unsigned idx = 0; idx < count; ++idx )
+    {
+      ++visits[count == 1 ? 0 : order[idx]];
+      completion.complete();
+      passed = compare_value( "QpaHistoryPublication aggregate, not last raster CTU", idx + 1 < count,
+                              completion.done.isBlocked() ) && passed;
+    }
+    if( count == 8 )
+      for( unsigned visitsPerCtu : visits )
+        passed = compare_value( "QpaHistoryPublication whole-picture coverage", 1u, visitsPerCtu ) && passed;
+  }
+  return passed;
+}
+
+struct QpaHistoryWorkerState
+{
+  static constexpr unsigned NUM_WORKERS = 4;
+  CtuEncodeCompletion completion;
+  std::array<unsigned, NUM_WORKERS> history{};
+  std::array<int, NUM_WORKERS> workerIds{};
+  std::atomic<unsigned> arrived{ 0 };
+  std::atomic_bool timedOut{ false };
+  bool publishedWrites = false;
+  unsigned generation = 0;
+};
+
+struct QpaHistoryWorkerParam
+{
+  QpaHistoryWorkerState* state;
+  unsigned ctu;
+};
+
+static bool test_CtuEncodeCompletionWrites()
+{
+  VVEncCfg cfg;
+  vvenc_config_default( &cfg );
+  QpaHistoryWorkerState state;
+  WaitCounter done;
+  NoMallocThreadPool pool( QpaHistoryWorkerState::NUM_WORKERS, "QpaHistoryWrites", &cfg );
+  static auto encode = []( int workerId, void* taskParam )
+  {
+    const auto& param = *static_cast<QpaHistoryWorkerParam*>( taskParam );
+    auto& state = *param.state;
+    // Rendezvous BEFORE ordinary writes, to ensure distinct workers without publishing those writes.
+    state.arrived.fetch_add( 1, std::memory_order_relaxed );
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 3 );
+    while( state.arrived.load( std::memory_order_relaxed ) != QpaHistoryWorkerState::NUM_WORKERS )
+    {
+      if( std::chrono::steady_clock::now() >= deadline )
+      {
+        state.timedOut = true;
+        break;
+      }
+      std::this_thread::yield();
+    }
+    state.history[param.ctu] = state.generation * 100 + param.ctu + 1;
+    state.workerIds[param.ctu] = workerId;
+    state.completion.complete();
+    return true;
+  };
+  static auto publish = []( int, void* taskParam )
+  {
+    auto& state = *static_cast<QpaHistoryWorkerState*>( taskParam );
+    state.publishedWrites = true;
+    std::set<int> workers;
+    for( unsigned ctu = 0; ctu < QpaHistoryWorkerState::NUM_WORKERS; ++ctu )
+    {
+      state.publishedWrites &= state.history[ctu] == state.generation * 100 + ctu + 1;
+      workers.insert( state.workerIds[ctu] );
+    }
+    state.publishedWrites &= workers.size() == QpaHistoryWorkerState::NUM_WORKERS;
+    return true;
+  };
+  bool passed = true;
+  for( unsigned generation = 1; generation <= 2; ++generation )
+  {
+    state.generation = generation;
+    state.arrived = 0;
+    state.timedOut = false;
+    state.publishedWrites = false;
+    state.history.fill( 0 );
+    state.workerIds.fill( -1 );
+    state.completion.reset( QpaHistoryWorkerState::NUM_WORKERS );
+    Barrier start;
+    std::array<QpaHistoryWorkerParam, QpaHistoryWorkerState::NUM_WORKERS> params;
+    for( unsigned ctu = 0; ctu < QpaHistoryWorkerState::NUM_WORKERS; ++ctu )
+    {
+      params[ctu] = { &state, ctu };
+      pool.addBarrierTask( encode, &params[ctu], &done, nullptr, { &start } );
+    }
+    // This consumer reads ordinary, disjoint writes through the encode barrier, not a per-worker join.
+    pool.addBarrierTask( publish, &state, &done, nullptr, { &state.completion.done } );
+    start.unlock();
+    pool.signalProgress();
+    done.wait();
+    passed = compare_value( "QpaHistoryPublication worker rendezvous", false, state.timedOut.load() ) && passed;
+    passed = compare_value( "QpaHistoryPublication acquires every worker's ordinary writes", true,
+                            state.publishedWrites ) && passed;
+    passed = compare_value( "QpaHistoryPublication drained completion", false, state.completion.done.isBlocked() ) && passed;
+  }
+  return passed;
+}
+
+struct QpaHistoryLifetimeState
+{
+  CtuEncodeCompletion completion;
+  Picture pic;
+  std::mutex gopMutex;
+  std::mutex startedMutex;
+  std::condition_variable startedCond;
+  bool publicationStarted = false;
+  bool publicationParamDeleted = false;
+  bool orderedFinish = false;
+  std::atomic_bool finalized{ false };
+};
+
+struct QpaHistoryLifetimeParam
+{
+  QpaHistoryLifetimeState* state;
+  ~QpaHistoryLifetimeParam() { state->publicationParamDeleted = true; }
+};
+
+static bool test_QpaHistoryPublicationLifetime()
+{
+  VVEncCfg cfg;
+  vvenc_config_default( &cfg );
+  QpaHistoryLifetimeState state;
+  WaitCounter ctuTasksDone, finishDone;
+  NoMallocThreadPool pool( 2, "QpaHistoryLifetime", &cfg );
+  static auto publish = []( int, void* taskParam )
+  {
+    auto* param = static_cast<QpaHistoryLifetimeParam*>( taskParam );
+    auto& state = *param->state;
+    {
+      std::lock_guard<std::mutex> lock( state.startedMutex );
+      state.publicationStarted = true;
+      state.startedCond.notify_one();
+    }
+    {
+      std::lock_guard<std::mutex> lock( state.gopMutex );
+      state.pic.qpaHistoryReady = true;
+    }
+    delete param;
+    return true;
+  };
+  static auto finish = []( int, void* taskParam )
+  {
+    auto& state = *static_cast<QpaHistoryLifetimeState*>( taskParam );
+    {
+      std::lock_guard<std::mutex> lock( state.gopMutex );
+      state.orderedFinish = state.pic.qpaHistoryReady && state.publicationParamDeleted;
+      state.pic.isReconstructed = true;
+    }
+    state.finalized = true;
+    return true;
+  };
+  bool passed = true;
+  for( unsigned generation = 0; generation < 2; ++generation )
+  {
+    passed = compare_value( "QpaHistoryPublication Picture constructor/reset", false, state.pic.qpaHistoryReady ) && passed;
+    state.publicationStarted = false;
+    state.publicationParamDeleted = false;
+    state.orderedFinish = false;
+    state.finalized = false;
+    state.completion.reset( 1 );
+    std::unique_lock<std::mutex> gopLock( state.gopMutex );
+    pool.addBarrierTask( publish, new QpaHistoryLifetimeParam{ &state }, &ctuTasksDone, nullptr,
+                         { &state.completion.done } );
+    passed = compare_value( "QpaHistoryPublication queued task is counted", true, ctuTasksDone.isBlocked() ) && passed;
+    pool.addBarrierTask( finish, &state, &finishDone, nullptr, { &ctuTasksDone.done } );
+    state.completion.complete();
+    pool.signalProgress();
+    {
+      std::unique_lock<std::mutex> startedLock( state.startedMutex );
+      const bool started = state.startedCond.wait_for( startedLock, std::chrono::seconds( 3 ),
+                                                       [&state] { return state.publicationStarted; } );
+      passed = compare_value( "QpaHistoryPublication task started", true, started ) && passed;
+    }
+    passed = compare_value( "QpaHistoryPublication running task remains counted", true, ctuTasksDone.isBlocked() ) && passed;
+    passed = compare_value( "QpaHistoryPublication finish stays blocked", true, finishDone.isBlocked() ) && passed;
+    passed = compare_value( "QpaHistoryPublication no premature finalization", false, state.finalized.load() ) && passed;
+    passed = compare_value( "QpaHistoryPublication no publication outside GOP mutex", false, state.pic.qpaHistoryReady ) && passed;
+    gopLock.unlock();
+    finishDone.wait();
+    ctuTasksDone.wait();
+    passed = compare_value( "QpaHistoryPublication deleted parameter before finalization", true, state.orderedFinish ) && passed;
+    passed = compare_value( "QpaHistoryPublication finalized after publication", true, state.finalized.load() ) && passed;
+    state.pic.reset();
+  }
+  return passed;
+}
+
+static bool test_QpaHistoryPublication()
+{
+  bool passed = test_CtuEncodeCompletionOrder();
+  passed = test_CtuEncodeCompletionWrites() && passed;
+  return test_QpaHistoryPublicationLifetime() && passed;
+}
+
+namespace vvenc {
+
+struct EncGOPIfpAdmissionTest
+{
+  class AdmissionStage : public EncGOP
+  {
+  public:
+    explicit AdmissionStage( MsgLog& msg ) : EncGOP( msg ) {}
+    using EncStage::canRunStage;
+    using EncStage::isFlushing;
+
+  protected:
+    void initPicture( Picture* ) override {}
+  };
+
+  enum class StageWait { NoQueue, BelowThresholdWork, BelowThresholdOutput, ThresholdWork, FlushWork };
+
+  MsgLog msg;
+  VVEncCfg cfg;
+  std::array<GOPEntry, 4> entries;
+  std::array<Picture, 4> pics;
+  std::array<Slice, 4> slices;
+  std::vector<std::unique_ptr<EncPicture>> heldEncoders;
+  std::vector<std::unique_ptr<PicShared>> stageShared;
+  bool passed = true;
+  AdmissionStage gop;
+
+  EncGOPIfpAdmissionTest() : gop( msg )
+  {
+    vvenc_config_default( &cfg );
+    cfg.m_numSlicesInPic = 2;
+    cfg.m_ifpLines = 1;
+    cfg.m_ifp = 1;
+    cfg.m_numThreads = 2;
+    cfg.m_maxParallelFrames = 2;
+    cfg.m_usePerceptQPA = true;
+    cfg.m_internalUsePerceptQPATempFiltISlice = 2;
+    cfg.m_salienceBasedOpt = true;
+    cfg.m_alf = 0;
+    cfg.m_rateCap = false;
+    gop.m_pcEncCfg = &cfg;
+    const int pocs[] = { 0, 16, 8, 24 };
+    for( unsigned idx = 0; idx < pics.size(); ++idx )
+    {
+      entries[idx].setDefaultGOPEntry();
+      entries[idx].m_codingNum = idx;
+      pics[idx].gopEntry = &entries[idx];
+      pics[idx].poc = pocs[idx];
+      pics[idx].TLayer = idx == 2 ? 1 : 0;
+      pics[idx].slices.push_back( &slices[idx] );
+      slices[idx].pic = &pics[idx];
+      slices[idx].sliceType = idx == 0 ? VVENC_I_SLICE : idx == 2 ? VVENC_B_SLICE : VVENC_P_SLICE;
+    }
+    slices[1].numRefIdx[0] = 1;
+    slices[1].refPicList[0][0] = &pics[0];
+    slices[2].numRefIdx[0] = slices[2].numRefIdx[1] = 1;
+    slices[2].refPicList[0][0] = &pics[0];
+    slices[2].refPicList[1][0] = &pics[1];
+    pics[0].hasEncoderReservation = true;
+    gop.m_procList = { &pics[1], &pics[2] };
+    gop.m_gopEncListOutput = { &pics[0], &pics[1], &pics[2] };
+    for( unsigned idx = 0; idx < 2; ++idx )
+      gop.m_freePicEncoderList.push_back( new EncPicture );
+    setFreeEncoders( 1 );
+  }
+
+  ~EncGOPIfpAdmissionTest()
+  {
+    setFreeEncoders( 2 );
+    gop.m_procList.clear();
+    gop.m_gopEncListOutput.clear();
+    gop.freePicList();
+    // freePicList destroys stage pictures without releasing their shared references.
+    for( auto& shared : stageShared )
+      if( shared->isUsed() ) shared->decUsed();
+  }
+
+  void addStagePictures( unsigned count, bool flush )
+  {
+    std::array<int16_t, 16 * 16> pixels{};
+    vvencYUVBuffer input{};
+    input.planes[0] = { pixels.data(), 16, 16, 16 };
+    for( unsigned idx = 0; idx < count; ++idx )
+    {
+      stageShared.emplace_back( new PicShared );
+      PicShared& shared = *stageShared.back();
+      shared.create( -1, CHROMA_400, Size( 16, 16 ), false, true );
+      shared.reuse( idx, &input );
+      shared.m_gopEntry.m_codingNum = idx;
+      shared.m_gopEntry.m_isValid = true;
+      gop.addPicSorted( &shared, flush );
+      expect( "stage queue holds shared picture", true, shared.isUsed() );
+    }
+  }
+
+  void setFreeEncoders( unsigned count )
+  {
+    while( gop.m_freePicEncoderList.size() > count )
+    {
+      heldEncoders.emplace_back( gop.m_freePicEncoderList.front() );
+      gop.m_freePicEncoderList.pop_front();
+    }
+    while( gop.m_freePicEncoderList.size() < count )
+    {
+      gop.m_freePicEncoderList.push_back( heldEncoders.back().release() );
+      heldEncoders.pop_back();
+    }
+  }
+
+  void expect( const std::string& name, bool expected, bool actual )
+  {
+    passed = compare_value( "QpaHistoryAdmission " + name, expected, actual ) && passed;
+  }
+
+  Picture* firstReady() const
+  {
+    const auto it = std::find_if( gop.m_procList.begin(), gop.m_procList.end(),
+                                 [this]( const Picture* pic ) { return gop.xIsPictureReady( *pic ); } );
+    return it == gop.m_procList.end() ? nullptr : *it;
+  }
+
+  static bool testAdmissionOrder()
+  {
+    EncGOPIfpAdmissionTest t;
+    auto& p0 = t.pics[0];
+    auto& p16 = t.pics[1];
+    auto& p8 = t.pics[2];
+    t.expect( "cap two has one running encoder", false, t.gop.xEncodersFinished() );
+    t.expect( "POC16 waits for earlier TL0 history", false, t.gop.xIsPictureReady( p16 ) );
+    t.expect( "POC8 waits for unreserved L1 producer", false, t.gop.xIsPictureReady( p8 ) );
+    t.expect( "blocked list has no first eligible picture", true, t.firstReady() == nullptr );
+    t.expect( "blocked list cannot use free capacity", false, t.gop.xHasRunnablePictures() );
+    t.expect( "blocked list cannot make IFP progress", false, t.gop.xIfpProgressReady() );
+    p0.qpaHistoryReady = true;
+    t.expect( "history admits POC16 before reconstruction", true, t.gop.xIsPictureReady( p16 ) );
+    t.expect( "history does not reserve POC16 for POC8", false, t.gop.xIsPictureReady( p8 ) );
+    t.expect( "first eligible remains POC16", true, t.firstReady() == &p16 );
+    t.gop.m_procList = { &p8, &p16 };
+    t.expect( "find_if skips blocked head without reordering", true, t.firstReady() == &p16 );
+    t.expect( "runnable search includes eligible picture after blocked head", true, t.gop.xHasRunnablePictures() );
+    t.gop.m_procList = { &p16, &p8 };
+    t.expect( "history makes pending work runnable", true, t.gop.xHasRunnablePictures() );
+    t.expect( "history permits IFP progress", true, t.gop.xIfpProgressReady() );
+    p16.qpaHistoryReady = true;
+    t.expect( "producer history alone cannot admit POC8", false, t.gop.xIsPictureReady( p8 ) );
+    p16.hasEncoderReservation = true;
+    t.expect( "reserved POC16 admits POC8", true, t.gop.xIsPictureReady( p8 ) );
+    t.expect( "two eligible pictures retain list order", true, t.firstReady() == &p16 );
+    t.gop.m_procList = { &p8, &p16 };
+    t.expect( "find_if does not sort by POC or coding number", true, t.firstReady() == &p8 );
+    t.gop.m_procList = { &p16, &p8 };
+    t.gop.m_procList.pop_front();
+    t.expect( "next eligible after POC16 removal is POC8", true, t.firstReady() == &p8 );
+    t.expect( "POC0 still running", false, p0.isReconstructed );
+    t.expect( "POC16 still running", false, p16.isReconstructed );
+    return t.passed;
+  }
+
+  static bool testReferences()
+  {
+    EncGOPIfpAdmissionTest t;
+    auto& p0 = t.pics[0];
+    auto& p16 = t.pics[1];
+    auto& p8 = t.pics[2];
+    auto& inactive = t.pics[3];
+    auto& slice = t.slices[2];
+    p0.qpaHistoryReady = true;
+    p16.hasEncoderReservation = true;
+    slice.numRefIdx[0] = slice.numRefIdx[1] = 2;
+    for( int list = 0; list < NUM_REF_PIC_LIST_01; ++list )
+    {
+      slice.refPicList[list][1] = slice.refPicList[list][0];
+      slice.refPicList[list][2] = &inactive;
+    }
+    t.expect( "duplicate active references and inactive entries", true, t.gop.xIsPictureReady( p8 ) );
+    for( int list = 0; list < NUM_REF_PIC_LIST_01; ++list )
+    {
+      Picture* saved = slice.refPicList[list][1];
+      slice.refPicList[list][1] = &inactive;
+      t.expect( "checks every active entry in L" + std::to_string( list ), false, t.gop.xIsPictureReady( p8 ) );
+      slice.refPicList[list][1] = saved;
+    }
+    p0.hasEncoderReservation = false;
+    t.expect( "unreserved L0 blocks despite reserved L1", false, t.gop.xIsPictureReady( p8 ) );
+    p0.isReconstructed = true;
+    t.expect( "terminal L0 accepts false reservation", true, t.gop.xIsPictureReady( p8 ) );
+    p16.hasEncoderReservation = false;
+    p16.qpaHistoryReady = true;
+    t.expect( "unreserved L1 blocks despite reconstructed L0", false, t.gop.xIsPictureReady( p8 ) );
+    p16.isReconstructed = true;
+    t.expect( "terminal L1 accepts false reservation", true, t.gop.xIsPictureReady( p8 ) );
+    slice.sliceType = VVENC_I_SLICE;
+    slice.numRefIdx[0] = slice.numRefIdx[1] = 0;
+    slice.refPicList[0][0] = slice.refPicList[1][0] = &inactive;
+    t.expect( "all-intra active reference gate is vacuous", true, t.gop.xIsPictureReady( p8 ) );
+    p8.TLayer = 0;
+    p0.isReconstructed = p0.qpaHistoryReady = false;
+    t.expect( "all-intra still observes independent TL0 history", false, t.gop.xIsPictureReady( p8 ) );
+    p0.qpaHistoryReady = true;
+    t.expect( "all-intra admits published history", true, t.gop.xIsPictureReady( p8 ) );
+    slice.sliceType = VVENC_B_SLICE;
+    slice.numRefIdx[1] = 1;
+    p8.TLayer = 1;
+    for( unsigned mode = 0; mode < 3; ++mode )
+    {
+      t.cfg.m_usePerceptQPA = mode != 0;
+      t.cfg.m_internalUsePerceptQPATempFiltISlice = mode == 1 ? 1 : 2;
+      t.cfg.m_salienceBasedOpt = mode != 2;
+      t.expect( "source gate independent of QPA mode " + std::to_string( mode ), false,
+                t.gop.xIsPictureReady( p8 ) );
+    }
+    slice.refPicList[1][0] = &p16;
+    p0.isReconstructed = true;
+    p16.isReconstructed = false;
+    p16.hasEncoderReservation = true;
+    t.cfg.m_ifp = 0;
+    t.expect( "non-IFP reconstruction gate survives reservation", false, t.gop.xIsPictureReady( p8 ) );
+    p16.isReconstructed = true;
+    t.expect( "non-IFP reconstructed references admitted", true, t.gop.xIsPictureReady( p8 ) );
+    return t.passed;
+  }
+
+  static bool testHistoryScope()
+  {
+    EncGOPIfpAdmissionTest t;
+    auto& earlier = t.pics[0];
+    auto& candidate = t.pics[1];
+    auto& other = t.pics[2];
+    auto& later = t.pics[3];
+    t.slices[1].numRefIdx[0] = 0;
+    t.slices[1].sliceType = VVENC_I_SLICE;
+    earlier.poc = 32;
+    other.TLayer = 1;
+    t.entries[2].m_codingNum = -1;
+    t.gop.m_gopEncListOutput = { &later, &other, &candidate, &earlier };
+    t.expect( "history uses coding number rather than POC or output position", false,
+              t.gop.xIsPictureReady( candidate ) );
+    earlier.qpaHistoryReady = true;
+    t.expect( "non-TL0, self and later coding numbers are ignored", true, t.gop.xIsPictureReady( candidate ) );
+    other.TLayer = 0;
+    t.entries[2].m_codingNum = t.entries[1].m_codingNum;
+    t.expect( "equal coding number is not earlier history", true, t.gop.xIsPictureReady( candidate ) );
+    t.entries[2].m_codingNum = 0;
+    t.expect( "every earlier TL0 must publish history", false, t.gop.xIsPictureReady( candidate ) );
+    other.qpaHistoryReady = true;
+    t.expect( "all earlier TL0 publications suffice", true, t.gop.xIsPictureReady( candidate ) );
+    earlier.qpaHistoryReady = false;
+    earlier.isReconstructed = true;
+    t.expect( "terminal earlier TL0 needs no history flag", true, t.gop.xIsPictureReady( candidate ) );
+    earlier.isReconstructed = other.qpaHistoryReady = false;
+    candidate.TLayer = 1;
+    t.expect( "non-TL0 candidate bypasses history", true, t.gop.xIsPictureReady( candidate ) );
+    candidate.TLayer = 0;
+    for( unsigned mode = 0; mode < 3; ++mode )
+    {
+      t.cfg.m_usePerceptQPA = mode != 0;
+      t.cfg.m_internalUsePerceptQPATempFiltISlice = mode == 1 ? 1 : 2;
+      t.cfg.m_salienceBasedOpt = mode != 2;
+      t.expect( "disabled history prerequisite " + std::to_string( mode ), true,
+                t.gop.xIsPictureReady( candidate ) );
+    }
+    return t.passed;
+  }
+
+  static bool testLegacyScope()
+  {
+    struct Scope { unsigned slices; int ifp; int lines; const char* name; };
+    const Scope scopes[] = { { 2, 0, 0, "C" }, { 2, 1, 0, "D" },
+                             { 1, 0, 0, "Ns1 serial" }, { 1, 1, 1, "Ns1 IFP" } };
+    bool passed = true;
+    for( const auto& scope : scopes )
+    {
+      EncGOPIfpAdmissionTest t;
+      t.cfg.m_numSlicesInPic = scope.slices;
+      t.cfg.m_ifp = scope.ifp;
+      t.cfg.m_ifpLines = scope.lines;
+      auto& p0 = t.pics[0];
+      auto& p16 = t.pics[1];
+      auto& p8 = t.pics[2];
+      const std::string name = std::string( scope.name ) + " ";
+      p0.qpaHistoryReady = true;
+      t.expect( name + "reserved reference preserves old readiness", scope.slices == 1 && scope.ifp != 0,
+                t.gop.xIsPictureReady( p16 ) );
+      p0.isReconstructed = true;
+      t.expect( name + "reconstructed reference admits TL0", true, t.gop.xIsPictureReady( p16 ) );
+      t.expect( name + "unreserved producer preserves old IFP scope", scope.ifp != 0,
+                t.gop.xIsPictureReady( p8 ) );
+      p16.hasEncoderReservation = true;
+      t.expect( name + "reservation does not replace non-IFP reconstruction", scope.ifp != 0,
+                t.gop.xIsPictureReady( p8 ) );
+      p16.isReconstructed = true;
+      t.expect( name + "reconstructed producers admitted", true, t.gop.xIsPictureReady( p8 ) );
+      t.slices[1].numRefIdx[0] = 0;
+      p16.isReconstructed = p16.hasEncoderReservation = false;
+      p0.isReconstructed = false;
+      t.expect( name + "history is not early accepted outside E", scope.slices == 1,
+                t.gop.xIsPictureReady( p16 ) );
+      p0.isReconstructed = true;
+      p0.qpaHistoryReady = false;
+      t.expect( name + "terminal TL0 accepted without publication", true, t.gop.xIsPictureReady( p16 ) );
+      passed = t.passed && passed;
+    }
+    return passed;
+  }
+
+  static bool testProgressPredicates()
+  {
+    EncGOPIfpAdmissionTest t;
+    auto& front = t.pics[0];
+    auto& producer = t.pics[1];
+    auto& consumer = t.pics[2];
+    t.gop.m_procList.clear();
+    t.gop.m_gopEncListOutput.clear();
+    for( unsigned free : { 0u, 1u, 2u } )
+    {
+      t.setFreeEncoders( free );
+      t.expect( "empty processing list is not runnable", false, t.gop.xHasRunnablePictures() );
+      t.expect( "empty output and processing lists progress only when all finished", free == 2,
+                t.gop.xIfpProgressReady() );
+    }
+    t.cfg.m_numThreads = 0;
+    t.expect( "actual wait returns false when all encoders finished", false, t.gop.waitForFreeEncoders() );
+    t.cfg.m_numThreads = 2;
+    t.setFreeEncoders( 1 );
+    t.gop.m_gopEncListOutput = { &front, &producer };
+    producer.isReconstructed = true;
+    t.expect( "later reconstructed output cannot bypass front", false, t.gop.xIfpProgressReady() );
+    front.qpaHistoryReady = true;
+    t.expect( "front history is not terminal output", false, t.gop.xIfpProgressReady() );
+    t.setFreeEncoders( 0 );
+    front.isReconstructed = true;
+    t.expect( "ordered output progresses with no free encoder", true, t.gop.xIfpProgressReady() );
+    front.isReconstructed = producer.isReconstructed = false;
+    t.gop.m_gopEncListOutput.clear();
+    t.gop.m_procList = { &consumer };
+    t.setFreeEncoders( 1 );
+    t.expect( "consumer not ready despite free capacity", false, t.gop.xHasRunnablePictures() );
+    t.expect( "free capacity alone cannot satisfy progress", false, t.gop.xIfpProgressReady() );
+    producer.hasEncoderReservation = true;
+    t.expect( "free encoder plus eligible consumer is runnable", true, t.gop.xHasRunnablePictures() );
+    t.expect( "free encoder plus eligible consumer permits progress", true, t.gop.xIfpProgressReady() );
+    t.setFreeEncoders( 0 );
+    t.expect( "eligibility independent of available encoder", true, t.gop.xIsPictureReady( consumer ) );
+    t.expect( "eligible consumer needs free encoder", false, t.gop.xHasRunnablePictures() );
+    t.expect( "eligible consumer alone cannot satisfy progress", false, t.gop.xIfpProgressReady() );
+    producer.hasEncoderReservation = false;
+    t.setFreeEncoders( 2 );
+    t.expect( "all finished does not imply runnable consumer", false, t.gop.xHasRunnablePictures() );
+    t.expect( "all finished permits progress with blocked consumer", true, t.gop.xIfpProgressReady() );
+    return t.passed;
+  }
+
+  static bool testPictureReset()
+  {
+    EncGOPIfpAdmissionTest t;
+    Picture pic;
+    t.expect( "constructor clears history", false, pic.qpaHistoryReady );
+    t.expect( "constructor clears reservation", false, pic.hasEncoderReservation );
+    for( unsigned generation = 0; generation < 2; ++generation )
+    {
+      pic.qpaHistoryReady = pic.hasEncoderReservation = pic.isReconstructed = true;
+      pic.reset();
+      t.expect( "reset clears history", false, pic.qpaHistoryReady );
+      t.expect( "reset clears reservation", false, pic.hasEncoderReservation );
+      t.expect( "reset clears terminal reconstruction", false, pic.isReconstructed );
+    }
+    return t.passed;
+  }
+
+  static bool testActualWait( bool alreadyPublished, StageWait stageWait = StageWait::NoQueue )
+  {
+    EncGOPIfpAdmissionTest t;
+    const bool belowThreshold = stageWait == StageWait::BelowThresholdWork || stageWait == StageWait::BelowThresholdOutput;
+    std::string name = alreadyPublished ? "pre-published wait " : "notified wait ";
+    switch( stageWait )
+    {
+    case StageWait::BelowThresholdWork:   name = "below-threshold runnable wait "; break;
+    case StageWait::BelowThresholdOutput: name = "below-threshold ordered-output wait "; break;
+    case StageWait::ThresholdWork:        name = "threshold pre-published wait "; break;
+    case StageWait::FlushWork:            name = "flush pre-published wait "; break;
+    default: break;
+    }
+    if( stageWait != StageWait::NoQueue )
+    {
+      t.gop.initStage( t.cfg, 2, 0, false, false, true );
+      AccessUnitList auList;
+      const bool flush = stageWait == StageWait::FlushWork;
+      if( flush )
+      {
+        t.expect( name + "empty flush makes no progress", false, t.gop.runStage( true, auList ) );
+        t.expect( name + "empty flush cannot run", false, t.gop.canRunStage( true ) );
+      }
+      t.addStagePictures( stageWait == StageWait::ThresholdWork ? 2 : 1, flush );
+      t.expect( name + "nonflush queue threshold", stageWait == StageWait::ThresholdWork, t.gop.canRunStage( false ) );
+      t.expect( name + "actual stage readiness", !belowThreshold, t.gop.canRunStage( t.gop.isFlushing() ) );
+      if( belowThreshold )
+        t.expect( name + "runStage cannot consume progress", false, t.gop.runStage( false, auList ) );
+      if( stageWait == StageWait::BelowThresholdOutput )
+      {
+        t.gop.m_procList.clear();
+        t.pics[0].hasEncoderReservation = false;
+        t.pics[0].isReconstructed = true;
+      }
+    }
+    if( alreadyPublished )
+    {
+      std::lock_guard<std::mutex> lock( t.gop.m_gopEncMutex );
+      t.pics[0].qpaHistoryReady = true;
+      t.gop.m_gopEncCond.notify_all();
+    }
+    std::mutex mutex;
+    std::condition_variable cond;
+    bool started = false, done = false, result = false, threw = false;
+    std::thread waiter( [&] {
+      {
+        std::lock_guard<std::mutex> lock( mutex );
+        started = true;
+        cond.notify_all();
+      }
+      try
+      {
+        result = t.gop.waitForFreeEncoders();
+      }
+      catch( ... )
+      {
+        threw = true;
+      }
+      {
+        std::lock_guard<std::mutex> lock( mutex );
+        done = true;
+        cond.notify_all();
+      }
+    } );
+    const auto waitDone = [&]( std::chrono::milliseconds timeout ) {
+      std::unique_lock<std::mutex> lock( mutex );
+      return cond.wait_for( lock, timeout, [&] { return done; } );
+    };
+    {
+      std::unique_lock<std::mutex> lock( mutex );
+      t.expect( name + "worker starts within deadline", true,
+                cond.wait_for( lock, std::chrono::seconds( 3 ), [&] { return started; } ) );
+    }
+    if( !alreadyPublished )
+    {
+      for( unsigned notification = 0; notification < 4; ++notification )
+      {
+        {
+          std::lock_guard<std::mutex> lock( t.gop.m_gopEncMutex );
+          t.expect( name + "predicate false before publication", false, t.gop.xIfpProgressReady() );
+          t.gop.m_gopEncCond.notify_all();
+        }
+        const bool woke = waitDone( std::chrono::milliseconds( 25 ) );
+        t.expect( name + "spurious notification cannot return", false, woke );
+        if( woke ) break;
+      }
+      {
+        std::lock_guard<std::mutex> lock( t.gop.m_gopEncMutex );
+        t.pics[0].qpaHistoryReady = true;
+        t.gop.m_gopEncCond.notify_all();
+      }
+    }
+    if( belowThreshold )
+    {
+      for( unsigned notification = 0; notification < 4; ++notification )
+      {
+        {
+          std::lock_guard<std::mutex> lock( t.gop.m_gopEncMutex );
+          t.expect( name + "encoders still running", false, t.gop.xEncodersFinished() );
+          t.expect( name + "IFP progress already ready", true, t.gop.xIfpProgressReady() );
+          t.expect( name + "runnable work versus output-only progress", stageWait == StageWait::BelowThresholdWork,
+                    t.gop.xHasRunnablePictures() );
+          t.gop.m_gopEncCond.notify_all();
+        }
+        const bool woke = waitDone( std::chrono::milliseconds( 25 ) );
+        t.expect( name + "wait stays blocked despite ready progress", false, woke );
+        if( woke ) break;
+      }
+      {
+        std::lock_guard<std::mutex> lock( t.gop.m_gopEncMutex );
+        t.pics[0].hasEncoderReservation = false;
+        t.pics[0].isReconstructed = true;
+        t.setFreeEncoders( 2 );
+        t.gop.m_gopEncCond.notify_all();
+      }
+    }
+    const bool completed = waitDone( std::chrono::seconds( 3 ) );
+    t.expect( name + ( belowThreshold ? "actual wait completes after terminal drain" : "actual wait completes without producer finish" ),
+              true, completed );
+    if( !completed )
+    {
+      {
+        std::lock_guard<std::mutex> lock( t.gop.m_gopEncMutex );
+        for( auto& pic : t.pics )
+          pic.qpaHistoryReady = pic.hasEncoderReservation = pic.isReconstructed = true;
+        t.setFreeEncoders( 2 );
+      }
+      bool rescued = false;
+      for( unsigned attempt = 0; attempt < 30 && !rescued; ++attempt )
+      {
+        {
+          std::lock_guard<std::mutex> lock( t.gop.m_gopEncMutex );
+          t.gop.m_gopEncCond.notify_all();
+        }
+        rescued = waitDone( std::chrono::milliseconds( 100 ) );
+      }
+      // A broken wait must not hang the harness on an unbounded thread join.
+      if( !rescued )
+      {
+        std::cerr << "QpaHistoryAdmission " << name << "rescue deadline exceeded\n";
+        std::abort();
+      }
+    }
+    waiter.join();
+    t.expect( name + "does not throw", false, threw );
+    t.expect( name + "returns true after waiting", true, result );
+    if( completed )
+    {
+      std::lock_guard<std::mutex> lock( t.gop.m_gopEncMutex );
+      if( belowThreshold )
+      {
+        t.expect( name + "all encoders drained", true, t.gop.xEncodersFinished() );
+        t.expect( name + "stage remains below threshold", false, t.gop.canRunStage( t.gop.isFlushing() ) );
+      }
+      else
+      {
+        t.expect( name + "producer remains unreconstructed", false, t.pics[0].isReconstructed );
+        t.expect( name + "pending producer remains unreserved", false, t.pics[1].hasEncoderReservation );
+        t.expect( name + "not all encoders finished", false, t.gop.xEncodersFinished() );
+        t.expect( name + "history makes POC16 runnable", true, t.gop.xHasRunnablePictures() );
+        t.expect( name + "POC8 remains blocked", false, t.gop.xIsPictureReady( t.pics[2] ) );
+      }
+    }
+    return t.passed;
+  }
+};
+
+}
+
+static bool test_QpaHistoryAdmission()
+{
+  bool passed = EncGOPIfpAdmissionTest::testAdmissionOrder();
+  passed = EncGOPIfpAdmissionTest::testReferences() && passed;
+  passed = EncGOPIfpAdmissionTest::testHistoryScope() && passed;
+  passed = EncGOPIfpAdmissionTest::testLegacyScope() && passed;
+  passed = EncGOPIfpAdmissionTest::testProgressPredicates() && passed;
+  passed = EncGOPIfpAdmissionTest::testPictureReset() && passed;
+  passed = EncGOPIfpAdmissionTest::testActualWait( true ) && passed;
+  passed = EncGOPIfpAdmissionTest::testActualWait( false ) && passed;
+  using StageWait = EncGOPIfpAdmissionTest::StageWait;
+  for( auto stageWait : { StageWait::BelowThresholdWork, StageWait::BelowThresholdOutput, StageWait::ThresholdWork, StageWait::FlushWork } )
+    passed = EncGOPIfpAdmissionTest::testActualWait( true, stageWait ) && passed;
+  return passed;
+}
+
 bool test_ThreadPool();   // test_ThreadPool.cpp
 
 struct UnitTestEntry
@@ -9597,7 +11334,10 @@ static const UnitTestEntry test_suites[] = {
     { "FGAnalyzerBrightLevels", test_FGAnalyzerBrightLevels },
     { "CuTreeRefs", test_CuTreeRefs },
     { "ThreadPool", test_ThreadPool },
+    { "QpaHistoryPublication", test_QpaHistoryPublication },
+    { "QpaHistoryAdmission", test_QpaHistoryAdmission },
     { "RefreshMarking", test_RefreshMarking },
+    { "MultiSliceMap", test_MultiSliceMap },
 };
 
 struct UnitTestArgs

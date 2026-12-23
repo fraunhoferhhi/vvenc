@@ -288,6 +288,11 @@ protected:
   virtual void startReadyPictures();
 
 private:
+  friend struct EncGOPIfpAdmissionTest;
+  bool xIsPictureReady               ( const Picture& pic ) const;
+  bool xHasRunnablePictures          () const;
+  bool xIfpProgressReady             ();
+  void xAddPublishHistoryTask         ( bool ( *task )( int, void* ), EncPicture* picEncoder, Picture* pic );
   void xUpdateRasInit                 ( Slice* slice );
   void xProcessPictures               ( AccessUnitList& auList, PicList& doneList );
   bool xIsLockStep                    () const;

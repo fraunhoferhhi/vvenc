@@ -97,6 +97,7 @@ class EncPicture
     void compressPicture        ( Picture& pic, EncGOP& gopEncoder );
     void finalizeReference      ( Picture& pic );   // first: what the referencing pictures read (then isReconstructed)
     void finalizePicture        ( Picture& pic );   // then: slice data, distortion, cleanup (then isEncoded)
+    const Barrier& getCtuEncodeDoneBarrier() const { return m_SliceEncoder.getCtuEncodeDoneBarrier(); }
 
   protected:
     void xCopyApsToGlobal       ( Picture& pic );

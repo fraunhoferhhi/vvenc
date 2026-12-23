@@ -562,7 +562,6 @@ template<DeblockEdgeDir edgeDir>
 void xSetMaxFilterLengthPQForCodingSubBlocks( const CodingUnit& cu );
 
 
-LFCUParam xGetLoopfilterParam               ( const CodingUnit& cu );
   
 bool isCrossedByVirtualBoundaries           ( const SPS* pps, const Area& area, int& numHorVirBndry, int& numVerVirBndry, int horVirBndryPos[], int verVirBndryPos[] );
 void xDeriveEdgefilterParam                 ( const Position pos, const int numVerVirBndry, const int numHorVirBndry, const int verVirBndryPos[], const int horVirBndryPos[], bool& verEdgeFilter, bool& horEdgeFilter );

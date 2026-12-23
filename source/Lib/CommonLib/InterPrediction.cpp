@@ -926,6 +926,7 @@ void InterPredInterpolation::xPredInterBlk( const ComponentID compID, const Codi
     dstBuf.buf    = backupDstBufPtr;
     dstBuf.stride = backupDstBufStride;
   }
+
 }
 
 void InterPredInterpolation::xApplyBDOF( PelBuf& yuvDst, const ClpRng& clpRng )

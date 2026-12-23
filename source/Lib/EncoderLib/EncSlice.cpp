@@ -55,6 +55,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/TimeProfiler.h"
 #include "CommonLib/dtrace_codingstruct.h"
 #include "Utilities/NoMallocThreadPool.h"
+#include "Utilities/MsgLog.h"
 
 #include <math.h>
 #include "vvenc/vvencCfg.h"
@@ -177,6 +178,7 @@ void ThreadRsrcPool::init( const VVEncCfg& encCfg, const SPS& sps, const PPS& pp
     }
   }
 }
+
 
 struct CtuEncParam
 {
@@ -306,6 +308,8 @@ void EncSlice::init( const VVEncCfg& encCfg,
   setArbitraryWppPattern( *pps.pcv, m_ctuAddrMap, 3 );
 
   const unsigned asuHeightInCtus = m_pALF->getAsuHeightInCtus();
+  CHECK( encCfg.m_ifp && pps.numTileRows > 1 && ( encCfg.m_alf || encCfg.m_ccalf ) && asuHeightInCtus != 1,
+         "IFP with multiple tile rows and ALF or CCALF requires an ALF unit of one CTU row" );
   const unsigned numDeriveLines  = encCfg.m_ifpLines ? 
     std::min( ((encCfg.m_ifpLines & (~(asuHeightInCtus - 1))) + asuHeightInCtus), pps.pcv->heightInCtus ) : pps.pcv->heightInCtus;
   m_alfDeriveCtu  = numDeriveLines * pps.pcv->widthInCtus - 1;
@@ -317,12 +321,17 @@ void EncSlice::initPic( Picture* pic )
 {
   Slice* slice = pic->cs->slice;
 
-  if( slice->pps->numTileCols * slice->pps->numTileRows > 1 )
+  if( slice->pps->numSlicesInPic > 1 )
+  {
+    slice->sliceMap = slice->pps->sliceMap[slice->independentSliceIdx];
+  }
+  else if( slice->pps->numTileCols * slice->pps->numTileRows > 1 )
   {
     slice->sliceMap = slice->pps->sliceMap[0];
   }
   else
   {
+    slice->sliceMap.initSliceMap();
     slice->sliceMap.addCtusToSlice( 0, pic->cs->pcv->widthInCtus, 0, pic->cs->pcv->heightInCtus, pic->cs->pcv->widthInCtus);
   }
 
@@ -882,13 +891,23 @@ void EncSlice::xProcessCtus( Picture* pic, const unsigned startCtuTsAddr, const 
 
   CHECK( idx != pcv.sizeInCtus, "array index out of bounds" );
 
+  m_publishQpaHistory = publishesQpaHistory( *m_pcEncCfg, pic->TLayer );
+  if( m_publishQpaHistory )
+    m_ctuEncodeCompletion.reset( pcv.sizeInCtus );
+
   // process ctu's until last ctu is done
   if( m_pcEncCfg->m_numThreads > 0 )
   {
-    // the picture started first gets free threads first: it frees its picture encoder soonest for the next ready picture
-    const int64_t taskPriority = 1 + pic->encStartOrder;
+    // The picture started first gets free threads first: it frees its picture encoder soonest for the next ready
+    // picture. Multi-slice IFP needs the opposite order: its whole point is that a picture reads the reference of the
+    // previous one line by line while that one still encodes, so its CTU tasks have to be ordered by CTU line, which
+    // interleaves the active pictures line by line. Ordering them by picture drains each picture before the next one
+    // reads a single reference sample, which leaves the line-wise overlap and its speedup on the table.
+    const bool rowMajorTasks = m_pcEncCfg->m_numSlicesInPic > 1 && m_pcEncCfg->m_ifpLines > 0;
     for( auto& ctuEncParam : ctuEncParams )
     {
+      const int64_t taskPriority = rowMajorTasks ? (int64_t) ctuEncParam.ctuPosY
+                                                 : (int64_t) ( 1 + pic->encStartOrder );
       m_threadPool->addBarrierTask( EncSlice::xProcessCtuTask<false>,
                                     &ctuEncParam,
                                     m_ctuTasksDoneCounter,
@@ -968,6 +987,7 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
   const PPS&       pps           = *slice.pps;
   const PreCalcValues& pcv       = *cs.pcv;
   const int ctuRsAddr            = ctuEncParam->ctuRsAddr;
+  const Slice& ctuSlice          = *pic->ctuSlice[ctuRsAddr];
   const int ctuPosX              = ctuEncParam->ctuPosX;
   const int ctuPosY              = ctuEncParam->ctuPosY;
   const int x                    = ctuPosX << pcv.maxCUSizeLog2;
@@ -1002,14 +1022,15 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
         if( syncLines )
         {
           const bool lineStart = ctuPosX == 0 || ( tileParallel && slice.pps->getTileIdx( ctuPosX, ctuPosY ) != slice.pps->getTileIdx( ctuPosX - 1, ctuPosY ) );
-          if( lineStart && !refPicCtuLineReady( slice, ctuPosY + (int)syncLines, pcv ) )
+          if( lineStart && !refPicCtuLineReady( ctuSlice, ctuPosY + (int)syncLines, pcv ) )
           {
             return false;
           }
         }
 
         // general wpp conditions, top and top-right ctu have to be encoded
-        if( encSlice->m_pcEncCfg->m_tileParallelCtuEnc && ctuPosY > 0 && slice.pps->getTileIdx( ctuPosX, ctuPosY ) != slice.pps->getTileIdx( ctuPosX, ctuPosY - 1 ) )
+        const bool qpaNeedsAbove = pps.numSlicesInPic > 1 && encSlice->m_pcEncCfg->m_internalUsePerceptQPATempFiltISlice == 2;
+        if( encSlice->m_pcEncCfg->m_tileParallelCtuEnc && !qpaNeedsAbove && ctuPosY > 0 && slice.pps->getTileIdx( ctuPosX, ctuPosY ) != slice.pps->getTileIdx( ctuPosX, ctuPosY - 1 ) )
           ; // allow parallel processing of CTU-encoding on independent tiles
         else if( ctuPosY > 0                                  && processStates[ ctuRsAddr - ctuStride     ] <= CTU_ENCODE )
           return false;
@@ -1053,6 +1074,8 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
         ITT_TASKEND( itt_domain_encode, itt_handle_ctuEncode );
 
         processStates[ ctuRsAddr ] = LF_VER;
+        if( encSlice->m_publishQpaHistory )
+          encSlice->m_ctuEncodeCompletion.complete();
       }
       break;
 
@@ -1227,9 +1250,11 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
       {
         // ensure all surrounding ctu's are filtered (ALF will use pixels of adjacent CTU's)
         // due to wpp condition above in SAO_FILTER, only right, bottom and bottom-right ctu have to be checked
-        if( checkCtuTaskNbRgt   ( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, SAO_FILTER ) ) return false;
-        if( checkCtuTaskNbBot   ( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, SAO_FILTER ) ) return false;
-        if( checkCtuTaskNbBotRgt( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, SAO_FILTER ) ) return false;
+        const bool waitAcrossBoundaries = pps.numSlicesInPic > 1;
+        if( checkCtuTaskNbRgt   ( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, SAO_FILTER, waitAcrossBoundaries ) ) return false;
+        if( checkCtuTaskNbBot   ( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, SAO_FILTER, waitAcrossBoundaries ) ) return false;
+        if( checkCtuTaskNbBotRgt( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, SAO_FILTER, 1, waitAcrossBoundaries ) ) return false;
+
 
         if( checkReadyState )
           return true;
@@ -1270,7 +1295,9 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
             {
               const int lastCtuInTileRow = y * pcv.widthInCtus + slice.pps->tileColBd[tileCol] + slice.pps->tileColWidth[tileCol] - 1;
               if( processStates[lastCtuInTileRow] <= ALF_GET_STATISTICS )
+              {
                 return false;
+              }
             }
           }
         }
@@ -1327,6 +1354,7 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
             return false;
         }
 
+
         if( checkReadyState )
           return true;
 
@@ -1358,6 +1386,7 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
       {
         // No wait for the lines above and below: the statistics read their luma from the pre-ALF copy, complete since
         // ALF_GET_STATISTICS waited for SAO below, and their chroma only inside this line
+
         if( checkReadyState )
           return true;
 
@@ -1398,7 +1427,9 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
             {
               const int lastCtuInTileRow = y * pcv.widthInCtus + slice.pps->tileColBd[tileCol] + slice.pps->tileColWidth[tileCol] - 1;
               if( processStates[lastCtuInTileRow] <= CCALF_GET_STATISTICS )
+              {
                 return false;
+              }
             }
           }
         }
@@ -1455,6 +1486,7 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
           if( checkCtuTaskNbTop( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, CCALF_RECONSTRUCT ) ) return false;
         }
 
+
         if( checkReadyState )
           return true;
 
@@ -1488,6 +1520,7 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
           // for IFP lines synchro, do an additional increment signaling that CTU row is ready
           if( syncLines )
             ++(pic->m_tileColsDone->at( ctuPosY ));
+
         }
 
         // perform finish only once for whole picture
@@ -1537,12 +1570,12 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
   return false;
 }
 
-void EncSlice::encodeSliceData( Picture* pic )
+void EncSlice::encodeSliceData( Picture* pic, int sliceIdx )
 {
   CodingStructure& cs              = *pic->cs;
   Slice* const slice               = cs.slice;
+  const uint32_t numCtuInSlice     = slice->sliceMap.numCtuInSlice;
   const uint32_t startCtuTsAddr    = slice->sliceMap.ctuAddrInSlice[0];
-  const uint32_t boundingCtuTsAddr = cs.pcv->sizeInCtus;
   const bool wavefrontsEnabled     = slice->sps->entropyCodingSyncEnabled;
 
   // this ensures that independently encoded bitstream chunks can be combined to bit-equal
@@ -1560,16 +1593,25 @@ void EncSlice::encodeSliceData( Picture* pic )
   const PreCalcValues& pcv        = *cs.pcv;
   const uint32_t widthInCtus      = pcv.widthInCtus;
   uint32_t uiSubStrm              = 0;
-  const int numSubstreamsColumns  = slice->pps->numTileCols;
-  const int numSubstreamRows      = slice->sps->entropyCodingSyncEnabled ? pic->cs->pcv->heightInCtus : slice->pps->numTileRows;
-  const int numSubstreams         = std::max<int>( numSubstreamRows * numSubstreamsColumns, 0/*(int)pic->brickMap->bricks.size()*/ );
+  uint32_t numSubstreams         = 1;
+  for( uint32_t i = 1; i < numCtuInSlice; i++ )
+  {
+    const uint32_t previous = slice->sliceMap.ctuAddrInSlice[i - 1];
+    const uint32_t current  = slice->sliceMap.ctuAddrInSlice[i];
+    if( slice->pps->getTileIdx( previous ) != slice->pps->getTileIdx( current )
+        || ( wavefrontsEnabled && previous / widthInCtus != current / widthInCtus ) )
+    {
+      numSubstreams++;
+    }
+  }
   std::vector<OutputBitstream> substreamsOut( numSubstreams );
 
   slice->clearSubstreamSizes();
 
-  for( uint32_t ctuTsAddr = startCtuTsAddr; ctuTsAddr < boundingCtuTsAddr; ctuTsAddr++ )
+  for( uint32_t ctuIdx = 0; ctuIdx < numCtuInSlice; ctuIdx++ )
   {
-    const uint32_t ctuRsAddr            = slice->sliceMap.ctuAddrInSlice[ctuTsAddr];
+    const uint32_t ctuTsAddr            = startCtuTsAddr + ctuIdx;
+    const uint32_t ctuRsAddr            = slice->sliceMap.ctuAddrInSlice[ctuIdx];
     const uint32_t ctuXPosInCtus        = ctuRsAddr % widthInCtus;
     const uint32_t ctuYPosInCtus        = ctuRsAddr / widthInCtus;
     const uint32_t tileXPosInCtus       = slice->pps->tileColBd[cs.pps->ctuToTileCol[ctuXPosInCtus]];
@@ -1615,9 +1657,10 @@ void EncSlice::encodeSliceData( Picture* pic )
     }
 
     // terminate the sub-stream, if required (end of slice-segment, end of tile, end of wavefront-CTU-row):
-    bool isMoreCTUsinSlice = ctuTsAddr != (boundingCtuTsAddr - 1);
-    bool isLastCTUinTile   = isMoreCTUsinSlice && slice->pps->getTileIdx( ctuRsAddr ) != slice->pps->getTileIdx( slice->sliceMap.ctuAddrInSlice[ctuTsAddr+1] );
-    bool isLastCTUinWPP    = wavefrontsEnabled && isMoreCTUsinSlice && !isLastCTUinTile && ( (slice->sliceMap.ctuAddrInSlice[ctuTsAddr+1] % widthInCtus) == cs.pps->tileColBd[cs.pps->ctuToTileCol[slice->sliceMap.ctuAddrInSlice[ctuTsAddr+1] % widthInCtus]] ); //TODO: adjust tile bound condition
+    bool isMoreCTUsinSlice = ctuIdx + 1 < numCtuInSlice;
+    const uint32_t nextCtuRsAddr = isMoreCTUsinSlice ? slice->sliceMap.ctuAddrInSlice[ctuIdx+1] : 0;
+    bool isLastCTUinTile   = isMoreCTUsinSlice && slice->pps->getTileIdx( ctuRsAddr ) != slice->pps->getTileIdx( nextCtuRsAddr );
+    bool isLastCTUinWPP    = wavefrontsEnabled && isMoreCTUsinSlice && !isLastCTUinTile && ( ( nextCtuRsAddr % widthInCtus ) == cs.pps->tileColBd[cs.pps->ctuToTileCol[ nextCtuRsAddr % widthInCtus ]] ); //TODO: adjust tile bound condition
 
     if (isLastCTUinWPP || !isMoreCTUsinSlice || isLastCTUinTile )         // this the the last CTU of either tile/brick/WPP/slice
     {
@@ -1645,7 +1688,7 @@ void EncSlice::encodeSliceData( Picture* pic )
   }
 
   // concatenate substreams
-  OutputBitstream& outStream = pic->sliceDataStreams[ 0/*slice->sliceIdx*/ ];
+  OutputBitstream& outStream = pic->sliceDataStreams[ sliceIdx ];
   for ( int i = 0; i < slice->getNumberOfSubstreamSizes() + 1; i++ )
   {
     outStream.addSubstream( &(substreamsOut[ i ]) );

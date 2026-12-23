@@ -389,6 +389,9 @@ void EncLib::xInitRCCfg()
 
   // fixed-QP encoding in first rate control pass
   m_firstPassCfg.m_RCTargetBitrate = 0;
+#if TILES_IFP_2PRC_HOTFIX
+  bool firstPassSingleTile = false;
+#endif
   if( m_firstPassCfg.m_FirstPassMode > 2 )
   {
     m_firstPassCfg.m_SourceWidth  = ( m_encCfg.m_SourceWidth  >> 1 ) & ( ~7 );
@@ -396,13 +399,21 @@ void EncLib::xInitRCCfg()
     m_firstPassCfg.m_PadSourceWidth  = m_firstPassCfg.m_SourceWidth;
     m_firstPassCfg.m_PadSourceHeight = m_firstPassCfg.m_SourceHeight;
 #if TILES_IFP_2PRC_HOTFIX
-    if( m_firstPassCfg.m_ifp && (m_firstPassCfg.m_numTileCols > 1 || m_firstPassCfg.m_numTileRows > 1) )
+    firstPassSingleTile = m_firstPassCfg.m_ifp && ( m_firstPassCfg.m_numTileCols > 1 || m_firstPassCfg.m_numTileRows > 1
+                                  || m_firstPassCfg.m_numExpTileCols || m_firstPassCfg.m_numExpTileRows );
+    if( firstPassSingleTile )
     {
       // due to sub-sampling, expected different tile configuration in cfg (m_tileRowHeight[], m_tileColumnWidth[])
       // currently, disable auto tiles for the first pass
       m_firstPassCfg.m_numTileCols = 1;
       m_firstPassCfg.m_numTileRows = 1;
       m_firstPassCfg.m_picPartitionFlag = false;
+      // the full resolution tile arrays and rectangular slice rectangles cannot describe the sub-sampled grid, so
+      // the first pass gets exactly one explicit tile over the whole sub-sampled picture and keeps its slice count
+      m_firstPassCfg.m_numExpTileCols = 1;
+      m_firstPassCfg.m_numExpTileRows = 1;
+      m_firstPassCfg.m_rectSliceTileBounds[0]  = 0;
+      m_firstPassCfg.m_rectSliceCtuHeights[0]  = 0;
     }
 #endif
   }
@@ -414,6 +425,24 @@ void EncLib::xInitRCCfg()
   {
     m_firstPassCfg.m_CTUSize       = m_encCfg.m_CTUSize;
   }
+#if TILES_IFP_2PRC_HOTFIX
+  // The explicit first pass tile is sized in CTUs, so it has to follow the CTU size the branch above may have
+  // restored from the final pass configuration.
+  if( firstPassSingleTile )
+  {
+    m_firstPassCfg.m_tileColumnWidth[0] = ( m_firstPassCfg.m_SourceWidth  + m_firstPassCfg.m_CTUSize - 1 )
+                                          / m_firstPassCfg.m_CTUSize;
+    m_firstPassCfg.m_tileRowHeight[0]  = ( m_firstPassCfg.m_SourceHeight + m_firstPassCfg.m_CTUSize - 1 )
+                                          / m_firstPassCfg.m_CTUSize;
+    // The single tile hosts its slices as CTU row bands, so the sub-sampled grid cannot keep more slices than rows.
+    const uint32_t firstPassCtuRows = ( m_firstPassCfg.m_SourceHeight + m_firstPassCfg.m_CTUSize - 1 )
+                                      / m_firstPassCfg.m_CTUSize;
+    if( m_firstPassCfg.m_numSlicesInPic > firstPassCtuRows )
+    {
+      m_firstPassCfg.m_numSlicesInPic = firstPassCtuRows;
+    }
+  }
+#endif
   m_firstPassCfg.m_vvencMCTF.MCTF  = m_encCfg.m_vvencMCTF.MCTF;
   // the first pass measures the rates with the final pass's block importance mapping; the firstpass preset also
   // leaves the CU-tree block size of the final pass

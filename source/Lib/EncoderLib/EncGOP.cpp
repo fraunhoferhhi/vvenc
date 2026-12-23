@@ -339,6 +339,46 @@ void EncGOP::initPicture( Picture* pic )
   pic->encTime.stopTimer();
 }
 
+bool EncGOP::xIsPictureReady( const Picture& pic ) const
+{
+  const VVEncCfg& cfg = *m_pcEncCfg;
+  const bool multiSliceIfp = cfg.m_numSlicesInPic > 1 && cfg.m_ifpLines > 0;
+  const bool qpaHistoryReady = !( cfg.m_numSlicesInPic > 1 && cfg.m_usePerceptQPA
+                                 && cfg.m_internalUsePerceptQPATempFiltISlice == 2
+                                 && cfg.m_salienceBasedOpt && pic.TLayer == 0 )
+    || std::none_of( m_gopEncListOutput.begin(), m_gopEncListOutput.end(), [&pic, multiSliceIfp]( auto earlier ) {
+      return earlier->TLayer == 0 && earlier->gopEntry->m_codingNum < pic.gopEntry->m_codingNum
+        && !earlier->isReconstructed && !( multiSliceIfp && earlier->qpaHistoryReady );
+    } );
+  if( multiSliceIfp )
+  {
+    const Slice& slice = *pic.slices[0];
+    for( int list = 0; list < NUM_REF_PIC_LIST_01; ++list )
+      for( int ref = 0; ref < slice.numRefIdx[list]; ++ref )
+      {
+        const Picture& producer = *slice.refPicList[list][ref];
+        if( !producer.isReconstructed && !producer.hasEncoderReservation )
+          return false;
+      }
+  }
+  return qpaHistoryReady && ( cfg.m_ifp || pic.slices[0]->checkAllRefPicsReconstructed() )
+    && ( !cfg.m_alf || ( !pic.refApsGlobal || pic.refApsGlobal->initalized ) )
+    && ( !cfg.m_rateCap || !cfg.m_maxParallelFrames || !pic.isSceneCutGOP || m_rcUpdateList.empty()
+         || ( !m_rcUpdateList.front()->isSceneCutCheckAdjQP && !m_rcUpdateList.front()->gopEntry->m_isStartOfGop ) );
+}
+
+bool EncGOP::xHasRunnablePictures() const
+{
+  return !m_freePicEncoderList.empty()
+    && std::any_of( m_procList.begin(), m_procList.end(), [this]( auto pic ) { return xIsPictureReady( *pic ); } );
+}
+
+bool EncGOP::xIfpProgressReady()
+{
+  return xEncodersFinished() || xHasRunnablePictures()
+    || ( !m_gopEncListOutput.empty() && m_gopEncListOutput.front()->isReconstructed );
+}
+
 bool EncGOP::waitForFreeEncoders()
 {
   std::unique_lock<std::mutex> lock( m_gopEncMutex );
@@ -350,7 +390,13 @@ bool EncGOP::waitForFreeEncoders()
   // Return as soon as a picture finished since the last return. A finish after the GOP pass released the lock and
   // before this wait notifies nobody; without the predicate the main thread would sleep until the next finish while
   // the freed encoder and the pictures waiting for that one stay idle.
-  m_gopEncCond.wait( lock, [this] { return m_numPicsFinished != m_numPicsFinishedWaited; } );
+  // With multi-slice IFP the encoders also make progress between two finishes (a CTU row can become runnable), so that
+  // case returns as soon as the stage can start another picture, not only when one finished.
+  m_gopEncCond.wait( lock, [this] {
+    return m_numPicsFinished != m_numPicsFinishedWaited
+      || ( m_pcEncCfg->m_numSlicesInPic > 1 && m_pcEncCfg->m_ifpLines > 0
+           && ( xEncodersFinished() || ( canRunStage( isFlushing() ) && xIfpProgressReady() ) ) );
+  } );
   m_numPicsFinishedWaited = m_numPicsFinished;
   return true;
 }
@@ -387,6 +433,7 @@ void EncGOP::processPictures( const PicList& picList, AccessUnitList& auList, Pi
 
   // encode pictures
   xProcessPictures( auList, doneList );
+
 
   // output reconstructed YUV
   xOutputRecYuv( picList );
@@ -512,13 +559,9 @@ void EncGOP::xStartPictures( bool lockStepMode, bool fetchOnEveryPass, int maxSt
       // rate capping and MT frame parallel: in the first GOP after scene cut, ensure that the two first frames of 
       //                                     this GOP are finished. Their data will be used to adjust the QP of
       //                                     remaining frames of this scene-cut-GOP.
-      const std::list<Picture *>* rcUpdateList = &m_rcUpdateList;
-      const VVEncCfg* encCfg = m_pcEncCfg;
-      auto isReady = [encCfg, rcUpdateList]( const Picture* cand ) {
-        return ( encCfg->m_ifp || cand->slices[ 0 ]->checkAllRefPicsReconstructed() )
-          && ( !encCfg->m_alf || ( !cand->refApsGlobal || cand->refApsGlobal->initalized ) )
-          && ( !encCfg->m_rateCap || !encCfg->m_maxParallelFrames || !cand->isSceneCutGOP || (!rcUpdateList->front()->isSceneCutCheckAdjQP && !rcUpdateList->front()->gopEntry->m_isStartOfGop ) )
-          ; };
+      // With multi-slice IFP a picture also waits for the encoders reserved for its reference producers and for the
+      // row-wise QPA history of the lowest temporal layer, see xIsPictureReady.
+      auto isReady = [this]( const Picture* cand ) { return xIsPictureReady( *cand ); };
       auto picItr = fetchOnEveryPass ? findNextPicToStart( m_procList, m_pcEncCfg->m_ifp, isReady )
                                      : find_if( m_procList.begin(), m_procList.end(), isReady );
 
@@ -535,7 +578,12 @@ void EncGOP::xStartPictures( bool lockStepMode, bool fetchOnEveryPass, int maxSt
         }
         CHECK( m_pcEncCfg->m_numThreads <= 0, "run into MT code, but no threading enabled" );
         CHECK( xEncodersFinished(), "wait for picture to be finished, but no pic encoder running" );
-        m_gopEncCond.wait( lock );
+        // Multi-slice IFP: a CTU row of a running picture can make this one ready without any picture finishing, so
+        // wait for that progress instead of for a finish only.
+        if( m_pcEncCfg->m_numSlicesInPic > 1 && m_pcEncCfg->m_ifpLines > 0 )
+          m_gopEncCond.wait( lock, [this] { return xIfpProgressReady(); } );
+        else
+          m_gopEncCond.wait( lock );
         continue;
       }
 
@@ -547,22 +595,25 @@ void EncGOP::xStartPictures( bool lockStepMode, bool fetchOnEveryPass, int maxSt
       {
         CHECK( m_isPreAnalysis, "rate control enabled for pre analysis" );
 
-        if( pic->isFlush )
+        // Blocking preanalysis has drained at stage EOF, even if this coding-order anchor lacks its picture EOF flag.
+        const bool rcFlush = pic->isFlush || ( isFlushing() && m_pcRateCtrl->lastPOCInCache() <= pic->poc );
+        if( rcFlush )
         {
           m_pcRateCtrl->setRCRateSavingState(0); // tell budget estimation that end of video is near
         }
         if( pic->gopEntry->m_isStartOfGop )
         {
           // check the RC final pass requirement for availability of preprocessed pictures (GOP + 1)
-          if( m_pcRateCtrl->lastPOCInCache() <= pic->poc && ! pic->isFlush )
+          if( m_pcRateCtrl->lastPOCInCache() <= pic->poc && ! rcFlush )
           {
             break;
           }
-          m_pcRateCtrl->processFirstPassData( pic->isFlush, pic->poc );
+          m_pcRateCtrl->processFirstPassData( rcFlush, pic->poc );
         }
       }
 
       m_freePicEncoderList.pop_front();
+      pic->hasEncoderReservation = true;
     }
 
     CHECK( picEncoder == nullptr, "no free picture encoder available" );
@@ -655,7 +706,8 @@ void EncGOP::xProcessPictures( AccessUnitList& auList, PicList& doneList )
         if( pic != outPic )
         {
           pic->actualHeadBits  = outPic->actualHeadBits;
-          pic->actualTotalBits = pic->sliceDataStreams[0].getNumberOfWrittenBits();
+          pic->actualTotalBits = 0;
+          for( const auto& stream : pic->sliceDataStreams ) pic->actualTotalBits += stream.getNumberOfWrittenBits();
         }
         m_pcRateCtrl->updateAfterPicEncRC( pic );
       }
@@ -767,6 +819,9 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
   // first pass temporal down-sampling
   if( ( ! m_pcRateCtrl->rcIsFinalPass || m_isPreAnalysis ) && pic->gopEntry->m_skipFirstPass )
   {
+    std::unique_lock<std::mutex> lock( m_gopEncMutex, std::defer_lock );
+    if( m_pcEncCfg->m_numThreads > 0 ) lock.lock();
+    pic->hasEncoderReservation = false;
     pic->isReconstructed = true;
     pic->isEncoded       = true;
     m_freePicEncoderList.push_back( picEncoder );
@@ -827,8 +882,25 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
     {
       std::lock_guard<std::mutex> lock( param->gopEncoder->m_gopEncMutex );
       param->pic->isEncoded = true;
+      param->pic->hasEncoderReservation = false;
       param->gopEncoder->m_freePicEncoderList.push_back( param->picEncoder );
       param->gopEncoder->m_numPicsFinished++;
+      param->gopEncoder->m_gopEncCond.notify_one();
+    }
+    delete param;
+    return true;
+  };
+
+  // Multi-slice IFP: the row-wise QPA history of the lowest temporal layer is final once every CTU finished its encode
+  // stage, which is before all CTU tasks are done. Publish it then, so that later pictures of that layer may start on
+  // it while this picture's loop filter stages still run. Counted like a CTU task, so that finalization does not
+  // recycle the picture or the encoder before the publication returns.
+  static auto publishHistoryTask = []( int, void* task_param )
+  {
+    FinishTaskParam* param = static_cast<FinishTaskParam*>( task_param );
+    {
+      std::lock_guard<std::mutex> lock( param->gopEncoder->m_gopEncMutex );
+      param->pic->qpaHistoryReady = true;
       param->gopEncoder->m_gopEncCond.notify_one();
     }
     delete param;
@@ -850,6 +922,7 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
       // encoder's CTU task counter is still open from its previous picture. Once it is added, the finish task may run,
       // delete param and let the encoder finish, so nothing is touched after it. It has the same priority as the
       // picture's CTU tasks (EncSlice::xProcessCtus).
+      gopEncoder->xAddPublishHistoryTask( publishHistoryTask, param->picEncoder, param->pic );
       gopEncoder->m_threadPool->addBarrierTask( finishTask, param, nullptr, nullptr, { &param->picEncoder->m_ctuTasksDoneCounter.done }, nullptr,
                                                 1 + param->pic->encStartOrder );
       return true;
@@ -872,6 +945,7 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
   // finish picture encoding and cleanup
   if( m_pcEncCfg->m_numThreads > 0 )
   {
+    xAddPublishHistoryTask( publishHistoryTask, picEncoder, pic );
     FinishTaskParam* param = new FinishTaskParam( this, picEncoder, pic );
     // the priority of the picture's CTU tasks (EncSlice::xProcessCtus): it frees the picture encoder, so it ranks with them
     m_threadPool->addBarrierTask( finishTask, param, nullptr, nullptr, { &picEncoder->m_ctuTasksDoneCounter.done }, nullptr,
@@ -882,11 +956,25 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
     picEncoder->finalizeReference( *pic );
     picEncoder->finalizePicture( *pic );
     xStoreLostGrainSpectra( *pic );
+    pic->hasEncoderReservation = false;
     pic->isReconstructed = true;
     pic->isEncoded       = true;
     if( pic->picApsGlobal ) pic->picApsGlobal->initalized = true;
     m_freePicEncoderList.push_back( picEncoder );
   }
+}
+
+void EncGOP::xAddPublishHistoryTask( bool ( *task )( int, void* ), EncPicture* picEncoder, Picture* pic )
+{
+  if( m_pcEncCfg->m_numThreads <= 0 || ! publishesQpaHistory( *m_pcEncCfg, pic->TLayer ) )
+  {
+    return;
+  }
+  // Counted like a CTU task: finalization must not recycle the picture or the encoder before the publication returns.
+  // Gated on the CTU encode stage only, which finishes before the loop filter stages of the same picture.
+  FinishTaskParam* historyParam = new FinishTaskParam( this, picEncoder, pic );
+  m_threadPool->addBarrierTask( task, historyParam, &picEncoder->m_ctuTasksDoneCounter, nullptr,
+                                { &picEncoder->getCtuEncodeDoneBarrier() }, nullptr, 1 + pic->encStartOrder );
 }
 
 void EncGOP::xOutputRecYuv( const PicList& picList )
@@ -974,6 +1062,7 @@ void EncGOP::xReleasePictures( const PicList& picList, PicList& freeList )
     }
   }
 }
+
 
 void EncGOP::printOutSummary( const bool printMSEBasedSNR, const bool printSequenceMSE, const bool printHexPsnr )
 {
@@ -1366,6 +1455,7 @@ void EncGOP::xInitPPS(PPS &pps, const SPS &sps) const
   pps.subPics.clear();
   pps.subPics.resize(1);
   pps.subPics[0].init( pps.picWidthInCtu, pps.picHeightInCtu, pps.picWidthInLumaSamples, pps.picHeightInLumaSamples);
+  pps.subPics[0].numSlicesInSubPic  = m_pcEncCfg->m_numSlicesInPic;
   pps.useDQP                        = bUseDQP;
 
   if ( m_pcEncCfg->m_cuChromaQpOffsetSubdiv >= 0 )
@@ -1442,7 +1532,7 @@ void EncGOP::xInitPPS(PPS &pps, const SPS &sps) const
   CHECK( pps.numRefIdxL0DefaultActive > 15, "num default ref index active exceeds maximum value");
   CHECK( pps.numRefIdxL1DefaultActive > 15, "num default ref index active exceeds maximum value");
 
-  pps.noPicPartition = !m_pcEncCfg->m_picPartitionFlag;
+  pps.noPicPartition = !( m_pcEncCfg->m_picPartitionFlag || m_pcEncCfg->m_numSlicesInPic > 1 );
   pps.ctuSize        = sps.CTUSize;
   pps.log2CtuSize    = Log2( sps.CTUSize );
 
@@ -1465,6 +1555,7 @@ void EncGOP::xInitPPSforTiles(PPS &pps,const SPS &sps) const
     pps.sliceMap.clear();
     pps.sliceMap.resize(1);
     pps.sliceMap[0].addCtusToSlice(0, pps.picWidthInCtu, 0, pps.picHeightInCtu, pps.picWidthInCtu);
+    pps.ctuToSliceIdx.assign( pps.picWidthInCtu * pps.picHeightInCtu, 0 );
   }
   else
   {
@@ -1479,7 +1570,7 @@ void EncGOP::xInitPPSforTiles(PPS &pps,const SPS &sps) const
     pps.initTiles();
     pps.rectSlice            = true;
     pps.tileIdxDeltaPresent  = false;
-    pps.initRectSliceMap( &sps );
+    pps.initRectSliceMap( &sps, m_pcEncCfg->m_rectSliceTileBounds, m_pcEncCfg->m_rectSliceCtuHeights );
   }
 }
 
@@ -1850,6 +1941,7 @@ void EncGOP::xInitPicsInCodingOrder( const PicList& picList )
     m_gopEncListInput.push_back( pic );
     m_gopEncListOutput.push_back( pic );
 
+
     if( m_pcEncCfg->m_alf && m_pcEncCfg->m_alfTempPred )
     {
         xSetupPicAps( pic );
@@ -1880,16 +1972,19 @@ void EncGOP::xUpdateRcIfp()
   //
   // non-deterministic behavior: RC update on any finished frame
 
-#if IFP_RC_DETERMINISTIC
-  if( m_rcUpdateList.front()->isEncoded && m_rcUpdateList.back()->encRCPic && ( m_rcUpdateList.front()->isFlush || m_rcUpdateList.size() == m_pcEncCfg->m_maxParallelFrames ) )
-  {   
-#endif
+  // Multi-slice encoding spreads the slices of one picture over several workers, so it always updates in coding
+  // order to keep the bitstream reproducible for any worker count. Single-slice IFP follows the build option.
+  const bool deterministic = IFP_RC_DETERMINISTIC || m_pcEncCfg->m_numSlicesInPic > 1;
+
+  if( !deterministic || ( m_rcUpdateList.front()->isEncoded && m_rcUpdateList.back()->encRCPic && ( m_rcUpdateList.front()->isFlush || m_rcUpdateList.size() == m_pcEncCfg->m_maxParallelFrames ) ) )
+  {
     for( auto it = m_rcUpdateList.begin(); it != m_rcUpdateList.end(); )
     {
       auto pic = *it;
       if( pic->isEncoded )
       {
-        pic->actualTotalBits = pic->sliceDataStreams[0].getNumberOfWrittenBits();
+        pic->actualTotalBits = 0;
+        for( const auto& stream : pic->sliceDataStreams ) pic->actualTotalBits += stream.getNumberOfWrittenBits();
         pic->refCounter--;
         m_pcRateCtrl->updateAfterPicEncRC( pic );
         it = m_rcUpdateList.erase( it );
@@ -1898,14 +1993,13 @@ void EncGOP::xUpdateRcIfp()
       {
         ++it;
       }
-#if IFP_RC_DETERMINISTIC
-      // in deterministic case, only one frame is allowed to update the RC
-      break;
-#endif
+      if( deterministic )
+      {
+        // in deterministic case, only one frame is allowed to update the RC
+        break;
+      }
     }
-#if IFP_RC_DETERMINISTIC
   }
-#endif
 }
 
 inline bool getReorderedProcList( std::list<Picture*>& inputList, std::list<Picture*>& procList, const int maxSize, bool isIFP, bool restrictToGOP )
@@ -2055,7 +2149,8 @@ void EncGOP::xUpdateRateCap()
     auto pic = *it;
     if( pic->isEncoded )
     {
-      const unsigned uibits = pic->sliceDataStreams[0].getNumberOfWrittenBits();
+      unsigned uibits = 0;
+      for( const auto& stream : pic->sliceDataStreams ) uibits += stream.getNumberOfWrittenBits();
 
       if( !pic->gopEntry->m_isStartOfIntra && pic->gopEntry->m_scType == SCT_NONE )
       {
@@ -2786,10 +2881,28 @@ int EncGOP::xWritePictureSlices( Picture& pic, AccessUnitList& accessUnit, HLSWr
   Slice* slice        = pic.slices[ 0 ];
   const int numSlices = (int)( pic.slices.size() );
   unsigned  numBytes  = 0;
+  unsigned  pictureHeaderBytes = 0;
+
+  // A separate PH avoids repeating picture-level state in every slice.
+  if ( numSlices > 1 )
+  {
+    for ( int i = 0; i < numSlices; i++ )
+    {
+      pic.slices[ i ]->pictureHeaderInSliceHeader = false;
+    }
+    pic.cs->slice = pic.slices[ 0 ];
+    OutputNALUnit nalu( VVENC_NAL_UNIT_PH, slice->TLayer );
+    hlsWriter.setBitstream( &nalu.m_Bitstream );
+    hlsWriter.codePictureHeader( pic.cs->picHeader, true );
+    pic.actualHeadBits += hlsWriter.getNumberOfWrittenBits();
+    accessUnit.push_back( new NALUnitEBSP( nalu ) );
+    pictureHeaderBytes = unsigned( accessUnit.back()->m_nalUnitData.str().size() );
+  }
 
   for ( int sliceIdx = 0; sliceIdx < numSlices; sliceIdx++ )
   {
     slice = pic.slices[ sliceIdx ];
+    pic.cs->slice = slice;
 
     if ( sliceIdx > 0 && slice->sliceType != VVENC_I_SLICE )
     {
@@ -2813,7 +2926,7 @@ int EncGOP::xWritePictureSlices( Picture& pic, AccessUnitList& accessUnit, HLSWr
 
   xCabacZeroWordPadding( pic, slice, pic.sliceDataNumBins, numBytes, accessUnit.back()->m_nalUnitData );
 
-  return numBytes * 8;
+  return ( numBytes + pictureHeaderBytes ) * 8;
 }
 
 // True when the two film grain characteristics SEI messages would be written with the same syntax element values.

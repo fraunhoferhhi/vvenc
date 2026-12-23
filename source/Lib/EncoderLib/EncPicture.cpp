@@ -117,9 +117,38 @@ void EncPicture::compressPicture( Picture& pic, EncGOP& gopEncoder )
   // compress picture
   xInitPicEncoder( pic );
 
+  const uint32_t numSlices = m_pcEncCfg->m_numSlicesInPic;
+  if( numSlices > 1 )
+  {
+    Slice* const     base = pic.slices[0];
+    const PPS* const pps  = pic.cs->pps;
+    CHECK( pps == nullptr || pps->numSlicesInPic != numSlices, "PPS slice count does not match configuration" );
+    CHECK( pps->sliceMap.size() != numSlices,                  "PPS slice map does not match configuration" );
+
+    while( pic.slices.size() < numSlices )
+    {
+      const uint32_t idx   = (uint32_t)pic.slices.size();
+      Slice* const   slice = pic.allocateNewSlice();
+      slice->copySliceInfo( base, true );
+      slice->picHeader                  = pic.cs->picHeader;
+      slice->independentSliceIdx        = idx;
+      slice->sliceMap                   = pps->sliceMap[idx];
+      slice->sliceMap.sliceID           = idx;
+      slice->sliceSubPicId              = 0;
+      slice->pictureHeaderInSliceHeader = false;
+      slice->alfEnabled[COMP_Y]         = false;
+    }
+  }
+
+  CHECK( pic.cs->pps->ctuToSliceIdx.size() != pic.ctuSlice.size(),
+         "CTU-to-slice mapping size mismatch: " << pic.cs->pps->ctuToSliceIdx.size() << " vs " << pic.ctuSlice.size() );
+  for( size_t ctu = 0; ctu < pic.ctuSlice.size(); ctu++ )
+  {
+    pic.ctuSlice[ctu] = pic.slices[ pic.cs->pps->ctuToSliceIdx[ctu] ];
+  }
+
   // compress current slice
   pic.cs->slice = pic.slices[0];
-  std::fill( pic.ctuSlice.begin(), pic.ctuSlice.end(), pic.slices[0] );
   m_SliceEncoder.compressSlice( &pic );
 
   ITT_TASKEND( itt_domain_picEncoder, itt_handle_start );
@@ -151,6 +180,29 @@ void EncPicture::finalizeReference( Picture& pic )
     DTRACE_PIC_COMP( D_REC_CB_LUMA_ALF,   cs, cs.getRecoBuf(), COMP_Y  );
     DTRACE_PIC_COMP( D_REC_CB_CHROMA_ALF, cs, cs.getRecoBuf(), COMP_Cb );
     DTRACE_PIC_COMP( D_REC_CB_CHROMA_ALF, cs, cs.getRecoBuf(), COMP_Cr );
+  }
+
+  // All slices use the same derived filter parameters.
+  if( pic.slices.size() > 1 )
+  {
+    Slice* const base = pic.slices[0];
+    for( size_t i = 1; i < pic.slices.size(); i++ )
+    {
+      Slice* const slice = pic.slices[i];
+      // Reference rows may already be visible to other pictures, so mirror the base slice's derived parameters.
+      std::copy_n( base->alfAps, ALF_CTB_MAX_NUM_APS, slice->alfAps );
+      std::copy_n( base->alfEnabled, MAX_NUM_COMP, slice->alfEnabled );
+      slice->numAps               = base->numAps;
+      slice->lumaApsId            = base->lumaApsId;
+      slice->chromaApsId          = base->chromaApsId;
+      slice->ccAlfFilterParam     = base->ccAlfFilterParam;
+      slice->ccAlfFilterControl[0] = base->ccAlfFilterControl[0];
+      slice->ccAlfFilterControl[1] = base->ccAlfFilterControl[1];
+      slice->ccAlfCbEnabled       = base->ccAlfCbEnabled;
+      slice->ccAlfCrEnabled       = base->ccAlfCrEnabled;
+      slice->ccAlfCbApsId         = base->ccAlfCbApsId;
+      slice->ccAlfCrApsId         = base->ccAlfCrApsId;
+    }
   }
 
   // copy ALF APSs to global list, unless that was done at the ALF derivation (IFP), as pictures may read them already
@@ -355,7 +407,7 @@ void EncPicture::xWriteSliceData( Picture& pic )
   {
     // set current slice
     pic.cs->slice = pic.slices[i];
-    m_SliceEncoder.encodeSliceData( &pic );
+    m_SliceEncoder.encodeSliceData( &pic, i );
   }
 }
 

@@ -68,6 +68,7 @@ struct LevelTierFeatures
   static vvencLevel getMaxLevel(vvencProfile profile);
   static vvencLevel getLevelForInput( uint32_t width, uint32_t height, bool tier, int temporalRate, int temporalScale, int bitrate );
   static void getMaxTileColsRowsPerLevel( vvencLevel level, uint32_t &maxCols, uint32_t &maxRows );
+  static uint32_t getMaxSlicesPerLevel( vvencLevel level );
 };
 
 

@@ -231,7 +231,7 @@ public:
   const DCI*                    dci;
   ParameterSetMap<APS>          picApsMap;
   std::deque<Slice*>            slices;
-  std::vector<const Slice*>     ctuSlice;
+  std::vector<Slice*>           ctuSlice;
   SEIMessages                   SEIs;
   BlkStat                       picBlkStat;
   std::vector<OutputBitstream>  sliceDataStreams;
@@ -239,6 +239,8 @@ public:
   bool                          isInitDone;
   std::atomic_bool              isReconstructed;    // usable as a reference: reconstruction, motion and ALF APSs final
   std::atomic_bool              isEncoded;          // finalizePicture done too: slice data written, picture encoder free
+  bool                          qpaHistoryReady;
+  bool                          hasEncoderReservation;
   bool                          isBorderExtended;
   bool                          isReferenced;
   bool                          isNeededForOutput;

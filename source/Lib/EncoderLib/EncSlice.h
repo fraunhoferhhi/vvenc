@@ -50,9 +50,12 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/CommonDef.h"
 #include "CommonLib/Picture.h"
 #include "InterSearch.h"
+#include "Utilities/NoMallocThreadPool.h"
 
 #include <atomic>
+#include <array>
 #include <functional>
+#include <mutex>
 
 //! \ingroup EncoderLib
 //! \{
@@ -65,6 +68,7 @@ class EncAdaptiveLoopFilter;
 class EncPicture;
 class NoMallocThreadPool;
 struct WaitCounter;
+class MsgLog;
 
 // ====================================================================================================================
 // Class definition
@@ -90,6 +94,35 @@ enum TaskType {
 };
 
 using ProcessCtuState = std::atomic<TaskType>;
+
+/// Multi-slice IFP publishes the row-wise QPA history of the lowest temporal layer; the slice encoder and the GOP
+/// encoder both gate their publication on it, so both ask this one predicate.
+static inline bool publishesQpaHistory( const VVEncCfg& cfg, int tLayer )
+{
+  return cfg.m_numSlicesInPic > 1 && cfg.m_ifpLines > 0 && cfg.m_usePerceptQPA
+      && cfg.m_internalUsePerceptQPATempFiltISlice == 2 && cfg.m_salienceBasedOpt && tLayer == 0;
+}
+
+struct CtuEncodeCompletion
+{
+  void reset( unsigned numCtus )
+  {
+    done.lock();
+    m_remaining.store( numCtus, std::memory_order_relaxed );
+  }
+
+  void complete()
+  {
+    // The last worker acquires all preceding workers' writes before publishing the barrier.
+    if( m_remaining.fetch_sub( 1, std::memory_order_acq_rel ) == 1 )
+      done.unlock();
+  }
+
+  Barrier done;
+
+private:
+  std::atomic<unsigned> m_remaining{ 0 };
+};
 
 /// CU encoders and scratch buffers for CTU tasks, one set per worker thread.
 /// A worker runs one task at a time, so the slice encoders of all pictures that are encoded in
@@ -128,6 +161,8 @@ private:
   std::vector<TileLineEncRsrc*>m_TileLineEncRsrc;
   NoMallocThreadPool*          m_threadPool;
   WaitCounter*                 m_ctuTasksDoneCounter;
+  CtuEncodeCompletion          m_ctuEncodeCompletion;
+  bool                         m_publishQpaHistory = false;
   std::vector<ProcessCtuState> m_processStates;
   int                          m_ctuEncDelay;
   PelStorage                   m_ctuLineBottoms;                     ///< the encoded picture's unfiltered CTU line bottoms (Picture::m_ctuLineBottoms)
@@ -174,9 +209,10 @@ public:
 
   // compress and encode slice
   void    compressSlice       ( Picture* pic );      ///< analysis stage of slices
-  void    encodeSliceData     ( Picture* pic );
+  void    encodeSliceData     ( Picture* pic, int sliceIdx );
   void    saoDisabledRate     ( CodingStructure& cs, SAOBlkParam* reconParams );
   void    finishCompressSlice ( Picture* pic, Slice& slice );
+  const Barrier& getCtuEncodeDoneBarrier() const { return m_ctuEncodeCompletion.done; }
 
 private:
   void    xInitSliceLambdaQP  ( Slice* slice );
