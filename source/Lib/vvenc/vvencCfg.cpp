@@ -2311,6 +2311,7 @@ static bool checkCfgParameter( vvenc_config *c )
     int multipleFactor = /*m_compositeRefEnabled ? 2 :*/ 1;
     for(int i=0; i<c->m_GOPSize; i++)
     {
+      vvenc_confirmParameter(c, c->m_GOPList[i].m_POC < 1 || c->m_GOPList[i].m_POC > c->m_GOPSize, "POC of each GOP entry must be in the range 1 to GOPSize" );
       if (c->m_GOPList[i].m_POC == c->m_GOPSize * multipleFactor)
       {
         vvenc_confirmParameter(c,  c->m_GOPList[i].m_temporalId!=0 , "The last frame in each GOP must have temporal ID = 0 " );
