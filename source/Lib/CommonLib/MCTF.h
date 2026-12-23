@@ -119,10 +119,11 @@ public:
 
 struct TemporalFilterSourcePicInfo
 {
-  TemporalFilterSourcePicInfo() : picBuffer(), mvs(), index(0) { }
+  TemporalFilterSourcePicInfo() : picBuffer(), mvs(), index(0), poc(0) { }
   PelStorage            picBuffer;
   Array2D<MotionVector> mvs;
   int                   index;
+  int                   poc;     // of the reference picture
 };
 // ====================================================================================================================
 // Class definition
@@ -187,6 +188,9 @@ public:
   void motionEstimationLuma(Array2D<MotionVector> &mvs, const PelStorage &orig, const PelStorage &buffer, const int refMargin, const int bs,
     const Array2D<MotionVector> *previous=0, const int factor = 1, const bool doubleRes = false) const;
 
+  // Halves the luma of input into output (created here, with the search's border).
+  void subsampleLuma   (const PelStorage &input, PelStorage &output, const int factor = 2) const;
+
 protected:
   static const int      m_motionVectorFactor;
   static const int      m_padding;
@@ -200,8 +204,6 @@ protected:
   // Called before the search waits for its row tasks. MCTF lets the encoder start ready pictures meanwhile
   // (EncStage::pollStartStage); a search held by another stage does nothing.
   virtual void pollBeforeWait() const {}
-
-  void subsampleLuma   (const PelStorage &input, PelStorage &output, const int factor = 2) const;
 
   // refMargin is the width of the replicated border around the reference frame buffer.
   int motionErrorLuma   (const PelStorage &orig, const PelStorage &buffer, const int refMargin, const int x, const int y, int dx, int dy, const int bs, const int besterror) const;

@@ -887,6 +887,7 @@ typedef struct GOPEntry : vvencGOPEntry
   bool      m_skipFirstPass;
   SceneType m_scType;
   int       m_vtl;
+  int       m_cutState;         // adaptive intra refresh: a scene cut consumed at this picture, 0 none, 1 it starts a GOP, 2 it starts an intra period
 
   void setDefaultGOPEntry()
   {
@@ -905,6 +906,7 @@ typedef struct GOPEntry : vvencGOPEntry
     m_skipFirstPass    = false;
     m_scType           = SCT_NONE;
     m_vtl              = 0;
+    m_cutState         = 0;
   }
 
   void copyFromGopCfg( const vvencGOPEntry& cfgEntry )
