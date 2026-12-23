@@ -331,6 +331,17 @@ bool GOPCfg::isChromaDeltaQPEnabled() const
   return false;
 }
 
+// The pictures of each temporal layer in a GOP of the default structure.
+std::vector<int> GOPCfg::getNumPicsPerTLayer() const
+{
+  std::vector<int> numPics( m_maxTid + 1, 0 );
+  for( const auto& gopEntry : m_defaultGopLists.back() )
+  {
+    numPics[ gopEntry.m_temporalId ]++;
+  }
+  return numPics;
+}
+
 // The pictures of a full GOP the film grain analysis looks at: its key picture and those FgaMaxTempDepth adds.
 int GOPCfg::getNumFgaPicsPerGop() const
 {

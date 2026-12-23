@@ -154,6 +154,7 @@ class GOPCfg
     bool hasLeadingPictures() const;
     bool isChromaDeltaQPEnabled() const;
     int  getNumFgaPicsPerGop() const;
+    std::vector<int> getNumPicsPerTLayer() const;
 
   private:
     int  xGetMinPoc          ( int maxGopSize, const vvencGOPEntry cfgGopList[ VVENC_MAX_GOP ] ) const;
