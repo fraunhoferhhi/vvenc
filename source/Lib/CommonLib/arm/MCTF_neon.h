@@ -372,6 +372,9 @@ static inline void fastExp( float32x4_t num1, float32x4_t num2, float32x4_t deno
   // Apply fast exp with 10 iterations.
   float32x4_t x_lo = vmlaq_f32( vdupq_n_f32( 1.0f ), num1, denom );
   float32x4_t x_hi = vmlaq_f32( vdupq_n_f32( 1.0f ), num2, denom );
+  // the base clamped at 0, as fastExp in MCTF.cpp
+  x_lo = vmaxq_f32( x_lo, vdupq_n_f32( 0.0f ) );
+  x_hi = vmaxq_f32( x_hi, vdupq_n_f32( 0.0f ) );
 
   x_lo = vmulq_f32( x_lo, x_lo );
   x_hi = vmulq_f32( x_hi, x_hi );

@@ -67,6 +67,12 @@ using namespace x86_simd;
 /// deblocking filter class
 class LoopFilter
 {
+public:
+  // the beta of each QP index (before the bit-depth scaling), MAX_QP + 1 entries
+  static const uint8_t* betaTable () { return sm_betaTable; }
+  // the tc of each QP index (at 10 bit), MAX_QP + 3 entries: bS 2 edges read 2 indices higher
+  static const uint16_t* tcTable  () { return sm_tcTable; }
+
 private:
   template<DeblockEdgeDir edgeDir>
   void xEdgeFilterLuma            ( const CodingStructure& cs, const Position& pos, const LoopFilterParam& lfp, PelUnitBuf& picReco ) const;

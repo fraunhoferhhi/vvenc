@@ -61,6 +61,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <tuple>
 #include "EncStage.h"
 #include "SEIFilmGrainAnalyzer.h"
+#include "QmTableStore.h"
 
 #include <vector>
 #include <list>
@@ -186,10 +187,12 @@ private:
   int                       m_lastRasPoc;
   int                       m_pocCRA;
   int                       m_associatedIRAPPOC;
+  ScalingListApsIds      m_scalingListApsIds; ///< the tune's quantization matrices: the scaling-list parameter sets sent
   vvencNalUnitType          m_associatedIRAPType;
   RateCapParam              m_rcap;
 
   ThreadRsrcPool            m_threadRsrc;          ///< CU encoders of the worker threads, shared by all picture encoders
+  QmTableStore              m_qmTableStore;        ///< the quantizer tables of the tune's scaling lists (EncSlice::initPic)
   bool                      m_picSetupTasks;       ///< the pictures' setups run as thread pool tasks, see xEncodePicture
   unsigned                  m_numSetupsQueued;     ///< setup tasks queued so far (main thread only)
   std::atomic<unsigned>     m_numSetupsDone;       ///< setup tasks finished so far, which lets the next one in order run

@@ -1955,6 +1955,7 @@ void applyBlockSIMD( const CPelBuf& src, PelBuf& dst, const CompArea& blk, const
         const __m256i vdifi = _mm256_sub_epi16( vrefi, vorgi );
         __m256 vwght = _mm256_div_ps( _mm256_cvtepi32_ps( _mm256_madd_epi16( vdifi, vdifi ) ), vdivisor[i] );
         vwght = _mm256_add_ps( vwght, _mm256_set1_ps( 1.0f ) );
+        vwght = _mm256_max_ps( vwght, _mm256_setzero_ps() );   // the base clamped at 0, as fastExp in MCTF.cpp
         for( int k = 0; k < 10; k++ )
         {
           vwght = _mm256_mul_ps( vwght, vwght );   // the fast exp below: ( 1 + x / 1024 )^1024
@@ -1997,6 +1998,7 @@ void applyBlockSIMD( const CPelBuf& src, PelBuf& dst, const CompArea& blk, const
         // apply fast exp with 10 iterations!
         __m128  vwght = _mm_div_ps( vdsq, _mm_set1_ps( -vsw[i] * 1024.0f ) );
         vwght = _mm_add_ps( vwght, _mm_set1_ps( 1.0f ) );
+        vwght = _mm_max_ps( vwght, _mm_setzero_ps() );   // the base clamped at 0, as fastExp in MCTF.cpp
 
         vwght = _mm_mul_ps( vwght, vwght ); //  1
         vwght = _mm_mul_ps( vwght, vwght ); //  2

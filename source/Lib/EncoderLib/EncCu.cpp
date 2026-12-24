@@ -55,6 +55,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/dtrace_codingstruct.h"
 #include "CommonLib/Picture.h"
 #include "CommonLib/UnitTools.h"
+#include "QmTableStore.h"
 #include "CommonLib/dtrace_buffer.h"
 #include "CommonLib/TimeProfiler.h"
 #include "CommonLib/SearchSpaceCounter.h"
@@ -294,6 +295,13 @@ void EncCu::initSlice( const Slice* slice )
 {
   m_cTrQuant.setLambdas( slice->getLambdas() );
   m_cRdCost.setLambda( slice->getLambdas()[0], slice->sps->bitDepths );
+  m_cRdCost.setPsyTuneSlice( m_pcEncCfg->m_psyTune, slice->isIntra(), slice->TLayer );
+  if( m_pcEncCfg->m_psyTune.qm )
+  {
+    // the tune's quantization matrices: the quantizer tables of the scaling lists the picture signals
+    // (EncSlice::xInitPsyTunePicture set its matrix levels)
+    m_cTrQuant.getQuant()->adoptScalingListsOf( slice->pic->qmTables->owner.get() );
+  }
 }
 
 void EncCu::setCtuEncRsrc( CABACWriter* cabacEstimator, CtxCache* ctxCache, ReuseUniMv* pReuseUniMv, BlkUniMvInfoBuffer* pBlkUniMvInfoBuffer, AffineProfList* pAffineProfList, IbcBvCand* pCachedBvs )
@@ -373,6 +381,13 @@ void EncCu::init( const VVEncCfg& encCfg, const SPS& sps, std::vector<int>* cons
   m_cIntraSearch.init ( encCfg, &m_cTrQuant, &m_cRdCost, &m_SortedPelUnitBufs, m_unitCache );
   m_cInterSearch.init ( encCfg, &m_cTrQuant, &m_cRdCost, &m_blkInfoCache, m_cIntraSearch.getSaveCSBuf() );
   m_cTrQuant.init     ( otherTrQuant ? otherTrQuant->getQuant() : nullptr, encCfg.m_RDOQ, encCfg.m_useRDOQTS, false, true, encCfg.m_quantThresholdVal, encCfg.m_sbbSkipThrVal );
+  Quant::LevelTools levelTools;
+  levelTools.sharpTx        = encCfg.m_psyTune.sharpTx;
+  levelTools.lightChromaRdoq = encCfg.m_psyTune.lightChromaRdoq;
+  levelTools.noiseNorm      = encCfg.m_psyTune.noiseNorm;
+  levelTools.sharpness      = encCfg.m_psyTune.sharpness;
+  levelTools.sharpnessRefQp = encCfg.m_psyTune.sharpness > 0 ? EncSlice::getTuneLeafQP( encCfg, encCfg.m_QP, sps.qpBDOffset[CH_L] ) : 0;
+  m_cTrQuant.getQuant()->setLevelTools( levelTools );
 
   m_pcRateCtrl = pRateCtrl;
 
@@ -645,9 +660,25 @@ void EncCu::xCompressCtu( CodingStructure& cs, const UnitArea& area, const unsig
 
 
 
-// Compares the result tempCS of a test with the best result of the CU, and makes it the best one (swaps the two) where it
-// costs less. What a result shows beyond its cost is noted before (xNoteSplitResult, xNoteInterResult).
-bool EncCu::xCheckBestMode( CodingStructure *&tempCS, CodingStructure *&bestCS, const bool useEDO )
+// Film's single-reference and smoothing-filter factors: the factor on the cost of a CU of a noisy picture,
+// Essential's uni_psy_bias for a single-reference candidate (md_process.c 29-33, mode_decision.c 3976-3980)
+// times its ifs_smooth_bias for the smooth interpolation filter, here the half-sample filter
+// (enc_inter_prediction.c 2113-2116, 2207-2211)
+static double noisyCostFactor( const CodingUnit& cu, const Picture& pic )
+{
+  if( !CU::isInter( cu ) )
+  {
+    return 1.0;
+  }
+  const int uniPredBias = !cu.geo && cu.interDir != 3 ? pic.uniPredBias : 100;
+  const int smoothBias  = cu.imv == IMV_HPEL ? pic.smoothFilterBias : 100;
+  return uniPredBias * smoothBias / 10000.0;
+}
+
+// Compares the result tempCS of a test (of a split where isSplit) with the best result of the CU, and makes it the best
+// one (swaps the two) where it costs less. What a result shows beyond its cost is noted before (xNoteSplitResult,
+// xNoteInterResult).
+bool EncCu::xCheckBestMode( CodingStructure *&tempCS, CodingStructure *&bestCS, const bool useEDO, const bool isSplit )
 {
   CHECKD( m_startCtxPending, "a mode was coded without resetting the contexts (no xRestoreStartCtx since the last mode)" );
 
@@ -665,12 +696,31 @@ bool EncCu::xCheckBestMode( CodingStructure *&tempCS, CodingStructure *&bestCS, 
 
     ComprCUCtx& cuECtx = *m_cuCtx;
 
-    // choose tempCS if bestCS is not yet coded
-    if( tempCS->cost != MAX_DOUBLE && ( !cuECtx.bestCS || ( ( tempCS->cost + ( useEDO ? tempCS->costDbOffset : 0 ) ) < ( cuECtx.bestCS->cost + ( useEDO ? cuECtx.bestCS->costDbOffset : 0 ) ) ) ) )
+    // On a noisy picture of the tune the modes of one CU compete with Essential's cost factors; the stored costs stay
+    // true (Essential recomputes the winner's cost, mode_decision.c 3990-3993), so no split decision sees the factors.
+    const Picture& pic         = *tempCS->picture;
+    const bool     noisyBiased = ( pic.uniPredBias != 100 || pic.smoothFilterBias != 100 ) && cuECtx.bestCS
+                               && !isSplit && !cuECtx.bestIsSplit
+                               && tempCS->cus.size() == 1 && cuECtx.bestCS->cus.size() == 1;
+    bool better;
+    if( noisyBiased )
     {
-      cuECtx.bestCS = tempCS;
-      cuECtx.bestCU = tempCS->cus[0];
-      cuECtx.bestTU = cuECtx.bestCU->firstTU;
+      const double tempCost = ( tempCS->cost + ( useEDO ? tempCS->costDbOffset : 0 ) ) * noisyCostFactor( *tempCS->cus[0], pic );
+      const double bestCost = ( cuECtx.bestCS->cost + ( useEDO ? cuECtx.bestCS->costDbOffset : 0 ) ) * noisyCostFactor( *cuECtx.bestCS->cus[0], pic );
+      better = tempCS->cost != MAX_DOUBLE && tempCost < bestCost;
+    }
+    else
+    {
+      // choose tempCS if bestCS is not yet coded
+      better = tempCS->cost != MAX_DOUBLE && ( !cuECtx.bestCS || ( ( tempCS->cost + ( useEDO ? tempCS->costDbOffset : 0 ) ) < ( cuECtx.bestCS->cost + ( useEDO ? cuECtx.bestCS->costDbOffset : 0 ) ) ) );
+    }
+
+    if( better )
+    {
+      cuECtx.bestCS      = tempCS;
+      cuECtx.bestCU      = tempCS->cus[0];
+      cuECtx.bestTU      = cuECtx.bestCU->firstTU;
+      cuECtx.bestIsSplit = isSplit;
 
       std::swap( tempCS, bestCS );
       // store temp best CI for next CU coding (swapped, not copied: the reset below overwrites the estimator's contexts)
@@ -1526,7 +1576,34 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
   CodedCUInfo& relatedCU = m_blkInfoCache.initBlk( tempCS->area, slice.pic->poc );
   m_CABACEstimator->determineNeighborCus( *tempCS, partitioner.currArea(), partitioner.chType, partitioner.treeType );
 
-  if ((m_pcEncCfg->m_usePerceptQPA || isBimEnabled || m_pcEncCfg->m_lumaLevelToDeltaQPEnabled == 1) && ( pps.useDQP || m_pcEncCfg->m_maxDeltaQP == 0 ) && isLuma (partitioner.chType) && partitioner.currQgEnable())
+  if( m_pcEncCfg->useTuneBlockQps() && pps.useDQP && isLuma( partitioner.chType ) && partitioner.currQgEnable() )
+  {
+    // Variance boost and the tune's TPL: every block that starts a quantization group (64x64,
+    // or a larger block above it in the partitioning) is coded at the slice QP plus the QP offset of the
+    // 64x64 blocks it covers (their rounded mean where it covers several), with the lambda of that QP,
+    // as the forks' superblocks are.
+    const Picture& pic      = *bestCS->picture;
+    const int unitsPerRow   = pic.blockQpUnitsPerRow;
+    const int numUnitRows   = int( pic.blockQpOffsets64.size() ) / unitsPerRow;
+    const int firstUnitX    = lumaArea.x >> TUNE_QP_UNIT_LOG2;
+    const int firstUnitY    = lumaArea.y >> TUNE_QP_UNIT_LOG2;
+    const int lastUnitX     = std::min<int>( ( lumaArea.x + lumaArea.width  - 1 ) >> TUNE_QP_UNIT_LOG2, unitsPerRow - 1 );
+    const int lastUnitY     = std::min<int>( ( lumaArea.y + lumaArea.height - 1 ) >> TUNE_QP_UNIT_LOG2, numUnitRows - 1 );
+    int sumQpOffsets = 0, numUnits = 0;
+    for( int unitY = firstUnitY; unitY <= lastUnitY; unitY++ )
+    {
+      for( int unitX = firstUnitX; unitX <= lastUnitX; unitX++, numUnits++ )
+      {
+        sumQpOffsets += pic.blockQpOffsets64[unitY * unitsPerRow + unitX];
+      }
+    }
+    const int qpOffset = int( std::floor( double( sumQpOffsets ) / numUnits + 0.5 ) );
+    const int blockQP  = Clip3( -sps.qpBDOffset[CH_L], MAX_QP, slice.sliceQp + qpOffset );
+    tempCS->currQP[partitioner.chType] = tempCS->baseQP =
+    bestCS->currQP[partitioner.chType] = bestCS->baseQP = blockQP;
+    updateLambda( slice, slice.getLambdas()[0], slice.sliceQp, blockQP, true );
+  }
+  else if ((m_pcEncCfg->m_usePerceptQPA || isBimEnabled || m_pcEncCfg->m_lumaLevelToDeltaQPEnabled == 1) && ( pps.useDQP || m_pcEncCfg->m_maxDeltaQP == 0 ) && isLuma (partitioner.chType) && partitioner.currQgEnable())
   {
     const PreCalcValues &pcv = *pps.pcv;
     Picture* const pic = bestCS->picture;
@@ -1774,6 +1851,12 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
         const CodingUnit* colLumaCu = bestCS->lumaCS->getCU (lumaRefPos, CH_L, TREE_D);
         // update qp
         qp = colLumaCu->qp;
+        if( m_pcEncCfg->useTuneBlockQps() )
+        {
+          // the tunes' rules: the chroma tree is coded after the CTU's luma, whose last quantization group left its
+          // lambda: take the lambda of the QP this chroma block is coded at
+          updateLambda( slice, slice.getLambdas()[0], slice.sliceQp, qp, true );
+        }
       }
 
       m_cIntraSearch.reset();
@@ -2010,7 +2093,7 @@ void EncCu::xCheckBestSplit( CodingStructure *&tempCS, CodingStructure *&bestCS,
   {
     xNoteSplitResult( split, *tempCS, partitioner );
   }
-  xCheckBestMode( tempCS, bestCS, useEDO );
+  xCheckBestMode( tempCS, bestCS, useEDO, true );
 }
 
 void EncCu::xCheckModeSplitInternal(CodingStructure *&tempCS, CodingStructure *&bestCS, Partitioner &partitioner, const PartSplit split, const int qp, const ModeType modeTypeParent, bool& skipInterPass )
@@ -2774,7 +2857,7 @@ void EncCu::xCheckRDCostUnifiedMerge( CodingStructure *&tempCS, CodingStructure 
     const bool     isBIM       = m_pcEncCfg->m_RCNumPasses != 2 && m_pcEncCfg->hasBlockQpOffsets() && !pic->m_picShared->m_ctuBimQpOffset.empty();
     const uint32_t rsAddr      = getCtuAddr( partitioner.currQgPos, *pic->cs->pcv );
     const int      pumpReducQP = BitAllocation::getCtuPumpingReducingQP( &slice, tempCS->getOrgBuf( COMP_Y ), m_uiSadBestForQPA, *m_globalCtuQpVector, rsAddr,
-                                                                         m_pcEncCfg->m_QP, isBIM );
+                                                                         m_pcEncCfg->m_configuredQP, isBIM );
 
     if( pumpReducQP != 0 ) // subtract QP offset, reduces Intra-period pumping or overcoding
     {
@@ -3742,6 +3825,16 @@ static Distortion mergeStopDist( double bitsCost, double dropCost, Distortion sa
 double EncCu::calcLumaCost4MergePrediction( const TempCtx &ctxStart, const PelUnitBuf &predBuf, double lambda, CodingUnit &cu, DistParam &distParam, uint64_t* knownFracBits,
                                             double dropCost, DistParam* stopDistParam )
 {
+  // Film's single-reference factor: on a noisy picture a single-reference candidate's cost is x Essential's
+  // uni_psy_bias in its first stage (product_coding_loop.c 1793-1795). The early stop and the gates below work on the
+  // unbiased cost, so they stop at the drop cost divided by the factor: the candidate is dropped exactly where its
+  // biased cost reaches the caller's drop cost.
+  const int uniPredBias = !cu.geo && cu.interDir != 3 ? cu.cs->picture->uniPredBias : 100;
+  if( uniPredBias != 100 && dropCost < MAX_DOUBLE )
+  {
+    dropCost = dropCost * 100.0 / uniPredBias;
+  }
+
   uint64_t fracBits;
   if( knownFracBits && *knownFracBits != std::numeric_limits<uint64_t>::max() )
   {
@@ -3774,6 +3867,21 @@ double EncCu::calcLumaCost4MergePrediction( const TempCtx &ctxStart, const PelUn
   }
 
   double cost   = ( double ) dist + bitsCost;
+
+  // AC bias in the first stage: SVT-AV1-HDR's first stage in the ranking, the TX-bias factor of the
+  // candidate's distortion and the first-stage AC-bias term (lambda is per fractional bit). Never negative: as above,
+  // not computed for a candidate that is dropped already.
+  if( m_cRdCost.useAcBiasFast() && cost < dropCost )
+  {
+    const CPelBuf orgY      = cu.cs->getOrgBuf( COMP_Y );
+    const double  sadLambda = lambda * double( 1 << SCALE_BITS );
+    cost += m_cRdCost.getTxBiasFastCost( cu, orgY, predBuf.Y(), cu.cs->sps->bitDepths[CH_L], sadLambda );
+    cost += m_cRdCost.getAcBiasFastCost( *cu.cs->picture, cu.Y(), orgY, predBuf.Y(), sadLambda );
+  }
+  if( uniPredBias != 100 )
+  {
+    cost = cost * uniPredBias / 100.0;
+  }
 
   m_uiSadBestForQPA = std::min( dist, m_uiSadBestForQPA );
 
@@ -4603,7 +4711,9 @@ void EncCu::xCalDebCost( CodingStructure &cs, Partitioner &partitioner )
   }
 
   //updated cost
-  int64_t distTmp = distCur - cs.dist + distAfterDb - distBeforeDb;
+  // with the tunes' AC-bias term and TX-bias factors cs.dist holds more than the SSE, which the
+  // deblocking estimate must not subtract
+  int64_t distTmp = ( m_cRdCost.usePsyTuneDist() ? 0 : distCur - int64_t( cs.dist ) ) + distAfterDb - distBeforeDb;
   cs.costDbOffset = distTmp < 0 ? -m_cRdCost.calcRdCost( 0, -distTmp ) : m_cRdCost.calcRdCost( 0, distTmp );
 }
 
