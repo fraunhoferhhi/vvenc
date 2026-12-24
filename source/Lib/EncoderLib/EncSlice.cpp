@@ -359,11 +359,43 @@ void EncSlice::initPic( Picture* pic )
 }
 
 
+// CuTreePicStrength: how far above the configured QP the QP cascade is taken for the bound of the chroma QPs. A trade of
+// luma against chroma: against 1, 0 costs luma 1 % rate and saves chroma 3 %, 2 saves luma 0.3 % and costs chroma 1 % (three
+// clips, QP 32 and 37).
+static constexpr int CHROMA_BOUND_QP_RAISE = 1;
+
+// The slice chroma QP offset with which a chroma component of a slice at sliceQP is coded as in a slice at
+// sliceQP + lumaQpShift, the difference of the two mapped chroma QPs, where that makes chroma finer; else 0.
+static int getFinerChromaQpOffset( const Slice* slice, const ComponentID compID, const int sliceQP, const int lumaQpShift )
+{
+  const ChromaQpMappingTable& table = slice->sps->chromaQpMappingTable;
+  const int minQP                   = -slice->sps->qpBDOffset[CH_C];
+  const int mappedQP                = table.getMappedChromaQpValue( compID, Clip3( minQP, MAX_QP, sliceQP ) );
+  const int mappedShiftedQP         = table.getMappedChromaQpValue( compID, Clip3( minQP, MAX_QP, sliceQP + lumaQpShift ) );
+
+  return std::min( 0, mappedShiftedQP - mappedQP );
+}
 
 void EncSlice::xInitSliceLambdaQP( Slice* slice )
 {
   // pre-compute lambda and QP
   const bool rcp = (m_pcEncCfg->m_RCTargetBitrate > 0 && slice->pic->picInitialQP >= 0); // 2nd pass
+
+  // CuTreePicStrength: the rate control's QP is the picture's level, the QP before the CU tree's picture offset, and
+  // takes the place of the coding QP: the offset is added to it as at constant QP, and the lambda moves with it. The
+  // rate control gets the level back (EncGOP's first-pass statistics, RateCtrl::updateAfterPicEncRC), so its model
+  // pairs levels with the bits coded at them, as x264's does with MB-tree.
+  const int baseQP = (rcp ? slice->pic->picInitialQP - slice->pic->gopAdaptedQP : m_pcEncCfg->m_QP);
+  slice->pic->cuTreePicQpOffset = xGetCuTreePicQpOffset (slice, baseQP);
+  if (rcp && slice->pic->cuTreePicQpOffset != 0)
+  {
+    const int levelQP = slice->pic->picInitialQP;
+
+    slice->pic->picInitialQP      = Clip3 (0, MAX_QP, levelQP + slice->pic->cuTreePicQpOffset); // not below 0: still the RC's QP
+    slice->pic->cuTreePicQpOffset = slice->pic->picInitialQP - levelQP;                         // what the clipping left of it
+    slice->pic->picInitialLambda *= pow (2.0, double (slice->pic->cuTreePicQpOffset) / 3.0);
+  }
+
   int  iQP = Clip3 (-slice->sps->qpBDOffset[CH_L], MAX_QP, slice->pic->picInitialQP); // RC start QP
   double dQP     = (rcp ? (double) slice->pic->picInitialQP : xGetQPForPicture (slice));
 
@@ -382,6 +414,7 @@ void EncSlice::xInitSliceLambdaQP( Slice* slice )
     if (slice->pic->picQPFraction > ditherPos - floor (ditherPos)) dQP += 1.0;
     slice->pic->picQPFraction = 0.0;
   }
+  const int picQP = (int) dQP; // the picture QP, before QPA and the noise floor move the slice QP
 
   double dLambda = (rcp ? slice->pic->picInitialLambda : xCalculateLambda (slice, slice->TLayer, dQP, dQP, iQP));
   int sliceChromaQpOffsetIntraOrPeriodic[2] = { m_pcEncCfg->m_sliceChromaQpOffsetIntraOrPeriodic[0], m_pcEncCfg->m_sliceChromaQpOffsetIntraOrPeriodic[1] };
@@ -411,6 +444,30 @@ void EncSlice::xInitSliceLambdaQP( Slice* slice )
     slice->pic->picInitialQP = -1; // no QPA - unused now
   }
 
+  // CuTreePicStrength: a picture MCTF does not filter whose QP the dependency model lowered is coded no finer than its
+  // noise floor (CuTree::xSetQpOffsets); the slice QP and lambda and QPA's CTU QPs and lambdas move together, as for
+  // capped CQF in BitAllocation::applyQPAdaptationSlice (QPA's slice chroma QP offsets stay as QPA derived them)
+  const PicShared* picShared = slice->pic->m_picShared;
+  const int qpBelowNoiseFloor = iQP; // the slice QP before the noise floor raises it
+  if (picShared->m_noiseFloorQp >= 0 && iQP < picShared->m_noiseFloorQp)
+  {
+    const int    qpRaise     = std::min (picShared->m_noiseFloorQp - iQP, picShared->m_noiseFloorRaise);
+    const double lambdaScale = pow (2.0, double (qpRaise) / 3.0);
+
+    iQP     += qpRaise;
+    dLambda *= lambdaScale;
+    slice->pic->cuTreePicQpOffset += qpRaise; // not part of the rate control's level
+    if (m_pcEncCfg->m_usePerceptQPA)
+    {
+      for (uint32_t ctuRsAddr = slice->sliceMap.ctuAddrInSlice[0]; ctuRsAddr < slice->pic->cs->pcv->sizeInCtus; ctuRsAddr++)
+      {
+        slice->pic->ctuQpaLambda[ctuRsAddr] *= lambdaScale;
+        slice->pic->ctuAdaptedQP[ctuRsAddr] = std::min (MAX_QP, slice->pic->ctuAdaptedQP[ctuRsAddr] + qpRaise);
+      }
+      slice->pic->picInitialQP = Clip3 (0, MAX_QP, slice->pic->picInitialQP + qpRaise); // used in applyQPAdaptationSubCtu
+    }
+  }
+
   if (slice->pps->sliceChromaQpFlag && CS::isDualITree (*slice->pic->cs) && !m_pcEncCfg->m_usePerceptQPA && (m_pcEncCfg->m_sliceChromaQpOffsetPeriodicity == 0))
   {
     cbQP = m_pcEncCfg->m_chromaCbQpOffsetDualTree + lookAheadRCCQpOffset; // QP offset for dual-tree
@@ -431,6 +488,36 @@ void EncSlice::xInitSliceLambdaQP( Slice* slice )
     cbCrQP = Clip3 (-12, 12, cbCrQP + slice->pps->chromaQpOffset[COMP_JOINT_CbCr]) - slice->pps->chromaQpOffset[COMP_JOINT_CbCr];
   }
 
+  // CuTreePicStrength: the dependency model sets the picture QP from luma alone (CuTree::xSetQpOffsets), and chroma
+  // would follow it: coarser in the pictures of the lowest temporal layer, and with them, as the other layers predict
+  // their chroma from those, in every layer. So chroma is never coarser than at the QP the picture would get without
+  // CuTreePicStrength at a configured QP CHROMA_BOUND_QP_RAISE higher: the QP cascade's QP plus MCTF's picture offset and
+  // the CU tree's mean (PicShared::m_picQpOffsetNoPicStrength) where they lower it; a raise is left out, as it cost
+  // chroma more than it saved (measured, mostly in fast motion): where the picture QP is above it, the slice chroma QP
+  // offsets take the difference of the mapped chroma QPs. Where it is below, chroma keeps the finer QP: the pictures of
+  // the higher layers then gain in chroma as in luma, which holding them at the cascade's chroma QP gave back (measured).
+  // The offsets add to those above, which that picture carries as well. QPA's change of the slice QP is kept, the
+  // picture QP's dithered raise for a fractional QP goes into the QP cascade's QP, and the noise floor's raise counts
+  // as picture QP. Under rate control its level takes the place of the coding QP, as for the picture QP above.
+  if (m_pcEncCfg->m_cuTreePicScale > 0.0 && slice->pps->sliceChromaQpFlag && m_pcEncCfg->m_internChromaFormat != VVENC_CHROMA_400
+      && m_pcEncCfg->m_costMode != VVENC_COST_LOSSLESS_CODING)
+  {
+    const int lumaQpBDOffset = slice->sps->qpBDOffset[CH_L];
+    const int codingQpOffset = m_pcEncCfg->m_QP - m_pcEncCfg->m_configuredQP;
+    const int ditherRaise    = std::min (1, picQP - xGetQPForPicture (slice, baseQP, baseQP - codingQpOffset)); // 2 where the coding QP steps by 2
+    const int cascadeQP      = getCascadeQP (*m_pcEncCfg, *slice->pic->gopEntry, slice->isIntra(), baseQP - codingQpOffset + CHROMA_BOUND_QP_RAISE + slice->pic->gopAdaptedQP + ditherRaise, lumaQpBDOffset);
+    const int targetQP       = Clip3 (-lumaQpBDOffset, MAX_QP, cascadeQP + std::min (0, slice->pic->m_picShared->m_picQpOffsetNoPicStrength));
+    const int lumaQpShift    = targetQP - (picQP + iQP - qpBelowNoiseFloor);
+
+    // the sum of the PPS and the slice chroma QP offset has to stay in the range of -12 to 12 as well
+    cbQP = Clip3 (-12, 12, cbQP + getFinerChromaQpOffset (slice, COMP_Cb, iQP, lumaQpShift) + slice->pps->chromaQpOffset[COMP_Cb]) - slice->pps->chromaQpOffset[COMP_Cb];
+    crQP = Clip3 (-12, 12, crQP + getFinerChromaQpOffset (slice, COMP_Cr, iQP, lumaQpShift) + slice->pps->chromaQpOffset[COMP_Cr]) - slice->pps->chromaQpOffset[COMP_Cr];
+    if (slice->sps->jointCbCr) // otherwise there may be no joint CbCr mapping table
+    {
+      cbCrQP = Clip3 (-12, 12, cbCrQP + getFinerChromaQpOffset (slice, COMP_JOINT_CbCr, iQP, lumaQpShift) + slice->pps->chromaQpOffset[COMP_JOINT_CbCr]) - slice->pps->chromaQpOffset[COMP_JOINT_CbCr];
+    }
+  }
+
   slice->sliceChromaQpDelta[COMP_Cb] = Clip3 (-12, 12, cbQP);
   slice->sliceChromaQpDelta[COMP_Cr] = Clip3 (-12, 12, crQP);
   slice->sliceChromaQpDelta[COMP_JOINT_CbCr] = (slice->sps->jointCbCr ? Clip3 (-12, 12, cbCrQP) : 0);
@@ -448,41 +535,10 @@ void EncSlice::xInitSliceLambdaQP( Slice* slice )
   slice->chromaQpAdjEnabled = slice->pps->chromaQpOffsetListLen > 0;
 }
 
-static constexpr int MAX_DEF_TL_QP_OFFSET = 5; // deeper temporal layers (GOP 64) use the last offset
-static constexpr int highTL[MAX_DEF_TL_QP_OFFSET + 1] = { -1, 0, 0, 2, 4, 5 };
-
-// The picture QP before block QP offsets: the base QP plus the offset of the picture's temporal layer.
-int EncSlice::getCascadeQP( const VVEncCfg& encCfg, const GOPEntry& gopEntry, const bool isIntra, int qp, const int lumaQpBDOffset )
-{
-  if (encCfg.m_usePerceptQPA)
-  {
-    const int tlayer = gopEntry.m_vtl;
-
-    qp = (isIntra ? std::min (qp, ((qp - std::min (3, floorLog2 (encCfg.m_GOPSize) - 4/*TODO 3 with JVET-AC0149?*/)) * 15 + 3) >> 4) : highTL[std::min (tlayer, MAX_DEF_TL_QP_OFFSET)] + ((qp * (16 + std::min (2, tlayer))) >> 4) + 0/*TODO +-1?*/);
-  }
-  else if( isIntra )
-  {
-    qp += encCfg.m_intraQPOffset;
-  }
-  else
-  {
-    if( qp != -lumaQpBDOffset )
-    {
-      // adjust QP according to the QP offset for the GOP entry.
-      qp += gopEntry.m_QPOffset;
-
-      // adjust QP according to QPOffsetModel for the GOP entry.
-      double dqpOffset = qp * gopEntry.m_QPOffsetModelScale + gopEntry.m_QPOffsetModelOffset + 0.5;
-      int qpOffset = (int)floor( Clip3<double>( 0.0, 3.0, dqpOffset ) );
-      qp += qpOffset;
-    }
-  }
-  return qp;
-}
-
 double EncSlice::xGetQPForPicture( const Slice* slice )
 {
-  const int qp = xGetQPForPicture( slice, m_pcEncCfg->m_QP );
+  const int configuredQP = m_pcEncCfg->m_configuredQP;
+  const int qp           = xGetQPForPicture( slice, m_pcEncCfg->m_QP, configuredQP );
 
   if( m_pcEncCfg->m_QPFraction <= 0.0 || m_pcEncCfg->m_costMode == VVENC_COST_LOSSLESS_CODING )
   {
@@ -491,12 +547,13 @@ double EncSlice::xGetQPForPicture( const Slice* slice )
   // With a fractional QP, interpolate linearly between the picture QPs of the two neighbouring integer QPs. The
   // per-picture QP rules (temporal layer scaling, offsets, clipping) are integer functions of the base QP, and the
   // interpolation keeps the result between them, so the rate moves smoothly from one integer QP to the next.
-  const int qpNext = xGetQPForPicture( slice, m_pcEncCfg->m_QP + 1 );
+  const int qpNext = xGetQPForPicture( slice, getCodingQP( *m_pcEncCfg, configuredQP + 1 ), configuredQP + 1 );
 
   return qp + m_pcEncCfg->m_QPFraction * ( qpNext - qp );
 }
 
-int EncSlice::xGetQPForPicture( const Slice* slice, const int baseQP )
+// baseQP is the coding QP of configuredQP (getCodingQP), or rate control's level for the picture.
+int EncSlice::xGetQPForPicture( const Slice* slice, const int baseQP, const int configuredQP )
 {
   const int lumaQpBDOffset = slice->sps->qpBDOffset[ CH_L ];
   int qp;
@@ -507,15 +564,41 @@ int EncSlice::xGetQPForPicture( const Slice* slice, const int baseQP )
   }
   else
   {
-    qp = getCascadeQP( *m_pcEncCfg, *slice->pic->gopEntry, slice->isIntra(), baseQP + slice->pic->gopAdaptedQP, lumaQpBDOffset );
+    const bool hasBlockOffsets = m_pcEncCfg->hasBlockQpOffsets() && !slice->pic->m_picShared->m_ctuBimQpOffset.empty();
+    // with CuTreePicStrength the CU tree's picture offset (m_picAuxQpOffset) takes the place of the QP cascade
+    qp = m_pcEncCfg->m_cuTreePicScale > 0.0 && hasBlockOffsets
+           ? baseQP + slice->pic->gopAdaptedQP
+           : getCascadeQP( *m_pcEncCfg, *slice->pic->gopEntry, slice->isIntra(), baseQP + slice->pic->gopAdaptedQP, lumaQpBDOffset );
 
-    if( m_pcEncCfg->hasBlockQpOffsets() && !slice->pic->m_picShared->m_ctuBimQpOffset.empty() )
+    if( hasBlockOffsets )
     {
       qp += slice->pic->m_picShared->m_picAuxQpOffset;
+    }
+
+    // An intra picture at a change of content (film credits: a new card) comes out of the dependency model little
+    // reused, and would be coded coarser than the pictures that predict from it: never above the configured QP plus one.
+    if( m_pcEncCfg->m_cuTreePicScale > 0.0 && hasBlockOffsets && slice->isIntra() && slice->pic->m_picShared->m_capIntraQp )
+    {
+      qp = std::min( qp, configuredQP + slice->pic->gopAdaptedQP + 1 );
     }
   }
   qp = Clip3( -lumaQpBDOffset, MAX_QP, qp );
   return qp;
+}
+
+// The QP that CuTreePicStrength adds to a picture coded from baseQP: the dependency model's picture offset, which
+// takes the place of the QP cascade, with the cap of an I picture at a change of content. 0 without CuTreePicStrength.
+int EncSlice::xGetCuTreePicQpOffset( const Slice* slice, const int baseQP )
+{
+  const bool hasBlockOffsets = m_pcEncCfg->hasBlockQpOffsets() && !slice->pic->m_picShared->m_ctuBimQpOffset.empty();
+
+  if( m_pcEncCfg->m_cuTreePicScale <= 0.0 || !hasBlockOffsets || m_pcEncCfg->m_costMode == VVENC_COST_LOSSLESS_CODING )
+  {
+    return 0;
+  }
+  const int qpWithoutOffset = Clip3( -slice->sps->qpBDOffset[ CH_L ], MAX_QP, baseQP + slice->pic->gopAdaptedQP );
+
+  return xGetQPForPicture( slice, baseQP, baseQP - ( m_pcEncCfg->m_QP - m_pcEncCfg->m_configuredQP ) ) - qpWithoutOffset;
 }
 
 
