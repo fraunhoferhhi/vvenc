@@ -187,11 +187,8 @@ private:
   static bool xProcessCtuTask ( int taskIdx, void* taskParam );
 
   double  xGetQPForPicture    ( const Slice* slice );
-  int     xGetQPForPicture    ( const Slice* slice, const int baseQP );
+  int     xGetQPForPicture    ( const Slice* slice, const int baseQP, const int configuredQP );
   int     xGetCuTreePicQpOffset( const Slice* slice, const int baseQP );
-
-public:
-  static int getCascadeQP     ( const VVEncCfg& encCfg, const GOPEntry& gopEntry, const bool isIntra, int qp, const int lumaQpBDOffset );
 };
 
 } // namespace vvenc

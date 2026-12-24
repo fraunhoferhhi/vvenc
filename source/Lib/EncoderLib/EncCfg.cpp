@@ -47,6 +47,8 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "EncCfg.h"
 #include "CommonLib/CommonDef.h"
 
+#include <cmath>
+
 namespace vvenc {
 
 VVEncCfg::VVEncCfg()
@@ -86,16 +88,67 @@ static unsigned getMaxTlVal( unsigned perTlVal )
   return maxVal;
 }
 
-int getCodingQp( const vvenc_config& c )
+static constexpr int MAX_DEF_TL_QP_OFFSET = 5; // deeper temporal layers (GOP 64) use the last offset
+static constexpr int highTL[MAX_DEF_TL_QP_OFFSET + 1] = { -1, 0, 0, 2, 4, 5 };
+
+int getCascadeQP( const vvenc_config& encCfg, const GOPEntry& gopEntry, const bool isIntra, int qp, const int lumaQpBDOffset )
 {
-  const int offset = c.m_cuTreePicStrength > 0 ? int( 3.0 + 2.0 * c.m_cuTreePicStrength / 32.0 + 0.5 ) : 0;
-  return std::min( c.m_QP + offset, MAX_QP );
+  if (encCfg.m_usePerceptQPA)
+  {
+    const int tlayer = gopEntry.m_vtl;
+
+    qp = (isIntra ? std::min (qp, ((qp - std::min (3, floorLog2 (encCfg.m_GOPSize) - 4/*TODO 3 with JVET-AC0149?*/)) * 15 + 3) >> 4) : highTL[std::min (tlayer, MAX_DEF_TL_QP_OFFSET)] + ((qp * (16 + std::min (2, tlayer))) >> 4) + 0/*TODO +-1?*/);
+  }
+  else if( isIntra )
+  {
+    qp += encCfg.m_intraQPOffset;
+  }
+  else
+  {
+    if( qp != -lumaQpBDOffset )
+    {
+      // adjust QP according to the QP offset for the GOP entry.
+      qp += gopEntry.m_QPOffset;
+
+      // adjust QP according to QPOffsetModel for the GOP entry.
+      double dqpOffset = qp * gopEntry.m_QPOffsetModelScale + gopEntry.m_QPOffsetModelOffset + 0.5;
+      int qpOffset = (int)floor( Clip3<double>( 0.0, 3.0, dqpOffset ) );
+      qp += qpOffset;
+    }
+  }
+  return qp;
+}
+
+int getUnreferencedPicQP( const vvenc_config& c, const int qp )
+{
+  const vvencGOPEntry* topLayer = &c.m_GOPList[0];
+  for( int i = 1; i < c.m_GOPSize && i < VVENC_MAX_GOP; i++ )
+  {
+    if( c.m_GOPList[i].m_temporalId > topLayer->m_temporalId ) topLayer = &c.m_GOPList[i];
+  }
+  GOPEntry gopEntry;
+  gopEntry.setDefaultGOPEntry();
+  gopEntry.copyFromGopCfg( *topLayer );
+  gopEntry.m_vtl = c.m_picReordering && c.m_GOPSize > 1 ? ceilLog2( c.m_GOPSize ) : 0;
+
+  const int lumaQpBDOffset = 6 * ( c.m_internalBitDepth[CH_L] - 8 );
+  return Clip3( -lumaQpBDOffset, MAX_QP, getCascadeQP( c, gopEntry, false, qp, lumaQpBDOffset ) );
+}
+
+int getCodingQP( const vvenc_config& c, const int configuredQP )
+{
+  return c.m_cuTreePicStrength > 0 ? getUnreferencedPicQP( c, configuredQP ) : configuredQP;
+}
+
+void VVEncCfg::setConfiguredQP( const int qp )
+{
+  m_configuredQP = qp;
+  m_QP           = getCodingQP( *this, qp );
 }
 
 void VVEncCfg::xInitCfgMembers()
 {
-  m_configuredQP        = m_QP;
-  m_QP                  = getCodingQp( *this );
+  setConfiguredQP( m_QP );
   m_stageParallelProc   = m_numThreads > 0 && m_maxParallelFrames > 0;
   m_log2GopSize         = floorLog2( m_GOPSize );
   m_maxTLayer           = m_picReordering && m_GOPSize > 1 ? vvenc::ceilLog2( m_GOPSize ) : 0;

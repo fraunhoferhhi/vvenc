@@ -52,6 +52,8 @@ POSSIBILITY OF SUCH DAMAGE.
 
 namespace vvenc {
 
+struct GOPEntry;
+
 typedef struct vvencFG
 {
   bool      m_fgcSEIEnabled;
@@ -77,7 +79,10 @@ struct VVEncCfg : public vvenc_config
 
   VVEncCfg& operator= ( const vvenc_config& extern_cfg );
 
-  // m_QP is the coding QP (getCodingQp), which differs from the configured QP with CuTreePicStrength; it is the base
+  // Sets the configured QP and the coding QP that follows from it.
+  void setConfiguredQP( int qp );
+
+  // m_QP is the coding QP (getCodingQP), which differs from the configured QP with CuTreePicStrength; it is the base
   // of the slice QPs. The QP-dependent defaults and rate-regime decisions (MCTF, QPA, fast mode decisions) keep
   // reading the configured QP (m_configuredQP), the operating point. vvenc_get_config returns the configured QP.
 
@@ -107,7 +112,7 @@ struct VVEncCfg : public vvenc_config
   bool      m_disableForce2ndOderFilter;
   double    m_cuTreeScale;      // scale of CU-tree's QP offsets, decoded from the 5-bit fixed point m_cuTreeStrength
   double    m_cuTreePicScale;   // scale of CU-tree's picture QP offsets, decoded from m_cuTreePicStrength (0: off, the QP cascade)
-  int       m_configuredQP;     // the QP as configured; m_QP is the coding QP (getCodingQp)
+  int       m_configuredQP;     // the QP as configured; m_QP is the coding QP (getCodingQP)
   double    m_QPFraction;       // m_QPFraction in QP units (0 <= value < 1)
   double    m_fgaStrength;      // Film grain strength as the fraction of the analysed strength (0 <= value <  4)
 
@@ -116,14 +121,19 @@ private:
   void xInitCfgMembers();
 };
 
-// The QP the encoder codes at for a configuration. CuTreePicStrength replaces the QP cascade, which puts the
-// unreferenced pictures 7 to 9 QP above the configured QP (QPA on, GOP 32), with picture offsets that only lower the
-// referenced pictures' QPs. Without a correction the same QP would code about 8 QP finer, at several times the rate, so
-// the coding QP adds round( 3 + 2 * strength ) (7 at strength 2, where it was measured), which keeps the mean rate
-// at a given QP within about x0.8 to x1.2 of master's (15 clips, QP 22 to 37), like the CRF offset x264 and x265
-// apply for MB-tree (mbtree_offset). Only the slice QPs (and the CU tree's analysis and rate control, which model them)
-// build on the coding QP; QP-dependent defaults and rate-regime decisions stay at the configured QP.
-int getCodingQp( const vvenc_config& c );
+// The QP cascade: a picture's QP before block QP offsets, the base QP plus the offset of the picture's temporal layer.
+int getCascadeQP( const vvenc_config& encCfg, const GOPEntry& gopEntry, bool isIntra, int qp, int lumaQpBDOffset );
+
+// The QP the cascade gives the unreferenced pictures, the GOP's top temporal layer, for a base QP.
+int getUnreferencedPicQP( const vvenc_config& c, int qp );
+
+// The QP the encoder codes at for a configured QP. CuTreePicStrength replaces the QP cascade with picture offsets that only
+// lower the referenced pictures' QPs, so it starts from the QP the cascade gives the unreferenced ones (7 to 9 above the
+// configured QP at QP 22 to 37, GOP 32): these keep their QP. The mean rate at a given QP then stays within about x0.85 to
+// x1.2 of the cascade's (13 clips, QP 22 to 37); a single clip's moves further, with how much its pictures are reused.
+// Only the slice QPs (and the CU tree's analysis and rate control, which model them) build on the coding QP; QP-dependent
+// defaults and rate-regime decisions stay at the configured QP.
+int getCodingQP( const vvenc_config& c, int configuredQP );
 
 }
 

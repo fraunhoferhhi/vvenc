@@ -182,6 +182,7 @@ private:
   int                                   m_blkSize;       // their side at half resolution
   int                                   m_blkWidth;      // width and height of the picture in analysis blocks
   int                                   m_blkHeight;
+  int                                   m_numLevels;     // resolutions of the motion search, from half resolution down
   int                                   m_qpBDOffset;
   int                                   m_analysisQP;    // the QP whose QP cascade the analysis codes the pictures at
   double                                m_lambdaLeaf;    // Lagrange multiplier at the QP of unreferenced pictures
@@ -201,7 +202,7 @@ private:
   void   xGetRefContext      ( const Frame& cur, bool flush, RefContext& ctx ) const;
   void   xAnalyse            ( Frame& frame, Picture* pic, bool flush );
   void   xEstimateMotion     ( const Frame& cur, const Frame& ref, Array2D<MotionVector>& mvs ) const;
-  void   xSearchInteger      ( const PelStorage& curPic, const PelStorage& refPic, const Array2D<MotionVector>& coarse, Array2D<MotionVector>& mvs ) const;
+  void   xSearchInteger      ( const PelStorage& curPic, const PelStorage& refPic, const Array2D<MotionVector>& coarse, const Array2D<MotionVector>* zeroCentred, Array2D<MotionVector>& mvs ) const;
   void   xSearchFractional   ( const Frame& cur, const Frame& ref, const Array2D<MotionVector>& coarse, Array2D<MotionVector>& mvs ) const;
   void   xPropagate          ( int firstPoc );
   void   xDistribute         ( Frame& ref, int bx, int by, const MotionVector& mv, double dist, double rate ) const;

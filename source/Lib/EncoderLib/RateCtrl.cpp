@@ -1282,9 +1282,6 @@ void RateCtrl::initRateControlPic( Picture& pic, Slice* slice, int& qp, double& 
         {
           const double sqrOfResRatio = std::min( 1.0, double( m_pcEncCfg->m_SourceWidth * m_pcEncCfg->m_SourceHeight ) / ( 3840.0 * 2160.0 ) );
           const int firstPassSliceQP = it->qp;
-          // CuTreePicStrength: the QPs here are levels, in units of the coding QP, while QPstart and the base QP are
-          // in units of the configured QP, which is lower by this offset (0 without CuTreePicStrength)
-          const int codingQpOffset = m_pcEncCfg->m_QP - m_pcEncCfg->m_configuredQP;
           const int budgetRelaxScale = ( encRCSeq->maxGopRate + 0.5 < 2.0 * (double)encRCSeq->targetRate * encRCSeq->gopSize / encRCSeq->frameRate ? 2 : 3 ); // quarters
           const bool isRateCapperMax = ( encRCSeq->maxGopRate + 0.5 >= 3.0 * (double)encRCSeq->targetRate * encRCSeq->gopSize / encRCSeq->frameRate );
           const bool isEndOfSequence = ( it->poc >= flushPOC && flushPOC >= 0 );
@@ -1381,13 +1378,18 @@ void RateCtrl::initRateControlPic( Picture& pic, Slice* slice, int& qp, double& 
           d = std::max( 1.0, d );
           pic.encRCPic->targetBits = int( d + 0.5 );
 
+          // CuTreePicStrength: the QPs here are levels, in units of the coding QP, while QPstart and the base QP are in
+          // units of the configured QP (getCodingQP; the same QP without CuTreePicStrength)
           tmpVal = updateQPstartModelVal() + log (sqrOfResRatio) / log (2.0); // GOP's QPstart
+          const int qpStart = Clip3( 0, MAX_QP, int( std::lround( tmpVal ) ) );
+          tmpVal += getCodingQP( *m_pcEncCfg, qpStart ) - qpStart;
           d /= (double)it->numBits;
           d = firstPassSliceQP - ( 105.0 / 128.0 ) * sqrt( (double)std::max( 1, firstPassSliceQP ) ) * log( d ) / log( 2.0 );
-          sliceQP = int( 0.5 + d + ( it->isIntra ? 0.375 : 0.5 ) * std::max( 0.0, tmpVal + codingQpOffset - d ) + encRCSeq->qpCorrection[ frameLevel ] );
+          sliceQP = int( 0.5 + d + ( it->isIntra ? 0.375 : 0.5 ) * std::max( 0.0, tmpVal - d ) + encRCSeq->qpCorrection[ frameLevel ] );
 
           const int sqp_bckp = sliceQP;
-          pic.encRCPic->clipTargetQP( getPicList(), ( m_pcEncCfg->m_LookAhead ? getBaseQP() + codingQpOffset : m_pcEncCfg->m_QP ) + ( it->isIntra ? m_pcEncCfg->m_intraQPOffset : 0 ), 5 - budgetRelaxScale,
+          const int codingQp = m_pcEncCfg->m_LookAhead ? getCodingQP( *m_pcEncCfg, getBaseQP() ) : m_pcEncCfg->m_QP;
+          pic.encRCPic->clipTargetQP( getPicList(), codingQp + ( it->isIntra ? m_pcEncCfg->m_intraQPOffset : 0 ), 5 - budgetRelaxScale,
                                   ( it->poc < encRCSeq->gopSize ? 0 : ( m_pcEncCfg->m_maxTLayer + 1 ) >> 1 ), sqrOfResRatio, sliceQP, &encRCSeq->lastAverageQP );
           
           // not with CuTreePicStrength: the CU tree's picture offset places the I picture below its level

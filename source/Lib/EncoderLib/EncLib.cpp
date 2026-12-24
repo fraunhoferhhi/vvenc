@@ -221,12 +221,9 @@ void EncLib::initPass( int pass, const char* statsFName )
       // restore encoder config for final 2nd RC pass
       const_cast<VVEncCfg&>(m_encCfg) = m_orgCfg;
       m_rateCtrl->init( m_encCfg );
-      // rate control's base QP is a configured QP: CuTreePicStrength codes at the coding QP for it, as at constant QP
-      // (VVEncCfg::xInitCfgMembers); the same QP without CuTreePicStrength
-      VVEncCfg& finalPassCfg      = const_cast<VVEncCfg&>(m_encCfg);
-      finalPassCfg.m_QP           = m_rateCtrl->getBaseQP();
-      finalPassCfg.m_configuredQP = finalPassCfg.m_QP;
-      finalPassCfg.m_QP           = getCodingQp( finalPassCfg );
+      // rate control's base QP is a configured QP: CuTreePicStrength codes at the coding QP for it, as at constant
+      // QP. Without CuTreePicStrength both are the same QP.
+      const_cast<VVEncCfg&>(m_encCfg).setConfiguredQP( m_rateCtrl->getBaseQP() );
     }
     if( m_encCfg.m_RCTargetBitrate > 0 && !m_encCfg.m_LookAhead )
     {

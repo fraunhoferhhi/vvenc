@@ -71,13 +71,19 @@ namespace vvenc {
 
 static constexpr int MAX_BLK_SIZE = tplBlkSide( NUM_TPL_BLK_SIZES - 1 );   // largest analysis block, half resolution
 static constexpr int MV_PREC      = 16;                    // motion vectors are in 1/16 sample, as in MCTF
-static constexpr int NUM_LEVELS   = 3;                     // half, quarter and eighth resolution
+// Resolutions of the motion search: half, quarter and eighth, with CuTreePicStrength down to 1/32. The search starts at
+// the coarsest one with +-8 samples around zero, i.e. +-64 full-resolution samples with 3 levels and +-256 with 5. The
+// key pictures are up to a GOP apart: motion out of reach makes them look unused, and their boost comes out too small.
+static constexpr int MIN_LEVELS   = 3;
+static constexpr int MAX_LEVELS   = 5;
 static constexpr int NO_REF       = MAX_INT;
 // Border of the half-resolution pictures. Motion search and prediction clamp reads that go beyond it.
 static constexpr int LOWRES_PAD   = 32;
-// Cap of log2( 1 + alpha ) for CuTreePicStrength's picture offsets, i.e. at most -8 * strength QP. The key pictures
-// that most of the look-ahead copies from reach about 7.
-static constexpr double MAX_LOG2_PIC_DEP = 8.0;
+// CuTreePicStrength's picture offsets, see getPicQpOffset. MAX_LOG2_PIC_DEP caps log2( 1 + alpha ); the key pictures
+// that most of the look-ahead copies from reach about 7. The dead zone and the knee were measured with strength 2.
+static constexpr double MAX_LOG2_PIC_DEP        = 8.0;
+static constexpr double INTER_PIC_DEP_DEAD_ZONE = 0.4;
+static constexpr double INTRA_PIC_DEP_KNEE      = 4.4;
 // CuTreePicStrength's noise floor: a picture MCTF does not filter is coded no finer than where the quantiser step is
 // this many sigmas of the noise MCTF removes from the temporal-layer-2 pictures (the RMS of the filter's change, not the
 // true noise; it grows with the filter strength). Below it the bits of grainy pictures explode for little gain: the
@@ -113,7 +119,7 @@ struct CuTree::Frame
   int                   picQpOffset = 0;     // BIM 2's picture-level QP offset, see xSetPicQpOffsets
   double                diffToPrev = 0.0;    // mean absolute difference to the previous picture, in 8-bit sample units
   bool                  contentChange = false; // see CONTENT_CHANGE_RATIO
-  PelStorage            lowRes[NUM_LEVELS];
+  PelStorage            lowRes[MAX_LEVELS];
   PelStorage            recon;               // half-resolution reconstruction at the picture's QP
   Array2D<MotionVector> mvs[2];              // half-resolution motion towards refPoc[0] and refPoc[1]
   std::vector<uint8_t>  predMode;
@@ -423,6 +429,7 @@ CuTree::CuTree()
   , m_blkSize      ( 8 )
   , m_blkWidth     ( 0 )
   , m_blkHeight    ( 0 )
+  , m_numLevels    ( MIN_LEVELS )
   , m_qpBDOffset   ( 0 )
   , m_analysisQP   ( 0 )
   , m_lambdaLeaf   ( 0.0 )
@@ -451,6 +458,16 @@ void CuTree::init( const VVEncCfg& encCfg, const RateCtrl* rateCtrl, NoMallocThr
   m_blkSize       = tplBlkSide( m_blkSizeIdx );
   m_blkWidth      = ( encCfg.m_PadSourceWidth  / 2 ) / m_blkSize;
   m_blkHeight     = ( encCfg.m_PadSourceHeight / 2 ) / m_blkSize;
+  m_numLevels     = MIN_LEVELS;
+  if( encCfg.m_cuTreePicScale > 0.0 )
+  {
+    // more levels as long as the next one holds a block; level l has 1/2^( l + 1 ) of the full resolution
+    const int minSide = std::min( encCfg.m_PadSourceWidth, encCfg.m_PadSourceHeight );
+    while( m_numLevels < MAX_LEVELS && ( minSide >> ( m_numLevels + 1 ) ) >= m_blkSize )
+    {
+      m_numLevels++;
+    }
+  }
   m_qpBDOffset    = 6 * ( encCfg.m_internalBitDepth[CH_L] - 8 );
   m_motionSearch.initSearch( encCfg, threadPool );
 #if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_OPT
@@ -476,16 +493,7 @@ void CuTree::xSetAnalysisQP( int qp )
   // TPL weighs rate with the Lagrange multiplier of the unreferenced pictures in the QP cascade, the top temporal layer.
   // The analysis keeps the cascade's QPs (of the coding QP) also with CuTreePicStrength, which codes these pictures at
   // the coding QP; its strength is tuned for this operating point.
-  GOPEntry topEntry;
-  topEntry.setDefaultGOPEntry();
-  topEntry.copyFromGopCfg( encCfg.m_GOPList[0] );
-  for( int i = 1; i < encCfg.m_GOPSize && i < VVENC_MAX_GOP; i++ )
-  {
-    if( encCfg.m_GOPList[i].m_temporalId > topEntry.m_temporalId ) topEntry.copyFromGopCfg( encCfg.m_GOPList[i] );
-  }
-  topEntry.m_vtl = std::min( 5, encCfg.m_maxTLayer );
-  const int leafQp = Clip3( -m_qpBDOffset, MAX_QP, EncSlice::getCascadeQP( encCfg, topEntry, false, m_analysisQP, m_qpBDOffset ) );
-  m_lambdaLeaf    = qpToLambda( leafQp, encCfg.m_internalBitDepth[CH_L] );
+  m_lambdaLeaf = qpToLambda( getUnreferencedPicQP( encCfg, m_analysisQP ), encCfg.m_internalBitDepth[CH_L] );
 }
 
 // The rows of one xForEachRow call, shared by the stage thread and the helper tasks. A helper that starts after
@@ -574,7 +582,7 @@ void CuTree::initPicture( Picture* pic )
   // dependency of the keys, and with it their boost, came out too small.
   const bool filtered = m_encCfg->m_cuTreePicScale > 0.0 && pic->getFilteredOrigBuffer().valid();
   xDownsample( filtered ? pic->getFilteredOrigBuffer() : pic->getOrigBuffer(), frame->lowRes[0] );
-  for( int level = 1; level < NUM_LEVELS; level++ )
+  for( int level = 1; level < m_numLevels; level++ )
   {
     xDownsample( frame->lowRes[level - 1], frame->lowRes[level] );
   }
@@ -632,7 +640,7 @@ void CuTree::processPictures( const PicList& picList, AccessUnitList& auList, Pi
     if( baseQP >= 0 )
     {
       // the base QP is a configured QP, the analysis runs at the coding QP for it
-      xSetAnalysisQP( Clip3( 0, MAX_QP, baseQP + m_encCfg->m_QP - m_encCfg->m_configuredQP ) );
+      xSetAnalysisQP( getCodingQP( *m_encCfg, baseQP ) );
     }
   }
   std::vector<Picture*> codingOrder( picList.begin(), picList.end() );
@@ -873,7 +881,7 @@ void CuTree::xAnalyse( Frame& frame, Picture* pic, bool flush )
   const int numBlocks      = m_blkWidth * m_blkHeight;
 
   frame.isIntra   = gopEntry.m_sliceType == 'I';
-  frame.qp        = Clip3( -m_qpBDOffset, MAX_QP, EncSlice::getCascadeQP( *m_encCfg, gopEntry, frame.isIntra, m_analysisQP, m_qpBDOffset ) );
+  frame.qp        = Clip3( -m_qpBDOffset, MAX_QP, getCascadeQP( *m_encCfg, gopEntry, frame.isIntra, m_analysisQP, m_qpBDOffset ) );
 
   // the first reference picture of each list as the encoder will use it, which must be reconstructed already
   Frame* refs[2] = { nullptr, nullptr };
@@ -1029,24 +1037,31 @@ void CuTree::xAnalyse( Frame& frame, Picture* pic, bool flush )
   frame.analysed = true;
 }
 
-// Hierarchical motion search: MCTF's integer search of 2N x 2N blocks at eighth resolution, refined by xSearchInteger
-// at quarter and half resolution, then the N x N analysis blocks to quarter sample by xSearchFractional.
+// Hierarchical motion search: MCTF's integer search of 2N x 2N blocks at the coarsest resolution, refined by
+// xSearchInteger at the finer ones, then the N x N analysis blocks to quarter sample by xSearchFractional. MCTF's search
+// also runs at eighth resolution when that is not the coarsest: small objects vanish at 1/16 and 1/32.
 void CuTree::xEstimateMotion( const Frame& cur, const Frame& ref, Array2D<MotionVector>& mvs ) const
 {
   const int searchSize = 2 * m_blkSize;
-  Array2D<MotionVector> integerMvs[NUM_LEVELS];
+  Array2D<MotionVector> integerMvs[MAX_LEVELS];
 
-  for( int level = NUM_LEVELS - 1; level >= 0; level-- )
+  for( int level = m_numLevels - 1; level >= 0; level-- )
   {
     const CPelBuf picLevel = cur.lowRes[level].Y();
     integerMvs[level].allocate( picLevel.width / searchSize + 1, picLevel.height / searchSize + 1 );
-    if( level == NUM_LEVELS - 1 )
+    if( level == m_numLevels - 1 )
     {
       m_motionSearch.motionEstimationLuma( integerMvs[level], cur.lowRes[level], ref.lowRes[level], LOWRES_PAD, searchSize, nullptr, 2 );
     }
+    else if( level == MIN_LEVELS - 1 )
+    {
+      Array2D<MotionVector> zeroCentred( integerMvs[level].w(), integerMvs[level].h() );
+      m_motionSearch.motionEstimationLuma( zeroCentred, cur.lowRes[level], ref.lowRes[level], LOWRES_PAD, searchSize, nullptr, 2 );
+      xSearchInteger( cur.lowRes[level], ref.lowRes[level], integerMvs[level + 1], &zeroCentred, integerMvs[level] );
+    }
     else
     {
-      xSearchInteger( cur.lowRes[level], ref.lowRes[level], integerMvs[level + 1], integerMvs[level] );
+      xSearchInteger( cur.lowRes[level], ref.lowRes[level], integerMvs[level + 1], nullptr, integerMvs[level] );
     }
   }
 
@@ -1086,8 +1101,9 @@ private:
 };
 
 // Integer motion of the 2N x 2N blocks of a level from the coarser level: the best of the parent's and its
-// neighbours' vectors (doubled) and zero, refined by a small diamond search; at most 1 + 9 + 8 * 4 positions.
-void CuTree::xSearchInteger( const PelStorage& curPic, const PelStorage& refPic, const Array2D<MotionVector>& coarse, Array2D<MotionVector>& mvs ) const
+// neighbours' vectors (doubled), zero and, if given, the vector of the same level's search around zero, refined by a
+// small diamond search; at most 2 + 9 + 8 * 4 positions.
+void CuTree::xSearchInteger( const PelStorage& curPic, const PelStorage& refPic, const Array2D<MotionVector>& coarse, const Array2D<MotionVector>* zeroCentred, Array2D<MotionVector>& mvs ) const
 {
   const int     bs     = 2 * m_blkSize;
   const CPelBuf org    = curPic.Y();
@@ -1129,6 +1145,11 @@ void CuTree::xSearchInteger( const PelStorage& curPic, const PelStorage& refPic,
       };
 
       check( 0, 0 );
+      if( zeroCentred && zeroCentred->get( bx, by ).error != INT_LEAST32_MAX )
+      {
+        const MotionVector& c = zeroCentred->get( bx, by );
+        check( c.x / MV_PREC, c.y / MV_PREC );
+      }
       for( int py = by / 2 - 1; py <= by / 2 + 1; py++ )
       {
         for( int px = bx / 2 - 1; px <= bx / 2 + 1; px++ )
@@ -1367,6 +1388,22 @@ void CuTree::xSetPicQpOffsets( const std::vector<Picture*>& codingOrder, int bat
   }
 }
 
+// CuTreePicStrength's picture QP offset, before rounding, for log2Dep = log2( 1 + alpha_pic ).
+// The model's lambda is divided by 1 + alpha_pic, and lambda goes with 2^(QP / 3): 3 QP per unit of log2Dep, which is
+// what strength 2 gives. Two deviations, both measured:
+// - inter pictures with next to no dependency keep the unreferenced pictures' QP, as in the QP cascade;
+// - an I picture gains less from dependency beyond the knee, which only nearly static content reaches: there the
+//   offset grows by the strength itself, 2 QP per unit at strength 2.
+static double getPicQpOffset( const double strength, const double log2Dep, const bool isIntra )
+{
+  const double slope = 1.5 * strength;
+  if( isIntra )
+  {
+    return -slope * std::min( INTRA_PIC_DEP_KNEE, log2Dep ) - strength * std::max( 0.0, log2Dep - INTRA_PIC_DEP_KNEE );
+  }
+  return -slope * std::max( 0.0, log2Dep - INTER_PIC_DEP_DEAD_ZONE );
+}
+
 // The QP offset of each CTU (Han et al., Eqs. 19 to 21): with the dependency factor
 //   alpha = ( distortion + lambda * rate owed by later pictures ) / own distortion
 // of the CTU and of the picture, lambda_ctu = lambda * ( 1 + alpha_pic ) / ( 1 + alpha_ctu ). As lambda goes with
@@ -1377,10 +1414,9 @@ void CuTree::xSetPicQpOffsets( const std::vector<Picture*>& codingOrder, int bat
 // rounded, the mean of the CTU offsets, which the CTUs lose again: as with BIM 2, the CTU offsets average 0, so rate
 // control, which sets the picture QP itself, still gets the QP it chose.
 // With CuTreePicStrength the picture offset comes from the dependency model instead, as libaom derives its frame QP
-// from the TPL r0: -strength * log2( 1 + alpha_pic ). Unreferenced pictures (alpha 0) keep the coding QP (getCodingQp:
-// the configured QP plus the compensation for the missing QP cascade), and the offsets replace the temporal
-// layers' QP cascade (EncSlice::xGetQPForPicture), so every picture is placed by its own dependency.
-// log2( 1 + alpha_pic ) is capped at MAX_LOG2_PIC_DEP.
+// from the TPL r0 (getPicQpOffset). Unreferenced pictures (alpha 0) keep the coding QP (getCodingQP), the QP the
+// cascade gives them, and the offsets replace the temporal layers' QP cascade (EncSlice::xGetQPForPicture), so every
+// picture is placed by its own dependency. log2( 1 + alpha_pic ) is capped at MAX_LOG2_PIC_DEP.
 void CuTree::xSetQpOffsets( const Frame& frame, Picture* pic ) const
 {
   const int ctuSize      = m_encCfg->m_bimCtuSize;
@@ -1402,7 +1438,7 @@ void CuTree::xSetQpOffsets( const Frame& frame, Picture* pic ) const
     if( m_encCfg->m_cuTreePicScale > 0.0 )
     {
       const GOPEntry& gopEntry = *pic->gopEntry;
-      picShared->m_picAuxQpOffset = EncSlice::getCascadeQP( *m_encCfg, gopEntry, gopEntry.m_sliceType == 'I', m_encCfg->m_configuredQP, m_qpBDOffset ) - m_encCfg->m_QP;
+      picShared->m_picAuxQpOffset = getCascadeQP( *m_encCfg, gopEntry, gopEntry.m_sliceType == 'I', m_encCfg->m_configuredQP, m_qpBDOffset ) - m_encCfg->m_QP;
     }
     return;
   }
@@ -1418,7 +1454,8 @@ void CuTree::xSetQpOffsets( const Frame& frame, Picture* pic ) const
   const double alphaPic = picDep / std::max( picDist, 1.0 );
   if( m_encCfg->m_cuTreePicScale > 0.0 )
   {
-    const int tplOffset = int( std::lround( -m_encCfg->m_cuTreePicScale * std::min( MAX_LOG2_PIC_DEP, std::log2( 1.0 + alphaPic ) ) ) );
+    const double log2Dep = std::min( MAX_LOG2_PIC_DEP, std::log2( 1.0 + alphaPic ) );
+    const int  tplOffset = int( std::lround( getPicQpOffset( m_encCfg->m_cuTreePicScale, log2Dep, frame.isIntra ) ) );
     picShared->m_picAuxQpOffset = tplOffset;
     // only at a change of content: elsewhere the model's coarser I picture is right, as little of it carries over; and
     // not on the sequence's last picture, as nothing predicts from it later

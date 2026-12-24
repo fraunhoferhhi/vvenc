@@ -3441,8 +3441,12 @@ VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLeve
     {
       css << "(CU-tree, strength " << c->m_cuTreeStrength / 32.0 << ", blocks " << (int)c->m_cuTreeBlockSize;
       if( c->m_cuTreePicStrength > 0 ) css << ", picture strength " << c->m_cuTreePicStrength / 32.0;
-      // with a target bitrate the rate control sets the QP
-      if( c->m_cuTreePicStrength > 0 && c->m_RCTargetBitrate == 0 ) css << ", coded at QP " << vvenc::getCodingQp( *c );
+      if( c->m_cuTreePicStrength > 0 && c->m_RCTargetBitrate == 0 ) // with a target bitrate the rate control sets the QP
+      {
+        const int codingQp = vvenc::getCodingQP( *c, c->m_QP );
+        const int nextQp   = vvenc::getCodingQP( *c, c->m_QP + 1 );
+        css << ", coded at QP " << codingQp + c->m_QPFractionVal / 256.0 * ( nextQp - codingQp );
+      }
       css << ") ";
     }
 
