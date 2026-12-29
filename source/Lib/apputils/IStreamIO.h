@@ -921,7 +921,17 @@ inline std::istream& operator>> ( std::istream& in, vvencGOPEntry& entry )
   for( int l = 0; l < 2; l++)
   {
     in >> entry.m_numRefPicsActive[l];
-    in >> entry.m_numRefPics[l];
+    int numRefPics = 0;
+    if( !( in >> numRefPics ) )
+    {
+      return in;
+    }
+    if( numRefPics < 0 || numRefPics > VVENC_MAX_NUM_REF_PICS )
+    {
+      in.setstate( std::ios::failbit );
+      return in;
+    }
+    entry.m_numRefPics[l] = numRefPics;
     for ( int i = 0; i < entry.m_numRefPics[l]; i++ )
     {
       in >> entry.m_deltaRefPics[l][i];

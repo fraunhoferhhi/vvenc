@@ -53,6 +53,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <numeric>
 #include <random>
 #include <set>
+#include <sstream>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -81,6 +82,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "EncoderLib/BvSearchOps.h"
 #include "EncoderLib/SEIFilmGrainAnalyzer.h"
 
+#include "apputils/VVEncAppCfg.h"
 #include "apputils/ParseArg.h"
 #include "vvenc/vvenc.h"
 
@@ -9537,6 +9539,71 @@ static bool test_RefreshMarking()
   return passed;
 }
 
+// The number of reference pictures of a GOP entry has to fit into m_deltaRefPics.
+static bool test_GOPEntryRefPics()
+{
+  static const struct
+  {
+    int  numRefPics;
+    bool valid;
+  } cases[] = {
+    { -1, false },
+    { 0, true },
+    { VVENC_MAX_NUM_REF_PICS, true },
+    { VVENC_MAX_NUM_REF_PICS + 1, false },
+  };
+
+  bool passed = true;
+  const std::string prefix = "B 1 0 0 0 0 0 1 0 0 0 0 0 0 0";
+  for( const auto& c : cases )
+  {
+    std::string refPics = ( c.numRefPics > 0 ? " 1 " : " 0 " ) + std::to_string( c.numRefPics );
+    for( int i = 0; i < c.numRefPics; i++ )
+    {
+      refPics += " " + std::to_string( i + 1 );
+    }
+
+    for( int l = 0; l < 2; l++ )
+    {
+      std::istringstream in( prefix + ( l == 0 ? refPics + " 0 0" : " 0 0" + refPics ) );
+      vvencGOPEntry entry;
+      vvenc_GOPEntry_default( &entry );
+      apputils::operator>>( in, entry );
+      if( in.fail() == c.valid )
+      {
+        printf( "GOPEntryRefPics: list %d with %d reference pictures %s\n", l, c.numRefPics,
+                c.valid ? "rejected" : "accepted" );
+        passed = false;
+      }
+      if( c.valid && ( entry.m_numRefPics[l] != c.numRefPics
+                       || ( c.numRefPics > 0 && entry.m_deltaRefPics[l][c.numRefPics - 1] != c.numRefPics ) ) )
+      {
+        printf( "GOPEntryRefPics: list %d with %d reference pictures parsed unexpected values\n", l, c.numRefPics );
+        passed = false;
+      }
+      if( !c.valid && ( entry.m_numRefPics[l] < 0 || entry.m_numRefPics[l] > VVENC_MAX_NUM_REF_PICS ) )
+      {
+        printf( "GOPEntryRefPics: list %d left out-of-range m_numRefPics=%d\n", l, entry.m_numRefPics[l] );
+        passed = false;
+      }
+    }
+  }
+
+  // Truncated input must fail cleanly without modifying entry.m_numRefPics.
+  {
+    std::istringstream in( "B 1" );
+    vvencGOPEntry entry;
+    vvenc_GOPEntry_default( &entry );
+    apputils::operator>>( in, entry );
+    if( !in.fail() || entry.m_numRefPics[0] != 0 || entry.m_numRefPics[1] != 0 )
+    {
+      printf( "GOPEntryRefPics: truncated input was not rejected cleanly\n" );
+      passed = false;
+    }
+  }
+  return passed;
+}
+
 bool test_ThreadPool();   // test_ThreadPool.cpp
 
 struct UnitTestEntry
@@ -9598,6 +9665,7 @@ static const UnitTestEntry test_suites[] = {
     { "CuTreeRefs", test_CuTreeRefs },
     { "ThreadPool", test_ThreadPool },
     { "RefreshMarking", test_RefreshMarking },
+    { "GOPEntryRefPics", test_GOPEntryRefPics },
 };
 
 struct UnitTestArgs
