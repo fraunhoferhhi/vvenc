@@ -66,35 +66,85 @@ POSSIBILITY OF SUCH DAMAGE.
 namespace vvenc
 {
 
-static inline int16x4_t filter_horiz_4x1_N8_sve( Pel const* src, int16x8_t ch, int32x4_t voffset1,
-                                                 int32x4_t invshift1st )
+// The horizontal stages below accumulate with SDOT in 64-bit lanes. SDOT is destructive (its destination is the
+// accumulator), so the first SDOT of every chain starts from a copy of a loop-invariant initial value; the filter
+// offset is folded into that value instead of being added to the 32-bit sums afterwards. Where an output is the sum
+// of two lanes, each lane starts from half the offset; where an output lies in one lane, from the whole offset.
+//
+// The offset is even in every case of the formula that simdFilterHor_sve and the scalar filter derive it with
+// (headRoom = IF_INTERNAL_PREC - bd, IF_INTERNAL_OFFS = 1 << 13):
+//   first pass ( isFirst, !isLast ):  -IF_INTERNAL_OFFS << ( IF_FILTER_PREC - headRoom )
+//   second pass without clip:         0
+//   single pass with clip ( isFirst, isLast ):  1 << ( IF_FILTER_PREC - 1 )
+//   second pass with clip ( !isFirst, isLast ):  1 << ( IF_FILTER_PREC + headRoom - 1 ) + ( IF_INTERNAL_OFFS << IF_FILTER_PREC ),
+//     with headRoom >= 2 (CHECKD above, as in every kernel)
+// so the halves below are exact.
+
+// The horizontal stage of the 8-tap filters for 4 outputs as four vector-SDOT chains, one per output, whose two lanes
+// hold the products of taps 0..3 and of taps 4..7: each chain starts from half the offset and its lanes are added
+// pairwise. Returns the shifted 32-bit sums.
+static inline int32x4_t filter_horiz_4x1_N8_sve( Pel const* src, int16x8_t ch, int64x2_t vinit, int32x4_t invshift1st )
 {
   int16x8_t vsrc0 = vld1q_s16( src + 0 );
   int16x8_t vsrc1 = vld1q_s16( src + 1 );
   int16x8_t vsrc2 = vld1q_s16( src + 2 );
   int16x8_t vsrc3 = vld1q_s16( src + 3 );
 
-  int64x2_t vsum0 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc0, ch );
-  int64x2_t vsum1 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc1, ch );
-  int64x2_t vsum2 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc2, ch );
-  int64x2_t vsum3 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc3, ch );
+  int64x2_t vsum0 = vvenc_sdotq_s16( vinit, vsrc0, ch );
+  int64x2_t vsum1 = vvenc_sdotq_s16( vinit, vsrc1, ch );
+  int64x2_t vsum2 = vvenc_sdotq_s16( vinit, vsrc2, ch );
+  int64x2_t vsum3 = vvenc_sdotq_s16( vinit, vsrc3, ch );
 
   int64x2_t vsum01 = vpaddq_s64( vsum0, vsum1 );
   int64x2_t vsum23 = vpaddq_s64( vsum2, vsum3 );
 
   int32x4_t vsum = vcombine_s32( vmovn_s64( vsum01 ), vmovn_s64( vsum23 ) );
-  vsum = vaddq_s32( vsum, voffset1 );
   vsum = vshlq_s32( vsum, invshift1st );
 
-  return vqmovn_s32( vsum );
+  return vsum;
 }
 
-static inline int16x8_t filter_horiz_8x1_N8_sve( Pel const* src, int16x8_t ch, int32x4_t voffset1,
-                                                 int32x4_t invshift1st )
+// The horizontal stage of the 8-tap filters for 8 outputs as four indexed-SDOT chains of two SDOTs each: chain k
+// (k = 0 .. 3) multiplies the samples src[k .. k + 3] by taps 0..3, then src[k + 4 .. k + 7] by taps 4..7, which puts
+// output k in lane 0 and output k + 4 in lane 1, each a whole output in one lane, so the chain starts from the whole
+// offset. The lanes of the four chains are then gathered. Returns the shifted 32-bit sums of outputs 0..3 and 4..7.
+static inline int32x4x2_t filter_horiz_8x1_N8_sve( Pel const* src, int16x8_t ch, int64x2_t vinit, int32x4_t invshift1st )
 {
-  int16x4_t lo = filter_horiz_4x1_N8_sve( src + 0, ch, voffset1, invshift1st );
-  int16x4_t hi = filter_horiz_4x1_N8_sve( src + 4, ch, voffset1, invshift1st );
-  return vcombine_s16( lo, hi );
+  const int16x8_t vsrc0 = vld1q_s16( src + 0 );
+  const int16x8_t vsrc1 = vld1q_s16( src + 1 );
+  const int16x8_t vsrc2 = vld1q_s16( src + 2 );
+  const int16x8_t vsrc3 = vld1q_s16( src + 3 );
+  const int16x8_t vsrc4 = vld1q_s16( src + 4 );
+  const int16x8_t vsrc5 = vld1q_s16( src + 5 );
+  const int16x8_t vsrc6 = vld1q_s16( src + 6 );
+  const int16x8_t vsrc7 = vld1q_s16( src + 7 );
+
+  int64x2_t vacc0 = vvenc_sdotq_lane_s16<0>( vinit, vsrc0, ch );
+  int64x2_t vacc1 = vvenc_sdotq_lane_s16<0>( vinit, vsrc1, ch );
+  int64x2_t vacc2 = vvenc_sdotq_lane_s16<0>( vinit, vsrc2, ch );
+  int64x2_t vacc3 = vvenc_sdotq_lane_s16<0>( vinit, vsrc3, ch );
+  vacc0 = vvenc_sdotq_lane_s16<1>( vacc0, vsrc4, ch );
+  vacc1 = vvenc_sdotq_lane_s16<1>( vacc1, vsrc5, ch );
+  vacc2 = vvenc_sdotq_lane_s16<1>( vacc2, vsrc6, ch );
+  vacc3 = vvenc_sdotq_lane_s16<1>( vacc3, vsrc7, ch );
+
+  // Even and odd 32-bit lanes: outputs 0 .. 3 and 4 .. 7.
+  const int32x4_t vout0415 = vcombine_s32( vmovn_s64( vacc0 ), vmovn_s64( vacc1 ) );
+  const int32x4_t vout2637 = vcombine_s32( vmovn_s64( vacc2 ), vmovn_s64( vacc3 ) );
+
+  int32x4x2_t vsum;
+  vsum.val[0] = vuzp1q_s32( vout0415, vout2637 );
+  vsum.val[1] = vuzp2q_s32( vout0415, vout2637 );
+
+  vsum.val[0] = vshlq_s32( vsum.val[0], invshift1st );
+  vsum.val[1] = vshlq_s32( vsum.val[1], invshift1st );
+
+  return vsum;
+}
+
+static inline int16x8_t narrow_first_pass_sve( int32x4x2_t vsum )
+{
+  return vcombine_s16( vqmovn_s32( vsum.val[0] ), vqmovn_s32( vsum.val[1] ) );
 }
 
 template<bool isLast>
@@ -122,7 +172,6 @@ static ALWAYS_INLINE void simdFilter4x4_N6_sve( const ClpRng& clpRng, Pel const*
   {
     offset2nd = 0;
   }
-  const int32x4_t voffset1 = vdupq_n_s32( offset1st );
   const int32x4_t voffset2 = vdupq_n_s32( offset2nd );
   const int16x4_t vibdimax = vdup_n_s16( clpRng.max() );
 
@@ -132,24 +181,28 @@ static ALWAYS_INLINE void simdFilter4x4_N6_sve( const ClpRng& clpRng, Pel const*
   int32x4_t invshift1st = vdupq_n_s32( -shift1st );
   int32x4_t invshift2nd = vdupq_n_s32( -shift2nd );
 
+  // Every output is the sum of two lanes, so each lane starts from half the offset.
+  CHECKD( offset1st % 2 != 0, "The offset must be even" );
+  const int64x2_t vinit1 = vdupq_n_s64( offset1st / 2 );
+
   int16x4_t vsrcv[9];
-  vsrcv[0] = filter_horiz_4x1_N8_sve( src, ch, voffset1, invshift1st );
+  vsrcv[0] = vqmovn_s32( filter_horiz_4x1_N8_sve( src, ch, vinit1, invshift1st ) );
   src += srcStride;
-  vsrcv[1] = filter_horiz_4x1_N8_sve( src, ch, voffset1, invshift1st );
+  vsrcv[1] = vqmovn_s32( filter_horiz_4x1_N8_sve( src, ch, vinit1, invshift1st ) );
   src += srcStride;
-  vsrcv[2] = filter_horiz_4x1_N8_sve( src, ch, voffset1, invshift1st );
+  vsrcv[2] = vqmovn_s32( filter_horiz_4x1_N8_sve( src, ch, vinit1, invshift1st ) );
   src += srcStride;
-  vsrcv[3] = filter_horiz_4x1_N8_sve( src, ch, voffset1, invshift1st );
+  vsrcv[3] = vqmovn_s32( filter_horiz_4x1_N8_sve( src, ch, vinit1, invshift1st ) );
   src += srcStride;
-  vsrcv[4] = filter_horiz_4x1_N8_sve( src, ch, voffset1, invshift1st );
+  vsrcv[4] = vqmovn_s32( filter_horiz_4x1_N8_sve( src, ch, vinit1, invshift1st ) );
   src += srcStride;
-  vsrcv[5] = filter_horiz_4x1_N8_sve( src, ch, voffset1, invshift1st );
+  vsrcv[5] = vqmovn_s32( filter_horiz_4x1_N8_sve( src, ch, vinit1, invshift1st ) );
   src += srcStride;
-  vsrcv[6] = filter_horiz_4x1_N8_sve( src, ch, voffset1, invshift1st );
+  vsrcv[6] = vqmovn_s32( filter_horiz_4x1_N8_sve( src, ch, vinit1, invshift1st ) );
   src += srcStride;
-  vsrcv[7] = filter_horiz_4x1_N8_sve( src, ch, voffset1, invshift1st );
+  vsrcv[7] = vqmovn_s32( filter_horiz_4x1_N8_sve( src, ch, vinit1, invshift1st ) );
   src += srcStride;
-  vsrcv[8] = filter_horiz_4x1_N8_sve( src, ch, voffset1, invshift1st );
+  vsrcv[8] = vqmovn_s32( filter_horiz_4x1_N8_sve( src, ch, vinit1, invshift1st ) );
 
   int32x4_t vsum0 = filter_vert_4x1_N6_neon( vsrcv + 0, cv, voffset2 );
   int32x4_t vsum1 = filter_vert_4x1_N6_neon( vsrcv + 1, cv, voffset2 );
@@ -212,7 +265,6 @@ void simdFilter8xH_N8_sve( const ClpRng& clpRng, Pel const* src, int srcStride, 
   {
     offset2nd = 0;
   }
-  const int32x4_t voffset1 = vdupq_n_s32( offset1st );
   const int32x4_t voffset2 = vdupq_n_s32( offset2nd );
   const int16x8_t vibdimax = vdupq_n_s16( clpRng.max() );
 
@@ -222,31 +274,33 @@ void simdFilter8xH_N8_sve( const ClpRng& clpRng, Pel const* src, int srcStride, 
   int32x4_t invshift1st = vdupq_n_s32( -shift1st );
   int32x4_t invshift2nd = vdupq_n_s32( -shift2nd );
 
+  const int64x2_t vinit1 = vdupq_n_s64( offset1st );
+
   int16x8_t vsrcv[11];
-  vsrcv[0] = filter_horiz_8x1_N8_sve( src, ch, voffset1, invshift1st );
+  vsrcv[0] = narrow_first_pass_sve( filter_horiz_8x1_N8_sve( src, ch, vinit1, invshift1st ) );
   src += srcStride;
-  vsrcv[1] = filter_horiz_8x1_N8_sve( src, ch, voffset1, invshift1st );
+  vsrcv[1] = narrow_first_pass_sve( filter_horiz_8x1_N8_sve( src, ch, vinit1, invshift1st ) );
   src += srcStride;
-  vsrcv[2] = filter_horiz_8x1_N8_sve( src, ch, voffset1, invshift1st );
+  vsrcv[2] = narrow_first_pass_sve( filter_horiz_8x1_N8_sve( src, ch, vinit1, invshift1st ) );
   src += srcStride;
-  vsrcv[3] = filter_horiz_8x1_N8_sve( src, ch, voffset1, invshift1st );
+  vsrcv[3] = narrow_first_pass_sve( filter_horiz_8x1_N8_sve( src, ch, vinit1, invshift1st ) );
   src += srcStride;
-  vsrcv[4] = filter_horiz_8x1_N8_sve( src, ch, voffset1, invshift1st );
+  vsrcv[4] = narrow_first_pass_sve( filter_horiz_8x1_N8_sve( src, ch, vinit1, invshift1st ) );
   src += srcStride;
-  vsrcv[5] = filter_horiz_8x1_N8_sve( src, ch, voffset1, invshift1st );
+  vsrcv[5] = narrow_first_pass_sve( filter_horiz_8x1_N8_sve( src, ch, vinit1, invshift1st ) );
   src += srcStride;
-  vsrcv[6] = filter_horiz_8x1_N8_sve( src, ch, voffset1, invshift1st );
+  vsrcv[6] = narrow_first_pass_sve( filter_horiz_8x1_N8_sve( src, ch, vinit1, invshift1st ) );
   src += srcStride;
 
   do
   {
-    vsrcv[7] = filter_horiz_8x1_N8_sve( src, ch, voffset1, invshift1st );
+    vsrcv[7] = narrow_first_pass_sve( filter_horiz_8x1_N8_sve( src, ch, vinit1, invshift1st ) );
     src += srcStride;
-    vsrcv[8] = filter_horiz_8x1_N8_sve( src, ch, voffset1, invshift1st );
+    vsrcv[8] = narrow_first_pass_sve( filter_horiz_8x1_N8_sve( src, ch, vinit1, invshift1st ) );
     src += srcStride;
-    vsrcv[9] = filter_horiz_8x1_N8_sve( src, ch, voffset1, invshift1st );
+    vsrcv[9] = narrow_first_pass_sve( filter_horiz_8x1_N8_sve( src, ch, vinit1, invshift1st ) );
     src += srcStride;
-    vsrcv[10] = filter_horiz_8x1_N8_sve( src, ch, voffset1, invshift1st );
+    vsrcv[10] = narrow_first_pass_sve( filter_horiz_8x1_N8_sve( src, ch, vinit1, invshift1st ) );
     src += srcStride;
 
     int32x4x2_t vsum0 = filter_vert_8x1_N8_neon( vsrcv + 0, cv, voffset2 );
@@ -328,32 +382,29 @@ void simdFilter16xH_N8_sve( const ClpRng& clpRng, Pel const* src, int srcStride,
   simdFilter8xH_N8_sve<isLast>( clpRng, src + 8, srcStride, dst + 8, dstStride, 8, height, coeffH, coeffV );
 }
 
-static inline int16x4_t filter_horiz_4x1_N4_sve( Pel const* src, int16x4_t ch, int32x4_t voffset1,
-                                                 int32x4_t invshift1st )
+// The horizontal stage of the 4-tap filters for 4 outputs as two vector-SDOT chains with the taps duplicated in the
+// coefficient operand: lane 0 of a chain holds all four products of one output, lane 1 those of the output four samples
+// on, so each chain starts from the whole offset.
+static inline int16x4_t filter_horiz_4x1_N4_sve( Pel const* src, int16x4_t ch, int64x2_t vinit, int32x4_t invshift1st )
 {
   int16x4_t vsrca0 = vld1_s16( src + 0 );
   int16x4_t vsrca1 = vld1_s16( src + 1 );
   int16x4_t vsrca2 = vld1_s16( src + 2 );
   int16x4_t vsrca3 = vld1_s16( src + 3 );
 
-  int64x2_t vsum01 = vdupq_n_s64( 0 );
-  int64x2_t vsum23 = vdupq_n_s64( 0 );
-
-  vsum01 = vvenc_sdotq_s16( vsum01, vcombine_s16( vsrca0, vsrca1 ), vcombine_s16( ch, ch ) );
-  vsum23 = vvenc_sdotq_s16( vsum23, vcombine_s16( vsrca2, vsrca3 ), vcombine_s16( ch, ch ) );
+  int64x2_t vsum01 = vvenc_sdotq_s16( vinit, vcombine_s16( vsrca0, vsrca1 ), vcombine_s16( ch, ch ) );
+  int64x2_t vsum23 = vvenc_sdotq_s16( vinit, vcombine_s16( vsrca2, vsrca3 ), vcombine_s16( ch, ch ) );
 
   int32x4_t vsum = vcombine_s32( vmovn_s64( vsum01 ), vmovn_s64( vsum23 ) );
-  vsum = vaddq_s32( vsum, voffset1 );
   vsum = vshlq_s32( vsum, invshift1st );
 
   return vqmovn_s32( vsum );
 }
 
-static inline int16x8_t filter_horiz_8x1_N4_sve( Pel const* src, int16x4_t ch, int32x4_t voffset1,
-                                                 int32x4_t invshift1st )
+static inline int16x8_t filter_horiz_8x1_N4_sve( Pel const* src, int16x4_t ch, int64x2_t vinit, int32x4_t invshift1st )
 {
-  int16x4_t lo = filter_horiz_4x1_N4_sve( src + 0, ch, voffset1, invshift1st );
-  int16x4_t hi = filter_horiz_4x1_N4_sve( src + 4, ch, voffset1, invshift1st );
+  int16x4_t lo = filter_horiz_4x1_N4_sve( src + 0, ch, vinit, invshift1st );
+  int16x4_t hi = filter_horiz_4x1_N4_sve( src + 4, ch, vinit, invshift1st );
   return vcombine_s16( lo, hi );
 }
 
@@ -381,7 +432,7 @@ void simdFilter4x4_N4_sve( const ClpRng& clpRng, Pel const* src, int srcStride, 
   {
     offset2nd = 0;
   }
-  const int32x4_t voffset1 = vdupq_n_s32( offset1st );
+  const int64x2_t vinit1 = vdupq_n_s64( offset1st );
   const int32x4_t voffset2 = vdupq_n_s32( offset2nd );
   const int16x4_t vibdimax = vdup_n_s16( clpRng.max() );
 
@@ -392,19 +443,19 @@ void simdFilter4x4_N4_sve( const ClpRng& clpRng, Pel const* src, int srcStride, 
   int32x4_t invshift2nd = vdupq_n_s32( -shift2nd );
 
   int16x4_t vsrcv[7];
-  vsrcv[0] = filter_horiz_4x1_N4_sve( src, ch, voffset1, invshift1st );
+  vsrcv[0] = filter_horiz_4x1_N4_sve( src, ch, vinit1, invshift1st );
   src += srcStride;
-  vsrcv[1] = filter_horiz_4x1_N4_sve( src, ch, voffset1, invshift1st );
+  vsrcv[1] = filter_horiz_4x1_N4_sve( src, ch, vinit1, invshift1st );
   src += srcStride;
-  vsrcv[2] = filter_horiz_4x1_N4_sve( src, ch, voffset1, invshift1st );
+  vsrcv[2] = filter_horiz_4x1_N4_sve( src, ch, vinit1, invshift1st );
   src += srcStride;
-  vsrcv[3] = filter_horiz_4x1_N4_sve( src, ch, voffset1, invshift1st );
+  vsrcv[3] = filter_horiz_4x1_N4_sve( src, ch, vinit1, invshift1st );
   src += srcStride;
-  vsrcv[4] = filter_horiz_4x1_N4_sve( src, ch, voffset1, invshift1st );
+  vsrcv[4] = filter_horiz_4x1_N4_sve( src, ch, vinit1, invshift1st );
   src += srcStride;
-  vsrcv[5] = filter_horiz_4x1_N4_sve( src, ch, voffset1, invshift1st );
+  vsrcv[5] = filter_horiz_4x1_N4_sve( src, ch, vinit1, invshift1st );
   src += srcStride;
-  vsrcv[6] = filter_horiz_4x1_N4_sve( src, ch, voffset1, invshift1st );
+  vsrcv[6] = filter_horiz_4x1_N4_sve( src, ch, vinit1, invshift1st );
 
   int32x4_t vsum0 = filter_vert_4x1_N4_neon( vsrcv + 0, cv, voffset2 );
   int32x4_t vsum1 = filter_vert_4x1_N4_neon( vsrcv + 1, cv, voffset2 );
@@ -467,7 +518,7 @@ void simdFilter8xH_N4_sve( const ClpRng& clpRng, Pel const* src, int srcStride, 
   {
     offset2nd = 0;
   }
-  const int32x4_t voffset1 = vdupq_n_s32( offset1st );
+  const int64x2_t vinit1 = vdupq_n_s64( offset1st );
   const int32x4_t voffset2 = vdupq_n_s32( offset2nd );
   const int16x8_t vibdimax = vdupq_n_s16( clpRng.max() );
 
@@ -478,24 +529,24 @@ void simdFilter8xH_N4_sve( const ClpRng& clpRng, Pel const* src, int srcStride, 
   int32x4_t invshift2nd = vdupq_n_s32( -shift2nd );
 
   int16x8_t vsrcv[7];
-  vsrcv[0] = filter_horiz_8x1_N4_sve( src, ch, voffset1, invshift1st );
+  vsrcv[0] = filter_horiz_8x1_N4_sve( src, ch, vinit1, invshift1st );
   src += srcStride;
-  vsrcv[1] = filter_horiz_8x1_N4_sve( src, ch, voffset1, invshift1st );
+  vsrcv[1] = filter_horiz_8x1_N4_sve( src, ch, vinit1, invshift1st );
   src += srcStride;
-  vsrcv[2] = filter_horiz_8x1_N4_sve( src, ch, voffset1, invshift1st );
+  vsrcv[2] = filter_horiz_8x1_N4_sve( src, ch, vinit1, invshift1st );
   src += srcStride;
 
   if( height >= 4 )
   {
     do
     {
-      vsrcv[3] = filter_horiz_8x1_N4_sve( src, ch, voffset1, invshift1st );
+      vsrcv[3] = filter_horiz_8x1_N4_sve( src, ch, vinit1, invshift1st );
       src += srcStride;
-      vsrcv[4] = filter_horiz_8x1_N4_sve( src, ch, voffset1, invshift1st );
+      vsrcv[4] = filter_horiz_8x1_N4_sve( src, ch, vinit1, invshift1st );
       src += srcStride;
-      vsrcv[5] = filter_horiz_8x1_N4_sve( src, ch, voffset1, invshift1st );
+      vsrcv[5] = filter_horiz_8x1_N4_sve( src, ch, vinit1, invshift1st );
       src += srcStride;
-      vsrcv[6] = filter_horiz_8x1_N4_sve( src, ch, voffset1, invshift1st );
+      vsrcv[6] = filter_horiz_8x1_N4_sve( src, ch, vinit1, invshift1st );
       src += srcStride;
 
       int32x4x2_t vsum0 = filter_vert_8x1_N4_neon( vsrcv + 0, cv, voffset2 );
@@ -562,9 +613,9 @@ void simdFilter8xH_N4_sve( const ClpRng& clpRng, Pel const* src, int srcStride, 
   }
   else // height == 2
   {
-    vsrcv[3] = filter_horiz_8x1_N4_sve( src, ch, voffset1, invshift1st );
+    vsrcv[3] = filter_horiz_8x1_N4_sve( src, ch, vinit1, invshift1st );
     src += srcStride;
-    vsrcv[4] = filter_horiz_8x1_N4_sve( src, ch, voffset1, invshift1st );
+    vsrcv[4] = filter_horiz_8x1_N4_sve( src, ch, vinit1, invshift1st );
 
     int32x4x2_t vsum0 = filter_vert_8x1_N4_neon( vsrcv + 0, cv, voffset2 );
     int32x4x2_t vsum1 = filter_vert_8x1_N4_neon( vsrcv + 1, cv, voffset2 );
@@ -621,71 +672,25 @@ void simdInterpolateHor_N8_sve( const int16_t* src, int srcStride, int16_t* dst,
   const int32x4_t invshift = vdupq_n_s32( -shift );
 
   const int16x8_t vcoeff = vld1q_s16( coeff );
-  const int32x4_t voffset = vdupq_n_s32( offset );
+  // The 8-wide stage puts every output in one lane of a chain, the 4-wide one splits it over two lanes.
+  const int64x2_t vinit8 = vdupq_n_s64( offset );
+  CHECKD( offset % 2 != 0, "The offset must be even" );
+  const int64x2_t vinit4 = vdupq_n_s64( offset / 2 );
 
   do
   {
     int col = 0;
     for( ; col + 8 <= width; col += 8 )
     {
-      int16x8_t vsrc0 = vld1q_s16( &src[col + 0] );
-      int16x8_t vsrc1 = vld1q_s16( &src[col + 1] );
-      int16x8_t vsrc2 = vld1q_s16( &src[col + 2] );
-      int16x8_t vsrc3 = vld1q_s16( &src[col + 3] );
-      int16x8_t vsrc4 = vld1q_s16( &src[col + 4] );
-      int16x8_t vsrc5 = vld1q_s16( &src[col + 5] );
-      int16x8_t vsrc6 = vld1q_s16( &src[col + 6] );
-      int16x8_t vsrc7 = vld1q_s16( &src[col + 7] );
+      int32x4x2_t vsum = filter_horiz_8x1_N8_sve( &src[col], vcoeff, vinit8, invshift );
 
-      int64x2_t vsum0 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc0, vcoeff );
-      int64x2_t vsum1 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc1, vcoeff );
-      int64x2_t vsum2 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc2, vcoeff );
-      int64x2_t vsum3 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc3, vcoeff );
-      int64x2_t vsum4 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc4, vcoeff );
-      int64x2_t vsum5 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc5, vcoeff );
-      int64x2_t vsum6 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc6, vcoeff );
-      int64x2_t vsum7 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc7, vcoeff );
-
-      int64x2_t vsum01 = vpaddq_s64( vsum0, vsum1 );
-      int64x2_t vsum23 = vpaddq_s64( vsum2, vsum3 );
-      int64x2_t vsum45 = vpaddq_s64( vsum4, vsum5 );
-      int64x2_t vsum67 = vpaddq_s64( vsum6, vsum7 );
-
-      int32x4_t vsuma = vcombine_s32( vmovn_s64( vsum01 ), vmovn_s64( vsum23 ) );
-      int32x4_t vsumb = vcombine_s32( vmovn_s64( vsum45 ), vmovn_s64( vsum67 ) );
-
-      vsuma = vaddq_s32( vsuma, voffset );
-      vsumb = vaddq_s32( vsumb, voffset );
-
-      vsuma = vshlq_s32( vsuma, invshift );
-      vsumb = vshlq_s32( vsumb, invshift );
-
-      int16x8_t vsum = pack_sum_s32_to_s16x8<isLast>( vsuma, vsumb, vibdimax );
-
-      vst1q_s16( &dst[col], vsum );
+      vst1q_s16( &dst[col], pack_sum_s32_to_s16x8<isLast>( vsum.val[0], vsum.val[1], vibdimax ) );
     }
     if( col != width ) // Last four samples.
     {
-      int16x8_t vsrc0 = vld1q_s16( &src[col + 0] );
-      int16x8_t vsrc1 = vld1q_s16( &src[col + 1] );
-      int16x8_t vsrc2 = vld1q_s16( &src[col + 2] );
-      int16x8_t vsrc3 = vld1q_s16( &src[col + 3] );
+      int32x4_t vsum = filter_horiz_4x1_N8_sve( &src[col], vcoeff, vinit4, invshift );
 
-      int64x2_t vsum0 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc0, vcoeff );
-      int64x2_t vsum1 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc1, vcoeff );
-      int64x2_t vsum2 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc2, vcoeff );
-      int64x2_t vsum3 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc3, vcoeff );
-
-      int64x2_t vsum01 = vpaddq_s64( vsum0, vsum1 );
-      int64x2_t vsum23 = vpaddq_s64( vsum2, vsum3 );
-
-      int32x4_t vsuma = vcombine_s32( vmovn_s64( vsum01 ), vmovn_s64( vsum23 ) );
-      vsuma = vaddq_s32( vsuma, voffset );
-      vsuma = vshlq_s32( vsuma, invshift );
-
-      int16x4_t vsum = pack_sum_s32_to_s16x4<isLast>( vsuma, vget_low_s16( vibdimax ) );
-
-      vst1_s16( &dst[col], vsum );
+      vst1_s16( &dst[col], pack_sum_s32_to_s16x4<isLast>( vsum, vget_low_s16( vibdimax ) ) );
     }
 
     src += srcStride;
@@ -703,7 +708,7 @@ void simdInterpolateHor_N4_sve( const int16_t* src, int srcStride, int16_t* dst,
   const int32x4_t invshift = vdupq_n_s32( -shift );
 
   const int16x8_t vcoeffx2 = vreinterpretq_s16_u64( vld1q_dup_u64( ( const uint64_t* )coeff ) );
-  const int32x4_t voffset = vdupq_n_s32( offset );
+  const int64x2_t vinit = vdupq_n_s64( offset );
 
   do
   {
@@ -715,19 +720,16 @@ void simdInterpolateHor_N4_sve( const int16_t* src, int srcStride, int16_t* dst,
       int16x8_t vsrc26 = vld1q_s16( &src[col + 2] );
       int16x8_t vsrc37 = vld1q_s16( &src[col + 3] );
 
-      int64x2_t vsum04 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc04, vcoeffx2 );
-      int64x2_t vsum15 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc15, vcoeffx2 );
-      int64x2_t vsum26 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc26, vcoeffx2 );
-      int64x2_t vsum37 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc37, vcoeffx2 );
+      int64x2_t vsum04 = vvenc_sdotq_s16( vinit, vsrc04, vcoeffx2 );
+      int64x2_t vsum15 = vvenc_sdotq_s16( vinit, vsrc15, vcoeffx2 );
+      int64x2_t vsum26 = vvenc_sdotq_s16( vinit, vsrc26, vcoeffx2 );
+      int64x2_t vsum37 = vvenc_sdotq_s16( vinit, vsrc37, vcoeffx2 );
 
       int32x4_t vsum0426 = vcombine_s32( vmovn_s64( vsum04 ), vmovn_s64( vsum26 ) );
       int32x4_t vsum1537 = vcombine_s32( vmovn_s64( vsum15 ), vmovn_s64( vsum37 ) );
 
       int32x4_t vsuma = vtrn1q_s32( vsum0426, vsum1537 );
       int32x4_t vsumb = vtrn2q_s32( vsum0426, vsum1537 );
-
-      vsuma = vaddq_s32( vsuma, voffset );
-      vsumb = vaddq_s32( vsumb, voffset );
 
       vsuma = vshlq_s32( vsuma, invshift );
       vsumb = vshlq_s32( vsumb, invshift );
@@ -745,11 +747,10 @@ void simdInterpolateHor_N4_sve( const int16_t* src, int srcStride, int16_t* dst,
 
       int16x8_t vsrc01 = vcombine_s16( vsrc0, vsrc1 );
       int16x8_t vsrc23 = vcombine_s16( vsrc2, vsrc3 );
-      int64x2_t vsum01 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc01, vcoeffx2 );
-      int64x2_t vsum23 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc23, vcoeffx2 );
+      int64x2_t vsum01 = vvenc_sdotq_s16( vinit, vsrc01, vcoeffx2 );
+      int64x2_t vsum23 = vvenc_sdotq_s16( vinit, vsrc23, vcoeffx2 );
 
       int32x4_t vsuma = vcombine_s32( vmovn_s64( vsum01 ), vmovn_s64( vsum23 ) );
-      vsuma = vaddq_s32( vsuma, voffset );
       vsuma = vshlq_s32( vsuma, invshift );
 
       int16x4_t vsum = pack_sum_s32_to_s16x4<isLast>( vsuma, vget_low_s16( vibdimax ) );
@@ -772,7 +773,7 @@ void simdInterpolateHorM2_N4_sve( const int16_t* src, int srcStride, int16_t* ds
   const int32x4_t invshift = vdupq_n_s32( -shift );
 
   const int16x8_t vcoeffx2 = vreinterpretq_s16_u64( vld1q_dup_u64( ( const uint64_t* )coeff ) );
-  const int32x4_t voffset = vdupq_n_s32( offset );
+  const int64x2_t vinit = vdupq_n_s64( offset );
 
   int row = 0;
   for( ; row + 2 <= height; row += 2 )
@@ -784,11 +785,10 @@ void simdInterpolateHorM2_N4_sve( const int16_t* src, int srcStride, int16_t* ds
 
     int16x8_t vsrc01 = vcombine_s16( vsrc0, vsrc1 );
     int16x8_t vsrc23 = vcombine_s16( vsrc2, vsrc3 );
-    int64x2_t vsum01 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc01, vcoeffx2 );
-    int64x2_t vsum23 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc23, vcoeffx2 );
+    int64x2_t vsum01 = vvenc_sdotq_s16( vinit, vsrc01, vcoeffx2 );
+    int64x2_t vsum23 = vvenc_sdotq_s16( vinit, vsrc23, vcoeffx2 );
 
     int32x4_t vsuma = vcombine_s32( vmovn_s64( vsum01 ), vmovn_s64( vsum23 ) );
-    vsuma = vaddq_s32( vsuma, voffset );
     vsuma = vshlq_s32( vsuma, invshift );
 
     int16x4_t vsum = pack_sum_s32_to_s16x4<isLast>( vsuma, vibdimax );
@@ -804,10 +804,9 @@ void simdInterpolateHorM2_N4_sve( const int16_t* src, int srcStride, int16_t* ds
     int16x4_t vsrc1 = vld1_s16( &src[1] );
 
     int16x8_t vsrc01 = vcombine_s16( vsrc0, vsrc1 );
-    int64x2_t vsum01 = vvenc_sdotq_s16( vdupq_n_s64( 0 ), vsrc01, vcoeffx2 );
+    int64x2_t vsum01 = vvenc_sdotq_s16( vinit, vsrc01, vcoeffx2 );
 
     int32x4_t vsuma = vcombine_s32( vmovn_s64( vsum01 ), vdup_n_s32( 0 ) );
-    vsuma = vaddq_s32( vsuma, voffset );
     vsuma = vshlq_s32( vsuma, invshift );
 
     int16x4_t vsum = pack_sum_s32_to_s16x4<isLast>( vsuma, vibdimax );
