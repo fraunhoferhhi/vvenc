@@ -48,6 +48,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <iostream>
 #include <limits.h>
 #include <numeric>
@@ -82,6 +83,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "EncoderLib/SEIFilmGrainAnalyzer.h"
 
 #include "apputils/ParseArg.h"
+#include "apputils/YuvFileIO.h"
 #include "vvenc/vvenc.h"
 
 using namespace vvenc;
@@ -9537,6 +9539,81 @@ static bool test_RefreshMarking()
   return passed;
 }
 
+// A 4:0:0 file read into 4:2:0 buffers gets mid-range chroma.
+static bool test_YuvInputMonoTo420()
+{
+  const char* fileName = "vvenc_unit_test_mono.yuv";
+  std::ofstream( fileName, std::ios::binary ) << std::string( 64, 10 );
+
+  vvencYUVBuffer buf;
+  vvenc_YUVBuffer_default( &buf );
+  vvenc_YUVBuffer_alloc_buffer( &buf, VVENC_CHROMA_420, 8, 8 );
+  for( auto& plane : buf.planes )
+  {
+    std::fill_n( plane.ptr, plane.stride * plane.height, int16_t( -1 ) );
+  }
+
+  apputils::YuvFileIO file;
+  bool eof    = false;
+  bool passed = 0 == file.open( fileName, false, 8, 8, 10, VVENC_CHROMA_400, VVENC_CHROMA_420, false, false, false )
+                && 0 == file.readYuvBuf( buf, eof ) && !eof;
+  for( int comp = 0; passed && comp < 3; comp++ )
+  {
+    const vvencYUVPlane& plane = buf.planes[comp];
+    for( int i = 0; i < plane.stride * plane.height; i++ )
+    {
+      passed = passed && plane.ptr[i] == ( comp ? 512 : 40 );
+    }
+  }
+  file.close();
+  remove( fileName );
+  vvenc_YUVBuffer_free_buffer( &buf );
+  return passed;
+}
+
+// The chroma of a 4:2:0 input is skipped for 4:0:0 encoding, also when the input cannot seek (stdin).
+static bool test_YuvInput420ToMono( const int fileBitDepth, const bool packed )
+{
+  struct PipeBuf : public std::streambuf
+  {
+    PipeBuf( std::string& s ) { setg( &s[0], &s[0], &s[0] + s.size() ); }
+  };
+  const int lumaSize = packed ? 80 : fileBitDepth > 8 ? 128 : 64;
+  std::string data = std::string( lumaSize, 1 ) + std::string( lumaSize / 2, 2 ) + std::string( 1, 3 );
+  PipeBuf pipeBuf( data );
+  std::istream pipe( &pipeBuf );
+
+  bool passed = true;
+  for( int comp = 0; comp < 3; comp++ )
+  {
+    // for 4:0:0 encoding, YuvFileIO::readYuvBuf() passes the chroma planes with the luma height
+    int16_t samples[64];
+    vvencYUVPlane plane;
+    plane.ptr    = samples;
+    plane.width  = comp ? 4 : 8;
+    plane.height = 8;
+    plane.stride = plane.width;
+    passed = passed && apputils::FileIOHelper::readYuvPlane( pipe, plane, fileBitDepth > 8, fileBitDepth, packed, comp, VVENC_CHROMA_420, VVENC_CHROMA_400 );
+  }
+  return passed && pipe.get() == 3;
+}
+
+static bool test_YuvInputMonochrome()
+{
+  bool passed = true;
+  if( !test_YuvInputMonoTo420() )
+  {
+    printf( "YuvInputMonochrome: reading 4:0:0 into 4:2:0 failed\n" );
+    passed = false;
+  }
+  if( !test_YuvInput420ToMono( 8, false ) || !test_YuvInput420ToMono( 10, false ) || !test_YuvInput420ToMono( 10, true ) )
+  {
+    printf( "YuvInputMonochrome: reading 4:2:0 from a pipe into 4:0:0 failed\n" );
+    passed = false;
+  }
+  return passed;
+}
+
 bool test_ThreadPool();   // test_ThreadPool.cpp
 
 struct UnitTestEntry
@@ -9598,6 +9675,7 @@ static const UnitTestEntry test_suites[] = {
     { "CuTreeRefs", test_CuTreeRefs },
     { "ThreadPool", test_ThreadPool },
     { "RefreshMarking", test_RefreshMarking },
+    { "YuvInputMonochrome", test_YuvInputMonochrome },
 };
 
 struct UnitTestArgs

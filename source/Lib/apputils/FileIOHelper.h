@@ -394,7 +394,8 @@ public:
   
       if ( inputChFmt != VVENC_CHROMA_400 )
       {
-        fd.seekg( fileHeight * fileStride, std::ios::cur );
+        // stdin cannot seek, packed input has 5 bytes per 4 samples
+        fd.ignore( fileHeight * ( packedYUVInput ? fileStride * 5 / 8 : fileStride ) );
         if ( fd.eof() || fd.fail() )
         {
           return false;
