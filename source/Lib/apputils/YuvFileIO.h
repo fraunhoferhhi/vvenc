@@ -305,7 +305,7 @@ public:
     const bool b709Compliance  = ( m_clipToRec709 ) && ( m_bitdepthShift < 0 && desired_bitdepth >= 8 );     /* ITU-R BT.709 compliant clipping for converting say 10b to 8b */
     const LPel minVal           = b709Compliance ? ( (    1 << ( desired_bitdepth - 8 ) )    ) : 0;
     const LPel maxVal           = b709Compliance ? ( ( 0xff << ( desired_bitdepth - 8 ) ) -1 ) : ( 1 << desired_bitdepth ) - 1;
-    const int numComp                = (m_fileChrFmt==VVENC_CHROMA_400) ? 1 : 3;
+    const int numComp                = ( m_fileChrFmt==VVENC_CHROMA_400 && m_bufferChrFmt==VVENC_CHROMA_400 ) ? 1 : 3;
 
     for( int comp = 0; comp < numComp; comp++ )
     {
